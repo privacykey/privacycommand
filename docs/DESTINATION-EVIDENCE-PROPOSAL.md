@@ -4,9 +4,16 @@
 
 ## The review experience
 
-In the CLI, `preview --fetch` could report “New destination in UpdateHelper” alongside the existing upgrade summary. In the desktop app, selecting the destination would show each matching file within the scan’s coverage. A plain-text release note can mention the same hostname as the updater executable. Both are relevant occurrences, but only a code reference can connect the hostname to a function.
+In the CLI, `preview --fetch` could report “New hostname string in UpdateHelper (executable), also found in ReleaseNotes.txt.” Selecting it in the desktop app would show each matching file within the scan’s coverage. A plain-text release note can mention the same hostname as an updater executable.
 
-**Illustrative result.** The file match says “`UpdateHelper` contains `updates.example.com`.” If a provider resolves a reference, the code evidence can say “Function F references that string and calls a URL loading API.” A reviewer could then write “Possible update check” and cite the reference. Proximity alone is a hint. A separately recorded connection would identify the observed process, endpoint and observation window. Showing both records leaves the originating function and transmitted data open unless there is independent evidence.
+Each row carries one of four evidence labels, including when copied or exported.
+
+| Label | Illustrative result | Evidence needed |
+| --- | --- | --- |
+| Found in file | “`UpdateHelper` contains `updates.example.com`.” | File identity, location or structured key, and how the string was recovered. |
+| Code evidence | “Function F references the hostname string.” | Distinguish a nearby literal, a resolved reference and a value traced into a network call argument. Show “not investigated” or “no reference found in the examined code” when appropriate. A decoded value alone supplies no direct literal reference. |
+| Reviewer interpretation | “Possible update check.” | The reviewer’s attribution and links to the supporting records. This is a human judgment. |
+| Observed during run | “UpdateHelper connected to this address during the recorded window.” | The monitored build, process, endpoint, time and collection method. Attach a connection-time stack if one was captured. |
 
 ## Where the evidence enters the flow
 
@@ -26,19 +33,23 @@ flowchart TD
     Native --> Findings["Code references and reviewer interpretation"]
     Findings --> Detail
     App -->|User starts a run| Monitor["Existing host or VM monitoring"]
-    Monitor -->|Observed process and endpoint| Detail
+    Monitor -->|Same build and corroborated destination| Detail
+    Monitor -->|Unmatched address or other build| Timeline["Run timeline"]
 ```
 
 The [static analyzer](../privacycommand/Sources/privacycommandCore/Analysis/StaticAnalyzer.swift) already scans embedded binaries and resources, then merges their domains. Its automatic call-site map covers the main executable. The [report differ](../privacycommand/Sources/privacycommandCore/Reporting/ReportDiffer.swift) compares domains and networking functions separately. The desktop already [opens Hopper](../privacycommand/Sources/privacycommand/Views/DisassemblerLauncher.swift) and offers [Ghidra decompilation](../privacycommand/Sources/privacycommand/Views/DisassemblySummaryView.swift). REA would return evidence to the selected finding.
 
 ## First delivery — attribution in Swift
 
-- Keep the normalized hostname, enclosing component, bundle-relative file path and source kind for each distinct occurrence. Repeated copies in one file can share a row. Distinguish a new host from a known host newly found in a second component. Record the scan policy, supported sources, coverage and reasons for omissions, such as read errors, byte or file caps, and timeouts. Claim an addition or removal only within comparable, adequately covered inputs on the two sides.
-- Use bundle ID, build number and display version as labels. Record the downloaded artifact’s SHA-256 when available and a distinct digest for the matched resource or executable. A loose app with only a matching file digest has verified component identity and unknown whole-build identity. Record slice and address coordinates when a code reference identifies a particular architecture. Whole-file string hits have unknown architecture. A scanned prefix has its own byte range and hash; it cannot stand in for full-file verification.
+- The first delivery indexes **DNS hostnames**. Apply the same host validation and normalization to bare hostnames and the host of every HTTP(S) URL in both the [binary scanner](../privacycommand/Sources/privacycommandCore/Analysis/BinaryStringScanner.swift) and [resource scanner](../privacycommand/Sources/privacycommandCore/Analysis/EmbeddedResourceScanner.swift). An explicit port is optional occurrence metadata. IP literals are addresses, outside the hostname index. Exclude user information, URL queries and fragments from these evidence records. Derive the new index alongside the existing scoring inputs.
+- For each file and hostname, keep the enclosing component, bundle-relative path, source kind, encoding, first available byte offset or plist key path, and count. Identify signature metadata when the offset supports it; a certificate URL belongs to that region. Distinguish a new hostname from a known one newly found in another component. Use a unique, corroborated signing or bundle identity to flag a possible move across paths; leave ambiguous matches unresolved.
+- Use bundle ID, build number and display version as labels. Record the downloaded artifact’s SHA-256 when available and a distinct digest for the matched resource or executable. A loose app with only a matching file digest has verified component identity and unknown whole-build identity. Record the portion of each universal slice covered, mapping a hit to its slice when its byte range is known. Label unresolved architecture explicitly. A scanned prefix has its own byte range and hash; it cannot stand in for full-file verification.
 - During a fresh evidence scan, collect occurrences alongside the existing bounded read. Hash full components needed for reopening with bounded-memory reads and record any missing identity. The current [static cache fingerprint](../privacycommand/Sources/privacycommandCore/Persistence/RunStore.swift) covers the main executable and Info.plist. Bypass it for fresh attribution until cache validation also covers eligible embedded files, including additions and removals.
-- Extend the shared report additively. Older saved reports still open with “source unavailable”. Offer a fresh scan when the original build is available. Keep the aggregate domain list, CLI exit codes and existing upgrade risk policy. Use “found in this build” for static manifest findings and “observed during this run” for monitored events.
+- Extend the shared report additively. Older saved reports still open with “source unavailable”. Offer a fresh scan when the original build is available. Keep the aggregate domain list, CLI exit codes and existing upgrade risk policy. Replace the current static “contacted” wording with the file-evidence label above, including in the Privacy Manifest comparison.
 
-For each relevant file, record bytes examined, file size and whether a deadline, count cap or read error stopped the scan. Bound retained occurrences and report truncation. Confirm an addition or removal only when the relevant scope was fully examined under comparable policies on both sides. For partial results say “found in incoming scan; earlier coverage incomplete.” Ordinary scans cover selected binaries and resource formats; packaged Electron JavaScript needs a separate reader.
+Scope the report to the selected app in the artifact. For each relevant file, record the scanner version, extraction modes attempted, bytes examined, file size and reasons for omissions. These include a deadline, file cap, read error or a size-based decision to skip bare-host extraction. Bound retained occurrences and report truncation. Confirm a change only across fully examined, comparable scopes on both sides. A policy/version mismatch or incomplete inventory yields a qualified result such as “found in incoming scan; earlier coverage incomplete.” Packaged Electron JavaScript needs a separate reader.
+
+**Linking a run.** Attach a socket to a static hostname only when the monitored build and process match and a forward name is attributable to that connection. A separate DNS lookup establishes a lookup only. The current [host monitor](../privacycommand/Sources/privacycommandCore/Monitoring/NetworkMonitor.swift) labels some addresses by reverse DNS. Show those as “reverse DNS” on the run timeline. A shared IP, suffix match or PTR record cannot bind that socket to the hostname. A [connection-time stack](../privacycommand/Sources/privacycommandCore/Analysis/ConnectionTracer.swift) can identify callers for its recorded event. Show “no matching connection observed” with the run window and polling limitations.
 
 **Explain with tools already available.** The [call-site analyzer](../privacycommand/Sources/privacycommandCore/Analysis/DisassemblyAnalyzer.swift) already records `hostHints` from literals in a networking function. The current diff key uses its name and called symbols, so a change to the hint alone is invisible. First show changed hints for unambiguously matched functions in the main executable. Then let the reviewer run the same bounded pass or open the existing Ghidra view on a selected helper or framework. Show ambiguous matches and skipped or truncated disassembly as such. This is the baseline for evaluating REA.
 
@@ -47,7 +58,7 @@ For each relevant file, record bytes examined, file size and whether a deadline,
 - Offer an opt-in CLI review-file export and a dedicated desktop importer. Keep ordinary `--json` output and the upgrade gate compatible. Copy a versioned record for each build inside the [cask fetcher’s](../privacycommand/Sources/privacycommandCore/Updates/CaskArtifactFetcher.swift) analysis callback, before cleanup. Write the completed export atomically. Missing evidence in a legacy report means “source unavailable”; a completed scan with zero hits can report its actual coverage.
 - Opening a review file displays inert evidence. On a request to investigate, let the reviewer select a local artifact. Resolve only contained bundle-relative locations, reject paths that escape the selected root through symlinks, and verify the exact bytes supplied to the provider. A mismatch leaves the saved summary available and explains which identity could not be verified.
 - For a Homebrew cask, record the token, version, calculated artifact digest and whether a publisher checksum was available and matched. For `:no_check`, report the locally observed digest alone. Brew’s download may still be in its cache after the mount closes. Keep that lookup local and verify the bytes on reopen. After `brew cleanup`, the user can supply the matching download.
-- Before building the handoff, compare an explicit file export with a local save to History using `RunStore`. Decide whether portability is needed, who retains the records, and how the importer handles unknown schema versions. Attribution and component inspection can be reviewed in the current session independently of this decision.
+- Before building the handoff, compare an explicit file export with a local save to History using `RunStore`. Decide whether portability is needed, who retains the records, and how the importer handles unknown schema versions. Export only bundle-relative source paths. Compare callers before upgrading or retain access to both original builds. A saved summary alone cannot reconstruct an overwritten executable.
 
 ## Optional second delivery — explain the code
 
@@ -63,9 +74,10 @@ REA documents [portable evidence](https://github.com/morluto/rea/blob/rea-agents
 
 **Swift attribution**
 
-1. Put the same hostname in a scanned text file and an updater. Report both locations. Move the hostname to another helper without changing the main executable or version. The aggregate domain list stays the same and a fresh scan detects the component change.
+1. Use both bare hosts and multiple URLs in one string in a text resource and an updater. Report both sources and each URL host. Include a hostname appearing only in signing metadata. Move a hostname to another helper without changing the main executable or version. A fresh scan detects the component change.
 2. Exercise a legacy report, a partial read, a same-version rebuild with different helper bytes and a resource-only match. Include a fixture where the same host moves between two named functions. Verify the changed hint and the underlying evidence separately. Confirm existing CLI scores, exit codes and ordinary JSON output.
-3. Measure the added static-scan time and report size on two public DMGs. A clean run, a capped scan and an unreadable input should produce distinguishable coverage.
+3. Exercise a deadline with an injected clock and a universal binary with one slice outside the scanned prefix. Set time and report-size budgets against the existing scanner before benchmarking release pairs that cover native universal, over-cap and Electron examples.
+4. Exercise a shared CDN address alone, an unrelated PTR name and a run from a different version as three incomplete matches for one static hostname. All stay unattached. Add a positive fixture with a corroborated forward hostname on the same connection and build. Check the evidence labels and build identity on the detail screen, in JSON, HTML and PDF, and on a row copied by itself.
 
 **Optional REA pilot**
 
