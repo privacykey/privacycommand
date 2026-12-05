@@ -7,6 +7,7 @@ public struct ReportDiff: Hashable, Sendable {
     public let right: ReportSide
     public let riskScoreDelta: Int
     public let sections: [DiffSection]
+    public let coverageNotes: [String]
 
     /// Sections that actually changed (non-empty added or removed).
     public var changedSections: [DiffSection] { sections.filter { !$0.isEmpty } }
@@ -16,6 +17,7 @@ public struct ReportDiff: Hashable, Sendable {
         public let id: UUID
         public let displayName: String
         public let version: String?
+        public let artifactSHA256: String?
         public let analyzedAt: Date
         public let riskScore: RiskScore
     }
@@ -36,6 +38,10 @@ public struct ReportDiff: Hashable, Sendable {
             self.added = added
             self.removed = removed
             self.modified = modified
+        }
+
+        public var modifiedLabel: String {
+            modified.allSatisfy { !$0.tokens.isEmpty } ? "Modified — build token only" : "Evidence comparison"
         }
 
         public var isEmpty: Bool { added.isEmpty && removed.isEmpty && modified.isEmpty }
@@ -87,6 +93,8 @@ public struct ReportDiffer: Sendable {
 
         let scoreDelta = right.summary.riskScore.score - left.summary.riskScore.score
 
+        let sources = hostnameComparison(left.staticReport, right.staticReport)
+        let hints = compareHostHints(left.staticReport, right.staticReport)
         let sections: [ReportDiff.DiffSection] = [
             diffPrivacyKeys(left, right),
             diffEntitlements(left, right),
@@ -95,7 +103,8 @@ public struct ReportDiffer: Sendable {
             diffEmbeddedBundles(left.staticReport.xpcServices, right.staticReport.xpcServices, title: "XPC services"),
             diffEmbeddedBundles(left.staticReport.helpers,     right.staticReport.helpers,     title: "Helpers"),
             diffEmbeddedBundles(left.staticReport.loginItems,  right.staticReport.loginItems,  title: "Login items"),
-            diffStringSet(Set(left.staticReport.hardcodedDomains), Set(right.staticReport.hardcodedDomains), title: "Hard-coded domains"),
+            sources.section,
+            hints.section,
             diffStringSet(Set(left.staticReport.hardcodedPaths),   Set(right.staticReport.hardcodedPaths),   title: "Hard-coded paths"),
             diffFindings(left, right),
             diffNetworkHosts(left, right),
@@ -107,7 +116,8 @@ public struct ReportDiffer: Sendable {
             left: leftSide,
             right: rightSide,
             riskScoreDelta: scoreDelta,
-            sections: sections
+            sections: sections,
+            coverageNotes: sources.notes + hints.notes
         )
     }
 
@@ -118,6 +128,7 @@ public struct ReportDiffer: Sendable {
             id: report.id,
             displayName: report.bundle.bundleName ?? report.bundle.bundleID ?? "?",
             version: report.bundle.bundleVersion,
+            artifactSHA256: report.staticReport.hostnameEvidence?.artifactSHA256,
             analyzedAt: report.endedAt,
             riskScore: report.summary.riskScore
         )
@@ -154,6 +165,136 @@ public struct ReportDiffer: Sendable {
             added: addedKeys + purposeEdits,
             removed: removedKeys
         )
+    }
+
+    private typealias Comparison = (section: ReportDiff.DiffSection, notes: [String])
+
+    private func hostnameComparison(_ left: StaticReport, _ right: StaticReport) -> Comparison {
+        let old = left.hostnameEvidence
+        let new = right.hostnameEvidence
+        if old == nil, new == nil {
+            return (diffStringSet(Set(left.hardcodedDomains), Set(right.hardcodedDomains), title: "Hard-coded domains"),
+                    ["Hostname sources unavailable in both reports. Only the saved aggregate lists can be compared."])
+        }
+        func coverage(_ evidence: HostnameEvidence?, side: String) -> String? {
+            guard let evidence else { return "\(side) hostname sources unavailable in this report." }
+            guard evidence.version == HostnameEvidence.currentVersion else { return "\(side) hostname scanner version \(evidence.version) is unsupported." }
+            guard !evidence.complete else { return nil }
+            let reasons = Set(evidence.limits + evidence.files.flatMap(\.limits)).sorted().joined(separator: ", ")
+            return "\(side) hostname scan incomplete (\(reasons))."
+        }
+        let notes = [coverage(old, side: "Earlier"), coverage(new, side: "Later")].compactMap { $0 }
+        func index(_ value: HostnameEvidence?) -> [String: [HostnameEvidence.File]] {
+            guard let value, value.version == HostnameEvidence.currentVersion else { return [:] }
+            return Dictionary(grouping: value.files, by: \.path)
+        }
+        let before = index(old), after = index(new)
+        let oldHosts = Set(before.values.joined().flatMap { $0.matches.map(\.host) })
+        var added = [String](), removed = [String](), modified = [ReportDiff.DiffSection.Change]()
+        let moves = componentMoves(left, right, before: before, after: after)
+        modified.append(contentsOf: moves.changes)
+        for path in Set(before.keys).union(after.keys).sorted() {
+            let a = before[path] ?? [], b = after[path] ?? []
+            let prior = Set(a.flatMap { $0.matches.map(\.host) })
+            let later = Set(b.flatMap { $0.matches.map(\.host) })
+            // A missing file is meaningful only when enumeration finished. Duplicate
+            // source records (e.g. from a saved report) make that path ambiguous.
+            func covered(_ files: [HostnameEvidence.File], in evidence: HostnameEvidence?) -> Bool {
+                guard let evidence, evidence.version == HostnameEvidence.currentVersion, evidence.limits.isEmpty, files.count <= 1 else { return false }
+                return files.allSatisfy { $0.limits.isEmpty }
+            }
+            let comparable = covered(a, in: old) && covered(b, in: new)
+            for host in prior.symmetricDifference(later).subtracting(moves.paired[path] ?? []).sorted() {
+                let incoming = later.contains(host)
+                guard let source = (incoming ? b : a).first else { continue }
+                let row = "Found in file · \(host) · \(source.sourceLabel)"
+                if comparable {
+                    if incoming {
+                        let context = oldHosts.contains(host) ? "also recorded elsewhere in earlier build"
+                            : old?.complete == true ? "new hostname in scanned files" : "new in this file"
+                        added.append("\(row) · \(context)")
+                    } else { removed.append(row) }
+                } else {
+                    let missing = "File comparison inconclusive"
+                    modified.append(.init(before: incoming ? missing : row, after: incoming ? row : missing,
+                                          display: "\(row) · \(incoming ? "later" : "earlier") scan only · coverage incomplete"))
+                }
+            }
+        }
+        return (.init(title: "Hostname sources", added: added, removed: removed, modified: modified), notes)
+    }
+
+    // A valid signature and unique team and signing identifier on both sides
+    // can corroborate a possible move. Repeated identifiers stay unresolved.
+    private func signedPaths(_ report: StaticReport) -> [String: String] {
+        let root = report.bundle.url.standardizedFileURL.path + "/"
+        let entries = report.bundleSigning.entries.compactMap { item -> (String, String)? in
+            let path = item.url.standardizedFileURL.path
+            guard path.hasPrefix(root), item.validates, let team = item.teamID, !team.isEmpty,
+                  let id = item.signingIdentifier, !id.isEmpty else { return nil }
+            return (team + "/" + id, String(path.dropFirst(root.count)))
+        }
+        return Dictionary(grouping: entries, by: { $0.0 }).compactMapValues {
+            $0.count == 1 ? $0[0].1 : nil
+        }
+    }
+
+    private func componentMoves(_ left: StaticReport, _ right: StaticReport,
+                                before: [String: [HostnameEvidence.File]], after: [String: [HostnameEvidence.File]])
+        -> (changes: [ReportDiff.DiffSection.Change], paired: [String: Set<String>]) {
+        let leftIDs = signedPaths(left), rightIDs = signedPaths(right)
+        var changes = [ReportDiff.DiffSection.Change]()
+        var paired = [String: Set<String>]()
+        for id in Set(leftIDs.keys).intersection(rightIDs.keys).sorted() {
+            guard let from = leftIDs[id], let to = rightIDs[id], from != to,
+                  after[from] == nil, before[to] == nil, before[from]?.count == 1, after[to]?.count == 1,
+                  let a = before[from]?.first, let b = after[to]?.first, a.executable, b.executable else { continue }
+            let shared = Set(a.matches.map(\.host)).intersection(b.matches.map(\.host))
+            for host in shared.sorted() {
+                let prefix = "Found in file · \(host) · "
+                changes.append(.init(before: "Possible component move · " + prefix + a.sourceLabel,
+                                     after: prefix + b.sourceLabel,
+                                      display: "\(prefix)possible component move · \(from) → \(to) (\(id))"))
+            }
+            paired[from] = shared
+            paired[to] = shared
+        }
+        return (changes, paired)
+    }
+
+    private func compareHostHints(_ left: StaticReport, _ right: StaticReport) -> Comparison {
+        let before = Dictionary(grouping: left.networkCallSites, by: \.function)
+        let after = Dictionary(grouping: right.networkCallSites, by: \.function)
+        var changes = [ReportDiff.DiffSection.Change]()
+        var ambiguous = 0
+        let names = Set(before.keys).intersection(after.keys)
+        let differentApp = left.bundle.bundleID != nil && right.bundle.bundleID != nil
+            && left.bundle.bundleID != right.bundle.bundleID
+        let differentArchitecture = Set(left.bundle.architectures).isDisjoint(with: right.bundle.architectures)
+            && !left.bundle.architectures.isEmpty && !right.bundle.architectures.isEmpty
+        for name in names.sorted() {
+            guard !differentApp, !differentArchitecture else { continue }
+            guard let a = before[name], let b = after[name] else { continue }
+            guard a.count == 1, b.count == 1, a[0].ambiguousSymbol != true, b[0].ambiguousSymbol != true,
+                  name.range(of: #"^(?:_*sub_|_*fun_|_*fn_|_*func_|_*0x|_*lldb_unnamed_symbol|_*unnamed_)"#,
+                             options: [.regularExpression, .caseInsensitive]) == nil else {
+                ambiguous += 1
+                continue
+            }
+            let earlier = a[0].nearbyHostnames, later = b[0].nearbyHostnames
+            guard earlier != later else { continue }
+            func label(_ values: [String]) -> String {
+                "Code evidence · \(name) · nearby hostname hints · " + (values.isEmpty ? "none recorded" : values.joined(separator: ", "))
+            }
+            changes.append(.init(before: label(earlier), after: label(later), display: "\(label(earlier)) → \(label(later))"))
+        }
+        var notes = ambiguous == 0 ? [] : ["Skipped hostname-hint comparison for \(ambiguous) ambiguous function name(s)."]
+        if !names.isEmpty, differentApp || differentArchitecture {
+            notes.append("Named code hints were not paired across different app identities or architectures.")
+        }
+        if let limit = left.networkCallSiteLimit { notes.append("Earlier main-executable code coverage · " + limit) }
+        if let limit = right.networkCallSiteLimit { notes.append("Later main-executable code coverage · " + limit) }
+        return (.init(title: "Main executable code hints", added: [], removed: [], modified: changes), notes)
     }
 
     private func diffNetworkCallSites(_ left: RunReport, _ right: RunReport) -> ReportDiff.DiffSection {

@@ -81,14 +81,83 @@ public enum HTMLExporter {
             s += "</ul>"
         }
 
-        if !r.hardcodedDomains.isEmpty {
-            s += "<h3>Hard-coded domains</h3><pre>\(escape(r.hardcodedDomains.joined(separator: "\n")))</pre>"
-        }
+        s += renderHostnames(r)
+        s += renderCodeHints(r)
         if !r.hardcodedPaths.isEmpty {
             s += "<h3>Hard-coded paths</h3><pre>\(escape(r.hardcodedPaths.joined(separator: "\n")))</pre>"
         }
         s += "</section>"
         return s
+    }
+
+    private static func renderHostnames(_ report: StaticReport) -> String {
+        var html = "<h3>Hostnames in this build</h3>"
+        guard let evidence = report.hostnameEvidence, evidence.version == HostnameEvidence.currentVersion else {
+            html += report.hostnameEvidence == nil
+                ? "<p>File source unavailable in this report.</p>"
+                : "<p>This report uses an unsupported hostname evidence version. Scan the original app for file sources.</p>"
+            if !report.hardcodedDomains.isEmpty {
+                html += "<pre>\(escape(report.hardcodedDomains.joined(separator: "\n")))</pre>"
+            }
+            return html
+        }
+
+        if let build = report.bundle.buildNumber { html += "<p>Build \(escape(build))</p>" }
+        html += "<p>\(evidence.artifactSHA256.map { "Artifact SHA-256 · <code>\(escape($0))</code>" } ?? "Whole-build digest unavailable")</p>"
+        let rows = evidence.files.flatMap { file in file.matches.map { (file, $0) } }
+        let limit = 128
+        let scope = evidence.complete ? "within scanner scope" : "partial"
+        html += "<p>Selected app · \(evidence.files.count) files listed · \(scope). Coverage includes Mach-O files and supported text and property-list resources.</p>"
+        if rows.isEmpty {
+            html += "<p>No hostname strings found in the files examined.</p>"
+        } else {
+            html += "<table><tr><th>Evidence</th><th>Hostname</th><th>Source</th><th>First location and count</th></tr>"
+            for (file, match) in rows.prefix(limit) {
+                html += "<tr><td>Found in file</td><td>\(escape(match.host))</td><td><code>\(escape(file.sourceLabel))</code></td><td>\(escape(match.locationSummary))</td></tr>"
+            }
+            html += "</table>"
+            html += "<h4>Sources in the table</h4><ul>"
+            var printedPaths = Set<String>()
+            for (file, _) in rows.prefix(limit) where printedPaths.insert(file.path).inserted {
+                html += "<li><code>\(escape(file.path))</code> · \(escape(file.component ?? "Component unknown")) · \(escape(file.coverageSummary)) · \(escape(file.identitySummary))</li>"
+            }
+            html += "</ul>"
+            if rows.count > limit {
+                html += "<p>Showing \(limit) of \(rows.count) file findings. The JSON report contains every retained finding.</p>"
+            }
+        }
+
+        let partial = evidence.files.filter { !$0.limits.isEmpty }
+        if !evidence.limits.isEmpty || !partial.isEmpty {
+            html += "<h4>Coverage limits</h4><ul>"
+            for reason in evidence.limits { html += "<li>\(escape(reason))</li>" }
+            for file in partial.prefix(limit) {
+                html += "<li>\(escape(file.sourceLabel)) · \(escape(file.coverageSummary))</li>"
+            }
+            if partial.count > limit {
+                html += "<li>\(partial.count - limit) further files have partial coverage. See JSON for details.</li>"
+            }
+            html += "</ul>"
+        }
+        return html
+    }
+
+    private static func renderCodeHints(_ report: StaticReport) -> String {
+        let limit = 128
+        let hints = report.networkCallSites.compactMap { site -> String? in
+            let names = site.nearbyHostnames
+            guard !names.isEmpty else { return nil }
+            let qualifier = site.ambiguousSymbol == true ? " · multiple functions share this symbol" : ""
+            return "Code evidence · Nearby hostname literals · \(site.function)\(qualifier) · \(names.joined(separator: ", "))"
+        }
+        guard !hints.isEmpty || report.networkCallSiteLimit != nil else { return "" }
+        var html = "<h4>Main executable · networking functions</h4>"
+        if let limit = report.networkCallSiteLimit { html += "<p>Code evidence coverage · \(escape(limit))</p>" }
+        guard !hints.isEmpty else { return html }
+        html += "<p>The hostname appears in the same function as a networking call. Its use as a request argument is unverified.</p><ul>"
+        for hint in hints.prefix(limit) { html += "<li>\(escape(hint))</li>" }
+        if hints.count > limit { html += "<li>\(hints.count - limit) further functions appear in the JSON report.</li>" }
+        return html + "</ul>"
     }
 
     private static func renderSummary(_ summary: RunSummary) -> String {
@@ -112,7 +181,7 @@ public enum HTMLExporter {
         s += row("Surprising events",         "\(summary.surprisingEventCount)")
         s += "</table>"
         if !summary.topRemoteHosts.isEmpty {
-            s += "<h3>Top remote hosts</h3><table><tr><th>Host</th><th>Conns</th><th>Bytes Tx</th><th>Bytes Rx</th></tr>"
+            s += "<h3>Reported remote hosts and addresses</h3><table><tr><th>Host</th><th>Conns</th><th>Bytes Tx</th><th>Bytes Rx</th></tr>"
             for h in summary.topRemoteHosts {
                 s += "<tr><td>\(escape(h.host))</td><td>\(h.connectionCount)</td><td>\(h.bytesSent)</td><td>\(h.bytesReceived)</td></tr>"
             }
@@ -132,8 +201,7 @@ public enum HTMLExporter {
             case .file(let f):
                 s += "<tr><td>\(formatDate(f.timestamp))</td><td>file.\(f.op.rawValue)</td><td>[\(f.pid)] \(escape(f.path)) <em>\(escape(f.risk.rawValue))</em></td></tr>"
             case .network(let n):
-                let host = n.remoteHostname ?? n.remoteEndpoint.address
-                s += "<tr><td>\(formatDate(n.lastSeen))</td><td>net.\(n.netProto.rawValue)</td><td>[\(n.pid)] \(escape(host)):\(n.remoteEndpoint.port)</td></tr>"
+                s += "<tr><td>\(formatDate(n.lastSeen))</td><td>net.\(n.netProto.rawValue)</td><td>Observed during run · \(escape(n.processName)) [\(n.pid)] · \(escape(n.observedEndpointLabel))</td></tr>"
             }
         }
         s += "</table></section>"

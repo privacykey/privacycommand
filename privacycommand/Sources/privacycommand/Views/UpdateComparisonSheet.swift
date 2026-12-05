@@ -193,6 +193,9 @@ struct UpdateComparisonSheet: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 headlineCard(diff)
+                ForEach(diff.coverageNotes, id: \.self) { note in
+                    Text(note).font(.caption).foregroundStyle(.secondary)
+                }
                 Text("Static-only comparison — the new version was downloaded but never launched.")
                     .font(.caption).foregroundStyle(.secondary)
 
@@ -319,7 +322,7 @@ struct UpdateComparisonSheet: View {
                     diffList("Removed", items: s.removed, color: .red, symbol: "minus")
                 }
                 if !s.modified.isEmpty {
-                    modifiedList("Modified — build token only", changes: s.modified)
+                    modifiedList(s.modifiedLabel, changes: s.modified)
                 }
             }
             .padding(8)

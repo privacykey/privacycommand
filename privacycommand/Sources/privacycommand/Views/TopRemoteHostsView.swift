@@ -32,7 +32,7 @@ struct TopRemoteHostsView: View {
                 refreshPicker
             }
             if hosts.isEmpty {
-                Text("No connections in the selected window.")
+                Text("No connections observed in the selected window.")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 ForEach(hosts.prefix(8), id: \.host) { h in
@@ -108,7 +108,7 @@ struct TopRemoteHostsView: View {
         let filtered = cutoff.map { c in networkEvents.filter { $0.lastSeen >= c } }
             ?? networkEvents
         let grouped = Dictionary(grouping: filtered,
-                                 by: { $0.remoteHostname ?? $0.remoteEndpoint.address })
+                                 by: { $0.connectionHostname ?? $0.remoteEndpoint.address })
         let aggregated = grouped.map { (host, evs) in
             HostFrequency(host: host,
                           bytesSent: evs.reduce(0) { $0 + $1.bytesSent },

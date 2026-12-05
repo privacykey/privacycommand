@@ -86,6 +86,12 @@ public struct StackFrame: Codable, Hashable, Sendable, Identifiable {
 public struct NetworkEvent: Codable, Hashable, Sendable, Identifiable {
     public enum NetProto: String, Codable, Hashable, Sendable { case tcp, udp, other }
 
+    public enum HostnameSource: String, Codable, Hashable, Sendable {
+        case reverseDNS
+        /// The guest wire protocol supplied a name without its lookup method.
+        case guestReported
+    }
+
     public struct Endpoint: Codable, Hashable, Sendable {
         public let address: String   // numeric form
         public let port: UInt16
@@ -115,6 +121,8 @@ public struct NetworkEvent: Codable, Hashable, Sendable, Identifiable {
     public let localEndpoint: Endpoint
     public let remoteEndpoint: Endpoint
     public let remoteHostname: String?
+    /// Absent in historical reports and when the lookup method was not recorded.
+    public let remoteHostnameSource: HostnameSource?
     public let bytesSent: UInt64
     public let bytesReceived: UInt64
     public let tlsSNI: String?
@@ -124,6 +132,35 @@ public struct NetworkEvent: Codable, Hashable, Sendable, Identifiable {
     /// runtime tracer (Tier 2). `nil` for lsof-polled events, which have no
     /// call-stack visibility. The first frame is the closest to the syscall.
     public let callStack: [StackFrame]?
+
+    /// The TLS name is attached to this connection. A reverse lookup of a
+    /// shared IP, or a separate forward DNS query, cannot supply this value.
+    public var connectionHostname: String? {
+        guard var name = tlsSNI?.lowercased() else { return nil }
+        if name.hasSuffix(".") { name.removeLast() }
+        guard name.utf8.count <= 253, DomainValidator.isLikelyDomain(name) else { return nil }
+        return name
+    }
+
+    public var observedNameLabel: String? {
+        var names: [String] = []
+        if let tlsSNI, !tlsSNI.isEmpty { names.append("TLS SNI · \(tlsSNI)") }
+        if let remoteHostname, !remoteHostname.isEmpty {
+            switch remoteHostnameSource {
+            case .reverseDNS: names.append("Reverse DNS · \(remoteHostname)")
+            case .guestReported: names.append("Guest-reported name · \(remoteHostname)")
+            case nil: names.append("Name of unknown origin · \(remoteHostname)")
+            }
+        }
+        return names.isEmpty ? nil : names.joined(separator: " · ")
+    }
+
+    public var observedEndpointLabel: String {
+        let address = remoteEndpoint.address
+        let host = address.contains(":") ? "[\(address)]" : address
+        let endpoint = "\(host):\(remoteEndpoint.port)"
+        return [endpoint, observedNameLabel].compactMap { $0 }.joined(separator: " · ")
+    }
 
     public init(
         id: UUID = .init(),
@@ -136,6 +173,7 @@ public struct NetworkEvent: Codable, Hashable, Sendable, Identifiable {
         localEndpoint: Endpoint,
         remoteEndpoint: Endpoint,
         remoteHostname: String?,
+        remoteHostnameSource: HostnameSource? = nil,
         bytesSent: UInt64,
         bytesReceived: UInt64,
         tlsSNI: String?,
@@ -153,6 +191,7 @@ public struct NetworkEvent: Codable, Hashable, Sendable, Identifiable {
         self.localEndpoint = localEndpoint
         self.remoteEndpoint = remoteEndpoint
         self.remoteHostname = remoteHostname
+        self.remoteHostnameSource = remoteHostnameSource
         self.bytesSent = bytesSent
         self.bytesReceived = bytesReceived
         self.tlsSNI = tlsSNI

@@ -111,7 +111,7 @@ public enum MachOInspector {
                 }
                 offset = UInt64(swapped ? raw.byteSwapped : raw)
             }
-            guard offset + 4 <= UInt64(data.count) else { continue }
+            guard offset <= UInt64(data.count - 4) else { continue }
             let sliceMagic = data.withUnsafeBytes {
                 $0.baseAddress!.advanced(by: Int(offset)).loadUnaligned(as: UInt32.self)
             }
@@ -120,6 +120,99 @@ public enum MachOInspector {
             if isMachO { out.append((Int(offset), sliceIs64)) }
         }
         return out
+    }
+
+    struct EvidenceSlice {
+        let slice: HostnameEvidence.Slice
+        let signatureRange: Range<Int>?
+    }
+
+    /// Coordinates from the prefix already read by the string scanner.
+    /// A fat entry needs a readable, matching thin header before attribution.
+    static func evidenceSlices(in data: Data, fileSize: Int) -> [EvidenceSlice] {
+        guard data.count >= 4, fileSize >= data.count else { return [] }
+        return data.withUnsafeBytes { bytes in
+            func word(_ offset: Int) -> UInt32 {
+                bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+            }
+            func thin(_ start: Int, _ size: Int) -> EvidenceSlice? {
+                guard size >= 28, data.count - start >= 28 else { return nil }
+                let magic = word(start)
+                let is64 = magic == mh_magic_64 || magic == mh_cigam_64
+                let headerSize = is64 ? 32 : 28
+                guard is64 || magic == mh_magic || magic == mh_cigam,
+                      size >= headerSize, data.count - start >= headerSize else { return nil }
+                let swap = magic == mh_cigam || magic == mh_cigam_64
+                func u32(_ offset: Int) -> Int {
+                    let value = word(offset)
+                    return Int(swap ? value.byteSwapped : value)
+                }
+                let cpu = UInt32(u32(start + 4))
+                let slice = HostnameEvidence.Slice(architecture: archName(cputype: Int32(bitPattern: cpu)),
+                                                   cpuType: cpu, cpuSubtype: UInt32(u32(start + 8)),
+                                                   offset: start, length: size, headerRead: true)
+                var cursor = start + headerSize
+                let commandsSize = u32(start + 20)
+                guard commandsSize <= min(size, data.count - start) - headerSize else {
+                    return EvidenceSlice(slice: slice, signatureRange: nil)
+                }
+                let end = cursor + commandsSize
+                var signature: Range<Int>?
+                for _ in 0..<min(u32(start + 16), commandsSize / 8) {
+                    guard end - cursor >= 8 else { break }
+                    let length = u32(cursor + 4)
+                    guard length >= 8, length <= end - cursor else { break }
+                    if u32(cursor) == 0x1d, length >= 16 {
+                        let offset = u32(cursor + 8)
+                        let count = u32(cursor + 12)
+                        if offset >= headerSize + commandsSize, offset <= size, count > 0, count <= size - offset {
+                            signature = (start + offset)..<(start + offset + count)
+                        }
+                    }
+                    cursor += length
+                }
+                return EvidenceSlice(slice: slice, signatureRange: signature)
+            }
+            let magic = word(0)
+            let fat64 = magic == fat64Magic || magic == fat64MagicSwapped
+            guard fat64 || magic == fatMagic || magic == fatMagicSwapped else {
+                return thin(0, fileSize).map { [$0] } ?? []
+            }
+            guard data.count >= 8 else { return [] }
+            let swap = magic == fatMagicSwapped || magic == fat64MagicSwapped
+            func u32(_ offset: Int) -> UInt32 {
+                let value = word(offset)
+                return swap ? value.byteSwapped : value
+            }
+            func width(_ offset: Int) -> UInt64 {
+                guard fat64 else { return UInt64(u32(offset)) }
+                let value = bytes.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+                return swap ? value.byteSwapped : value
+            }
+            let count = Int(u32(4))
+            let stride = fat64 ? 32 : 20
+            guard (1...32).contains(count), count <= (data.count - 8) / stride else { return [] }
+            let headerEnd = 8 + count * stride
+            return (0..<count).compactMap { index in
+                let entry = 8 + index * stride
+                let start = width(entry + 8)
+                let size = width(entry + (fat64 ? 16 : 12))
+                guard start >= UInt64(headerEnd), start <= UInt64(fileSize),
+                      size >= 28, size <= UInt64(fileSize) - start else { return nil }
+                let cpu = u32(entry)
+                let subtype = u32(entry + 4)
+                if start + 28 <= UInt64(data.count) {
+                    guard let candidate = thin(Int(start), Int(size)),
+                          candidate.slice.cpuType == cpu,
+                          candidate.slice.cpuSubtype == subtype else { return nil }
+                    return candidate
+                }
+                let declared = HostnameEvidence.Slice(architecture: archName(cputype: Int32(bitPattern: cpu)),
+                                                      cpuType: cpu, cpuSubtype: subtype, offset: Int(start),
+                                                      length: Int(size), headerRead: false)
+                return EvidenceSlice(slice: declared, signatureRange: nil)
+            }
+        }
     }
 
     /// The undefined **external** symbols a Mach-O imports — i.e. the

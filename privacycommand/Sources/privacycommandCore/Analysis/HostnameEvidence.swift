@@ -1,0 +1,399 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+/// Static hostname occurrences in the selected bundle. Older reports omit the entire index.
+public struct HostnameEvidence: Codable, Hashable, Sendable {
+    public struct Coverage: Codable, Hashable, Sendable {
+        public let mode: String
+        public let offset: Int
+        public let length: Int
+    }
+
+    public struct Slice: Codable, Hashable, Sendable {
+        public let architecture: String
+        public let cpuType: UInt32
+        public let cpuSubtype: UInt32
+        public let offset: Int
+        public let length: Int
+        public var headerRead: Bool? = nil
+    }
+
+    public struct Match: Codable, Hashable, Sendable {
+        public let host: String
+        public let encoding: String
+        public let offset: Int?
+        public let plistKey: String?
+        /// Number of detections in the file. Location fields identify one representative.
+        public var count: Int
+        public var slice: Slice? = nil
+        public var region: String? = nil
+        public var byteLength: Int? = nil
+        var sliceIndex: Int? = nil
+    }
+
+    public struct File: Codable, Hashable, Sendable, Identifiable {
+        public var id: String { path }
+        public let path: String
+        public let executable: Bool
+        public let size: Int?
+        public let bytesRead: Int
+        /// SHA-256 of the bytes buffered for hostname extraction, starting at byte zero.
+        public let sha256: String?
+        public let matches: [Match]
+        public let limits: [String]
+        public var component: String? = nil
+        public var coverage: [Coverage]? = nil
+        public var slices: [Slice]? = nil
+        /// When the scan read a prefix, this separate digest can identify the entire executable.
+        public var fullSHA256: String? = nil
+
+        public var verifiedDigest: String? {
+            guard let size, (1...ExecutableIdentity.maxFileSize).contains(size),
+                  (1...size).contains(bytesRead),
+                  let digest = bytesRead == size ? sha256 : fullSHA256,
+                  digest.utf8.count == 64,
+                  digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+            else { return nil }
+            return digest
+        }
+
+        public var sourceLabel: String {
+            "\(path) (\(executable ? "executable" : "resource"))"
+        }
+
+        public func verifiedExecutable(in bundle: URL) throws -> URL {
+            let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+            guard executable, !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
+                  !path.utf8.contains(0), let size, let digest = verifiedDigest
+            else { throw VerificationError.unverified }
+            let root = bundle.standardizedFileURL.resolvingSymlinksInPath()
+            let url = root.appendingPathComponent(path).standardizedFileURL.resolvingSymlinksInPath()
+            guard url.path.hasPrefix(root.path + "/") else { throw VerificationError.unverified }
+            // The selected path may have been replaced since the scan. Avoid
+            // blocking on a FIFO or following a newly substituted symlink.
+            let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw VerificationError.unverified }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? handle.close() }
+            guard let identity = ExecutableIdentity(handle), identity.size == size,
+                  try identity.digest(on: handle, prefix: Data()) == digest,
+                  identity.stillNames(url) else { throw VerificationError.unverified }
+            return url
+        }
+    }
+
+    public enum VerificationError: LocalizedError {
+        case unverified
+        public var errorDescription: String? { "The exact executable could not be verified. Reopen the app and scan this build again." }
+    }
+
+    public static let currentVersion = 1
+    public let version: Int
+    public internal(set) var artifactSHA256: String? = nil
+    public private(set) var files: [File] = []
+    public private(set) var limits: [String] = []
+    public var complete: Bool { limits.isEmpty && files.allSatisfy { $0.limits.isEmpty } }
+
+    static let maxMatches = 4_096
+    private var remainingMatches = maxMatches
+
+    init(version: Int = HostnameEvidence.currentVersion) { self.version = version }
+
+    private enum CodingKeys: String, CodingKey { case version, files, limits, artifactSHA256 }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decode(Int.self, forKey: .version)
+        guard version == Self.currentVersion else {
+            limit("Unsupported hostname evidence version")
+            return
+        }
+        artifactSHA256 = try container.decodeIfPresent(String.self, forKey: .artifactSHA256)
+        limits = try container.decode([String].self, forKey: .limits)
+        let decoded = try container.decode([File].self, forKey: .files)
+        for file in decoded { append(file) }
+    }
+
+    mutating func limit(_ reason: String) {
+        if !limits.contains(reason) { limits.append(reason) }
+    }
+
+    mutating func append(_ other: HostnameEvidence) {
+        for file in other.files { append(file) }
+        artifactSHA256 = artifactSHA256 ?? other.artifactSHA256
+        for reason in other.limits { limit(reason) }
+        files.sort { $0.path < $1.path }
+    }
+
+    mutating func record(_ source: URL, in root: URL, executable: Bool, sample: HostnameSample) {
+        let prefix = root.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+        let path = source.standardizedFileURL.resolvingSymlinksInPath().path
+        guard path.hasPrefix(prefix) else { limit("File outside selected bundle"); return }
+        let relative = String(path.dropFirst(prefix.count))
+        let enclosing = relative.split(separator: "/").dropLast().last {
+            ["app", "framework", "xpc", "appex", "bundle", "plugin"].contains(
+                ($0 as NSString).pathExtension.lowercased())
+        }
+        let component = enclosing.map(String.init) ?? root.lastPathComponent
+        append(File(path: relative, executable: executable,
+                    size: sample.size, bytesRead: sample.bytesRead, sha256: sample.sha256,
+                    matches: sample.hits.values.sorted { $0.host < $1.host }, limits: sample.limits.sorted(),
+                    component: component, coverage: sample.coverage,
+                    slices: sample.slices.isEmpty ? nil : sample.slices, fullSHA256: sample.fullSHA256))
+    }
+
+    private mutating func append(_ file: File) {
+        let matches = Array(file.matches.prefix(remainingMatches))
+        if matches.count < file.matches.count { limit("Report occurrence limit") }
+        remainingMatches -= matches.count
+        files.append(File(path: file.path, executable: file.executable, size: file.size,
+                          bytesRead: file.bytesRead, sha256: file.sha256, matches: matches,
+                          limits: file.limits, component: file.component, coverage: file.coverage,
+                          slices: file.slices, fullSHA256: file.fullSHA256))
+    }
+}
+
+extension HostnameEvidence.File {
+    private enum CodingKeys: String, CodingKey {
+        case path, executable, size, bytesRead, sha256, matches, limits, component, coverage, slices, fullSHA256
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        path = try fields.decode(String.self, forKey: .path)
+        executable = try fields.decode(Bool.self, forKey: .executable)
+        size = try fields.decodeIfPresent(Int.self, forKey: .size)
+        bytesRead = try fields.decode(Int.self, forKey: .bytesRead)
+        sha256 = try fields.decodeIfPresent(String.self, forKey: .sha256)
+        fullSHA256 = try fields.decodeIfPresent(String.self, forKey: .fullSHA256)
+        limits = try fields.decode([String].self, forKey: .limits)
+        component = try fields.decodeIfPresent(String.self, forKey: .component)
+        coverage = try fields.decodeIfPresent([HostnameEvidence.Coverage].self, forKey: .coverage)
+        let fileSlices = try fields.decodeIfPresent([HostnameEvidence.Slice].self, forKey: .slices)
+        slices = fileSlices
+        matches = try fields.decode([HostnameEvidence.Match].self, forKey: .matches).map { match in
+            guard let index = match.sliceIndex else { return match }
+            guard match.slice == nil, let fileSlices, fileSlices.indices.contains(index) else {
+                throw DecodingError.dataCorruptedError(forKey: .matches, in: fields,
+                                                       debugDescription: "Invalid hostname evidence slice index")
+            }
+            var restored = match
+            restored.slice = fileSlices[index]
+            restored.sliceIndex = nil
+            return restored
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(path, forKey: .path)
+        try fields.encode(executable, forKey: .executable)
+        try fields.encodeIfPresent(size, forKey: .size)
+        try fields.encode(bytesRead, forKey: .bytesRead)
+        try fields.encodeIfPresent(sha256, forKey: .sha256)
+        try fields.encodeIfPresent(fullSHA256, forKey: .fullSHA256)
+        try fields.encode(limits, forKey: .limits)
+        try fields.encodeIfPresent(component, forKey: .component)
+        try fields.encodeIfPresent(coverage, forKey: .coverage)
+        try fields.encodeIfPresent(slices, forKey: .slices)
+        // Keep inline slice support for saved reports and slices absent from a file's table.
+        try fields.encode(matches.map { match in
+            guard let slice = match.slice, let index = slices?.firstIndex(of: slice) else { return match }
+            var reference = match
+            reference.slice = nil
+            reference.sliceIndex = index
+            return reference
+        }, forKey: .matches)
+    }
+}
+
+/// Snapshot of the opened inode. The prefix is the buffer that yielded the matches;
+/// the remaining bytes come from that same handle. A size or timestamp change during
+/// the read makes the full digest unavailable. Comparing the path again detects replacement.
+struct ExecutableIdentity: Equatable {
+    static let maxFileSize = 256 * 1024 * 1024
+    private let device: dev_t
+    private let inode: ino_t
+    let size: Int
+    private let modifiedSeconds: Int
+    private let modifiedNanos: Int
+    private let changedSeconds: Int
+    private let changedNanos: Int
+
+    init?(_ handle: FileHandle) {
+        var info = stat()
+        guard fstat(handle.fileDescriptor, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size > 0, info.st_size <= Self.maxFileSize else { return nil }
+        self.init(info)
+    }
+
+    private init(_ info: stat) {
+        device = info.st_dev
+        inode = info.st_ino
+        size = Int(info.st_size)
+        modifiedSeconds = info.st_mtimespec.tv_sec
+        modifiedNanos = info.st_mtimespec.tv_nsec
+        changedSeconds = info.st_ctimespec.tv_sec
+        changedNanos = info.st_ctimespec.tv_nsec
+    }
+
+    func stillNames(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
+            && self == Self(info)
+    }
+
+    func digest(on handle: FileHandle, prefix: Data) throws -> String? {
+        guard try handle.offset() == prefix.count, prefix.count <= size else { return nil }
+        var remaining = size - prefix.count
+        var hasher = SHA256()
+        hasher.update(data: prefix)
+        while remaining > 0 {
+            let read = try autoreleasepool {
+                guard let chunk = try handle.read(upToCount: min(remaining, 1024 * 1024)) else { return 0 }
+                hasher.update(data: chunk)
+                return chunk.count
+            }
+            guard read > 0 else { return nil }
+            remaining -= read
+        }
+        guard Self(handle) == self else { return nil }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Accumulated during the same reads as the legacy scanner. Scoring inputs stay independent.
+struct HostnameSample: Hashable, Sendable {
+    var size: Int?
+    var bytesRead = 0
+    var sha256: String?
+    var fullSHA256: String?
+    var coverage: [HostnameEvidence.Coverage] = []
+    var slices: [HostnameEvidence.Slice] = []
+    var limits: Set<String> = []
+    var hits: [String: HostnameEvidence.Match] = [:]
+    let matchLimit: Int
+
+    init(matchLimit: Int = 256) { self.matchLimit = matchLimit }
+
+    mutating func finish(data: Data, fileSize: Int) {
+        size = fileSize
+        bytesRead = data.count
+        if coverage.isEmpty {
+            coverage = [.init(mode: "Read", offset: 0, length: data.count)]
+        }
+        if data.count < fileSize { limits.insert("Byte limit") }
+        if !hits.isEmpty {
+            sha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
+    mutating func applySlices(_ slices: [MachOInspector.EvidenceSlice]) {
+        self.slices = slices.map(\.slice)
+        for (host, var match) in hits {
+            guard let offset = match.offset, let count = match.byteLength else { continue }
+            let end = offset + count
+            let candidates = slices.filter {
+                $0.slice.headerRead == true && offset >= $0.slice.offset
+                    && end <= $0.slice.offset + $0.slice.length
+            }
+            guard candidates.count == 1, let candidate = candidates.first else { continue }
+            match.slice = candidate.slice
+            if let signature = candidate.signatureRange, offset >= signature.lowerBound, end <= signature.upperBound {
+                match.region = "Code signature"
+            } else {
+                match.region = "Mach-O slice"
+            }
+            hits[host] = match
+        }
+    }
+
+    // Treat an entire URL as one token. A hostname-shaped credential, query value
+    // or path segment inside it must never become independent destination evidence.
+    private static let pathOrEmailDelimiters: Set<unichar> = [47, 92, 64] // slash, backslash, at sign
+    private static let tokens = try! NSRegularExpression(
+        pattern: #"(?i)https?://[^\s"'<>\\]+|[a-z0-9_.-]+"#)
+
+    mutating func collect(_ text: String, encoding: String, offset: Int? = nil,
+                          stride: Int = 1, plistKey: String? = nil, bareHosts: Bool = true,
+                          truncatedEnd: Bool = false) {
+        guard text.utf8.contains(46) else { return }
+        let ns = text as NSString
+        Self.tokens.enumerateMatches(in: text, range: NSRange(location: 0, length: ns.length)) { match, _, stop in
+            guard let match, !truncatedEnd || NSMaxRange(match.range) < ns.length else { return }
+            let token = ns.substring(with: match.range)
+            let rawHost: String
+            if token.lowercased().hasPrefix("http://") || token.lowercased().hasPrefix("https://") {
+                guard let name = URLComponents(string: token)?.host else { return }
+                rawHost = name.lowercased()
+            } else {
+                guard bareHosts else { return }
+                // A path component can be a valid DNS name (for example an
+                // Xcode target ending in .build). It is not a bare hostname.
+                let start = match.range.location, end = NSMaxRange(match.range)
+                if start > 0, Self.pathOrEmailDelimiters.contains(ns.character(at: start - 1)) { return }
+                if end < ns.length, Self.pathOrEmailDelimiters.contains(ns.character(at: end)) { return }
+                rawHost = token.lowercased()
+            }
+            let host = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
+            guard host.utf8.contains(46), DomainValidator.isLikelyDomain(host) else { return }
+            if hits[host] != nil {
+                hits[host]?.count += 1
+            } else if hits.count < matchLimit {
+                // Binary runs are ASCII (including the supported UTF-16LE subset).
+                // Resource text may have variable-width UTF-8.
+                let location = offset.flatMap { base -> Int? in
+                    if encoding == "Text" {
+                        guard let start = Range(match.range, in: text)?.lowerBound else { return nil }
+                        return base + text.utf8.distance(from: text.utf8.startIndex, to: start)
+                    }
+                    return base + match.range.location * stride
+                }
+                let length = location == nil ? nil : token.utf8.count * stride
+                hits[host] = .init(host: host, encoding: encoding, offset: location, plistKey: plistKey,
+                                  count: 1, byteLength: length)
+            } else {
+                limits.insert("Occurrence limit")
+                stop.pointee = true
+            }
+        }
+    }
+}
+
+/// Keep human-readable coordinates consistent in the desktop view, copied rows and exports.
+public extension HostnameEvidence.Match {
+    var locationSummary: String {
+        var parts = [encoding]
+        if let offset { parts.append("first at byte \(offset)") }
+        else if let plistKey { parts.append("key \(plistKey)") }
+        else { parts.append("original byte location unavailable") }
+        if let slice { parts.append(slice.architecture) }
+        if let region { parts.append(region) }
+        if encoding.hasPrefix("Decoded") { parts.append("no direct literal reference") }
+        parts.append(count == 1 ? "1 occurrence" : "\(count) occurrences")
+        return parts.joined(separator: " · ")
+    }
+}
+
+public extension HostnameEvidence.File {
+    var identitySummary: String {
+        var parts: [String] = []
+        if let sha256, bytesRead != size { parts.append("SHA-256 of first \(bytesRead) bytes · \(sha256)") }
+        if let verifiedDigest { parts.append("Full file SHA-256 · \(verifiedDigest)") }
+        else { parts.append("Full file identity unavailable") }
+        return parts.joined(separator: " · ")
+    }
+
+    var coverageSummary: String {
+        let read = size.map { "\(bytesRead) of \($0) bytes read" } ?? "\(bytesRead) bytes read · size unknown"
+        let modes = (coverage ?? []).map { "\($0.mode) from byte \($0.offset) for \($0.length) bytes" }
+        let sliceCoverage = (slices ?? []).map { slice in
+            let readInSlice = slice.offset >= 0 && slice.offset < bytesRead
+                ? min(max(0, slice.length), bytesRead - slice.offset) : 0
+            return "\(slice.architecture) slice · \(readInSlice) of \(slice.length) bytes read"
+        }
+        return ([read] + modes + sliceCoverage + limits).joined(separator: " · ")
+    }
+}

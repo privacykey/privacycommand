@@ -89,13 +89,22 @@ public enum DisassemblyAnalyzer {
         /// Host / URL-looking string literals found inside this function's
         /// body — best-effort candidate destinations.
         public let hostHints: [String]
+        /// The disassembly contained multiple labels with this name.
+        public let ambiguousSymbol: Bool?
 
         public init(function: String, address: String? = nil,
-                    calls: [ExternalCall], hostHints: [String]) {
+                    calls: [ExternalCall], hostHints: [String], ambiguousSymbol: Bool? = nil) {
             self.function = function
             self.address = address
             self.calls = calls
             self.hostHints = hostHints
+            self.ambiguousSymbol = ambiguousSymbol
+        }
+
+        public var nearbyHostnames: [String] {
+            var sample = HostnameSample()
+            for literal in hostHints { sample.collect(literal, encoding: "Code hint") }
+            return sample.hits.keys.sorted()
         }
 
         /// Total networking call count across all symbols, used for ranking.
@@ -201,6 +210,7 @@ public enum DisassemblyAnalyzer {
         // appears) and bucket networking-category stub calls + host-looking
         // literals under it.
         var currentFunction: String? = nil
+        var seenFunctions = Set<String>(), repeatedFunctions = Set<String>()
         var fnNetCalls: [String: [String: Int]] = [:]   // fn -> symbol -> count
         var fnHostHints: [String: [String]] = [:]       // fn -> ordered hints
         var fnHostSeen: [String: Set<String>] = [:]      // fn -> dedup set
@@ -286,6 +296,7 @@ public enum DisassemblyAnalyzer {
                 totalFns += 1
                 // `s` is a bare `label:` line; drop the trailing colon.
                 let name = String(s.trimmingCharacters(in: .whitespaces).dropLast())
+                if !seenFunctions.insert(name).inserted { repeatedFunctions.insert(name) }
                 currentFunction = name
                 awaitingAddressFor = name
             }
@@ -323,7 +334,7 @@ public enum DisassemblyAnalyzer {
                     return $0.symbol < $1.symbol
                 }
             return NetworkCallSite(function: fn, address: fnAddress[fn], calls: fnCalls,
-                                   hostHints: fnHostHints[fn] ?? [])
+                                   hostHints: fnHostHints[fn] ?? [], ambiguousSymbol: repeatedFunctions.contains(fn) ? true : nil)
         }
         .sorted {
             if $0.totalCallCount != $1.totalCallCount { return $0.totalCallCount > $1.totalCallCount }
@@ -358,6 +369,13 @@ public enum DisassemblyAnalyzer {
     public static func disassemble(executable: URL,
                                    maxBytes: Int = 4 * 1024 * 1024,
                                    timeout: TimeInterval = 20) -> String? {
+        scanDisassembly(executable: executable, maxBytes: maxBytes, timeout: timeout).text
+    }
+
+    /// Drain stdout as the tool runs. A full pipe can otherwise stall objdump
+    /// before its first useful page of output reaches the report.
+    static func scanDisassembly(executable: URL, maxBytes: Int = 4 * 1024 * 1024,
+                                timeout: TimeInterval = 20) -> (text: String?, limit: String?) {
         let roots = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin",
                      "/Library/Developer/CommandLineTools/usr/bin"]
         let fm = FileManager.default
@@ -372,16 +390,44 @@ public enum DisassemblyAnalyzer {
             let p = "\(root)/otool"
             if fm.isExecutableFile(atPath: p) { tool = (p, ["-tV"]) }
         }
-        guard let tool else { return nil }
-        let result = ProcessRunner.runSync(launchPath: tool.path,
-                                           arguments: tool.args + [executable.path],
-                                           timeout: timeout)
-        guard !result.stdout.isEmpty else { return nil }
-        let utf8 = result.stdout.utf8
-        if utf8.count > maxBytes {
-            return String(decoding: Array(utf8.prefix(maxBytes)), as: UTF8.self)
+        guard let tool else { return (nil, "Disassembler unavailable") }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool.path)
+        process.arguments = tool.args + [executable.path]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return (nil, "Disassembler failed to launch") }
+        let watchdog = DispatchWorkItem {
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
         }
-        return result.stdout
+        let deadline = DispatchTime.now() + timeout
+        DispatchQueue.global().asyncAfter(deadline: deadline, execute: watchdog)
+        defer { watchdog.cancel() }
+
+        let cap = max(0, maxBytes)
+        var bytes = Data(), limit: String?
+        while true {
+            let chunk = pipe.fileHandleForReading.readData(ofLength: 64 * 1024)
+            if chunk.isEmpty { break }
+            let room = cap - bytes.count
+            bytes.append(chunk.prefix(room))
+            if chunk.count > room {
+                limit = "Disassembly output limit"
+                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                break
+            }
+        }
+        process.waitUntilExit()
+        if limit == nil, process.terminationStatus != 0 {
+            limit = DispatchTime.now() >= deadline ? "Disassembly deadline" : "Disassembler exited early"
+        }
+        if limit != nil {
+            // The partial final instruction or symbol is not evidence.
+            bytes = bytes.prefix(upTo: bytes.lastIndex(of: 10) ?? bytes.startIndex)
+        }
+        guard !bytes.isEmpty else { return (nil, limit ?? "No disassembly returned") }
+        return (String(decoding: bytes, as: UTF8.self), limit)
     }
 
     /// True when a string literal looks like a hostname or URL — used to

@@ -124,6 +124,7 @@
 		0BBBBBBB000000000000C142 /* BatchAppResult.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C142 /* BatchAppResult.swift */; };
 		0BBBBBBB000000000000C143 /* BatchAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C143 /* BatchAnalyzer.swift */; };
 		0BBBBBBB000000000000C150 /* EmbeddedResourceScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C150 /* EmbeddedResourceScanner.swift */; };
+		0BBBBBBB000000000000C16F /* HostnameEvidence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C16F /* HostnameEvidence.swift */; };
 		0BBBBBBB000000000000C151 /* AppRuntimeDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C151 /* AppRuntimeDetector.swift */; };
 		0BBBBBBB000000000000C152 /* AppExtensionScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C152 /* AppExtensionScanner.swift */; };
 		0BBBBBBB000000000000C153 /* RequiredReasonAPIs.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C153 /* RequiredReasonAPIs.swift */; };
@@ -362,6 +363,7 @@
 		0FFFFFFF000000000000C142 /* BatchAppResult.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BatchAppResult.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000C143 /* BatchAnalyzer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BatchAnalyzer.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000C150 /* EmbeddedResourceScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedResourceScanner.swift; sourceTree = "<group>"; };
+		0FFFFFFF000000000000C16F /* HostnameEvidence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostnameEvidence.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000C151 /* AppRuntimeDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppRuntimeDetector.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000C152 /* AppExtensionScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppExtensionScanner.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000C153 /* RequiredReasonAPIs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RequiredReasonAPIs.swift; sourceTree = "<group>"; };
@@ -659,6 +661,7 @@
 				0FFFFFFF000000000000C152 /* AppExtensionScanner.swift */,
 				0FFFFFFF000000000000C151 /* AppRuntimeDetector.swift */,
 				0FFFFFFF000000000000C150 /* EmbeddedResourceScanner.swift */,
+				0FFFFFFF000000000000C16F /* HostnameEvidence.swift */,
 				0FFFFFFF000000000000C116 /* SandboxContainerInspector.swift */,
 				0FFFFFFF000000000000C117 /* BTMAuditor.swift */,
 				0FFFFFFF000000000000C118 /* NotarizationDeepDive.swift */,
@@ -1109,6 +1112,7 @@
 				0BBBBBBB000000000000C152 /* AppExtensionScanner.swift in Sources */,
 				0BBBBBBB000000000000C151 /* AppRuntimeDetector.swift in Sources */,
 				0BBBBBBB000000000000C150 /* EmbeddedResourceScanner.swift in Sources */,
+				0BBBBBBB000000000000C16F /* HostnameEvidence.swift in Sources */,
 				0BBBBBBB000000000000C116 /* SandboxContainerInspector.swift in Sources */,
 				0BBBBBBB000000000000C117 /* BTMAuditor.swift in Sources */,
 				0BBBBBBB000000000000C125 /* MalimiteImporter.swift in Sources */,

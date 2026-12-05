@@ -48,6 +48,195 @@ final class BinaryStringScannerTests: XCTestCase {
                        "only the real hostname should survive; got \(result.domains.sorted())")
     }
 
+    func testEvidenceDropsHostnameCutOffByScanBudget() {
+        let prefix = Data("zoom.us\0api.example.co".utf8)
+        let result = BinaryStringScanner.scan(data: prefix, truncatedEnd: true, expired: { false })
+        XCTAssertEqual(Set(result.sample.hits.keys), ["zoom.us"])
+        XCTAssertTrue(result.domains.contains("api.example.co")) // Legacy aggregate policy.
+        XCTAssertEqual(result.sample.coverage.map(\.length), [prefix.count, prefix.count])
+    }
+
+    func testDeadlineRecordsSeparatePassCoverage() {
+        let payload = Data("zoom.us\0api.example.com".utf8)
+        var calls = 0
+        let result = BinaryStringScanner.scan(data: payload, expired: {
+            calls += 1
+            return calls > 15
+        })
+        XCTAssertEqual(Set(result.sample.hits.keys), ["zoom.us"])
+        XCTAssertEqual(result.sample.coverage.map(\.length), [15, 0])
+        XCTAssertTrue(result.sample.limits.contains("Scan deadline"))
+    }
+
+    func testEvidenceIdentifiesSignatureBytesInThinSlice() throws {
+        let url = makeFixture(named: "signed-slice", contents: "")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        // 64-bit ARM header, one LC_CODE_SIGNATURE command, then the sample bytes.
+        let words: [UInt32] = [0xfeedfacf, 0x0100000c, 0, 2, 1, 16, 0, 0,
+                               0x1d, 16, 48, 16]
+        var data = Data(words.flatMap { word in
+            withUnsafeBytes(of: word.littleEndian) { Array($0) }
+        })
+        data.append(contentsOf: "updates.test.com".utf8)
+        try data.write(to: url)
+        let result = BinaryStringScanner.scan(executable: url)
+        let match = try XCTUnwrap(result.sample.hits["updates.test.com"])
+        XCTAssertEqual(match.offset, 48)
+        XCTAssertEqual(match.slice?.architecture, "arm64")
+        XCTAssertEqual(match.region, "Code signature")
+    }
+
+    func testFatEvidenceKeepsSliceBeyondReadPrefix() throws {
+        let url = makeFixture(named: "fat-prefix", contents: "")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let header: [UInt32] = [0xcafebabe, 2, 0x0100000c, 0, 64, 64, 0,
+                                0x01000007, 3, 128, 64, 0]
+        let armHeader: [UInt32] = [0xfeedfacf, 0x0100000c, 0, 2, 0, 0, 0, 0]
+        var data = Data(header.flatMap { word in withUnsafeBytes(of: word.bigEndian) { Array($0) } })
+        data.append(Data(count: 64 - data.count))
+        data.append(contentsOf: armHeader.flatMap { word in withUnsafeBytes(of: word.littleEndian) { Array($0) } })
+        data.append(contentsOf: "api.example.com\0".utf8)
+        data.append(Data(count: 192 - data.count))
+        try data.write(to: url)
+
+        let result = BinaryStringScanner.scan(executable: url, maxBytes: 128)
+        XCTAssertEqual(result.sample.hits["api.example.com"]?.slice?.architecture, "arm64")
+        XCTAssertEqual(result.sample.slices.map(\.architecture), ["arm64", "x86_64"])
+        XCTAssertEqual(result.sample.slices.map(\.headerRead), [true, false])
+        XCTAssertEqual(result.sample.coverage.map(\.length), [128, 128])
+    }
+
+    func testTruncatedExecutableHasDistinctWholeIdentityAndRejectsChangedTail() throws {
+        let url = makeFixture(named: "Updater", contents: "")
+        let bundle = url.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: bundle) }
+        let prefix = Data("updates.example.com\0".utf8)
+        var bytes = prefix + Data(repeating: 65, count: 1024 * 1024 + 3)
+        try bytes.write(to: url)
+        let scan = BinaryStringScanner.scan(executable: url, symbols: [], maxBytes: prefix.count,
+                                            captureFullIdentity: true)
+        var evidence = HostnameEvidence()
+        evidence.record(url, in: bundle, executable: true, sample: scan.sample)
+        let json = try JSONEncoder().encode(evidence)
+        let stored = try JSONDecoder().decode(HostnameEvidence.self, from: json)
+        let file = try XCTUnwrap(stored.files.first)
+        XCTAssertEqual(file.matches.map(\.host), ["updates.example.com"])
+        XCTAssertEqual(file.bytesRead, prefix.count)
+        XCTAssertTrue(file.limits.contains("Byte limit"))
+        XCTAssertNotEqual(file.sha256, file.fullSHA256)
+        XCTAssertEqual(file.verifiedDigest, try ProvenanceReader.sha256(of: url))
+        XCTAssertEqual(try file.verifiedExecutable(in: bundle), url.resolvingSymlinksInPath())
+
+        bytes[bytes.count - 1] = 66
+        try bytes.write(to: url)
+        XCTAssertThrowsError(try file.verifiedExecutable(in: bundle))
+        let changed = BinaryStringScanner.scan(executable: url, symbols: [], maxBytes: prefix.count,
+                                               captureFullIdentity: true)
+        XCTAssertEqual(changed.sample.sha256, file.sha256)
+        XCTAssertNotEqual(changed.sample.fullSHA256, file.fullSHA256)
+    }
+
+    func testTailBudgetIsOnlySpentOnMatchedEligibleExecutables() throws {
+        let url = makeFixture(named: "Budget", contents: "")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let prefix = Data("updates.example.com\0".utf8)
+        try (Data(count: prefix.count) + Data(count: 16)).write(to: url)
+        var budget = 16
+        func scan() -> HostnameSample {
+            BinaryStringScanner.scan(executable: url, symbols: [], maxBytes: prefix.count,
+                                     timeoutSeconds: 5, remainingIdentityBytes: &budget).sample
+        }
+        XCTAssertNil(scan().fullSHA256)
+        XCTAssertEqual(budget, 16)
+        try (prefix + Data(count: 17)).write(to: url)
+        let clipped = scan()
+        XCTAssertNotNil(clipped.sha256)
+        XCTAssertNil(clipped.fullSHA256)
+        XCTAssertEqual(budget, 16)
+        try (prefix + Data(count: 16)).write(to: url)
+        XCTAssertNotNil(scan().fullSHA256)
+        XCTAssertEqual(budget, 0)
+
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: UInt64(ExecutableIdentity.maxFileSize) + 1)
+        try handle.close()
+        budget = ExecutableIdentity.maxFileSize + 1
+        let oversized = scan()
+        XCTAssertNotNil(oversized.sha256)
+        XCTAssertNil(oversized.fullSHA256)
+        XCTAssertEqual(budget, ExecutableIdentity.maxFileSize + 1)
+    }
+
+    func testIdentityDetectsReplacementAtOriginalPath() throws {
+        let url = makeFixture(named: "Updater", contents: "updates.example.com")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let identity = try XCTUnwrap(ExecutableIdentity(handle))
+        let prefix = try XCTUnwrap(try handle.read(upToCount: 8))
+        try Data("updates.example.net".utf8).write(to: url, options: .atomic)
+        // Digest reads from the opened inode. Its old identity must never verify
+        // the replacement now stored under the same path, even at the same length.
+        _ = try identity.digest(on: handle, prefix: prefix)
+        XCTAssertFalse(identity.stillNames(url))
+    }
+
+    func testEvidenceFindsMultipleURLsWithoutTreatingTheirContentsAsHosts() {
+        let payload = Data("https://api.example.com./cdn.example.net https://uploads.example.org/path?from=tracker.example.io".utf8)
+        let result = BinaryStringScanner.scan(data: payload)
+        XCTAssertEqual(Set(result.sample.hits.keys), ["api.example.com", "uploads.example.org"])
+    }
+
+    func testEvidenceRoundTripsArtifactDigest() throws {
+        var evidence = HostnameEvidence()
+        evidence.artifactSHA256 = String(repeating: "a", count: 64)
+        let encoded = try JSONEncoder().encode(evidence)
+        XCTAssertEqual(try JSONDecoder().decode(HostnameEvidence.self, from: encoded), evidence)
+    }
+
+    func testEvidenceEncodesFileSliceOnceAndReadsInlineSlice() throws {
+        let slice = HostnameEvidence.Slice(architecture: "arm64", cpuType: 0x0100000c,
+                                           cpuSubtype: 0, offset: 0, length: 64, headerRead: true)
+        var sample = HostnameSample()
+        sample.slices = [slice]
+        sample.hits["example.com"] = .init(host: "example.com", encoding: "ASCII", offset: 32,
+                                           plistKey: nil, count: 1, slice: slice, byteLength: 11)
+        var evidence = HostnameEvidence()
+        let root = URL(fileURLWithPath: "/test.app")
+        evidence.record(root.appendingPathComponent("helper"), in: root, executable: true, sample: sample)
+        let file = try XCTUnwrap(evidence.files.first)
+        let encoded = try JSONEncoder().encode(file)
+        XCTAssertEqual(try JSONDecoder().decode(HostnameEvidence.File.self, from: encoded), file)
+
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        var matches = try XCTUnwrap(object["matches"] as? [[String: Any]])
+        XCTAssertEqual(matches[0].removeValue(forKey: "sliceIndex") as? Int, 0)
+        XCTAssertNil(matches[0]["slice"])
+        matches[0]["slice"] = (object["slices"] as? [[String: Any]])?.first
+        object["matches"] = matches
+        let inline = try JSONSerialization.data(withJSONObject: object)
+        XCTAssertEqual(try JSONDecoder().decode(HostnameEvidence.File.self, from: inline), file)
+    }
+
+    func testEvidenceLimitsReportOccurrences() {
+        var evidence = HostnameEvidence()
+        var sample = HostnameSample()
+        for i in 0..<512 {
+            sample.collect("sample\(i).example.com", encoding: "ASCII")
+        }
+        XCTAssertEqual(sample.hits.count, 256)
+        XCTAssertTrue(sample.limits.contains("Occurrence limit"))
+
+        let root = URL(fileURLWithPath: "/test.app")
+        for i in 0..<17 {
+            evidence.record(root.appendingPathComponent("file\(i)"), in: root, executable: true, sample: sample)
+        }
+        XCTAssertEqual(evidence.files.flatMap(\.matches).count, 4096)
+        XCTAssertTrue(evidence.limits.contains("Report occurrence limit"))
+    }
+
     private func makeFixture(named: String, contents: String) -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

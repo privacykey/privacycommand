@@ -15,10 +15,9 @@ import Foundation
 ///     dozens of times in a second), bulk file enumeration, exfil
 ///     uploads.
 ///
-///   * **Undeclared destinations.** Network endpoints contacted at runtime
-///     that don't match any hard-coded URL/domain or ATS exception in the
-///     static report. Often perfectly benign (CDNs, third-party SDKs) but
-///     worth surfacing because the dev hasn't told us about them.
+///   * **Unmatched TLS names.** Connection-level server names absent from
+///     the selected scan and ATS entries. This compares the recorded names
+///     without attributing a connection to a particular bundle component.
 public enum BehaviorAnalyzer {
 
     public static func analyse(events: [DynamicEvent],
@@ -40,7 +39,7 @@ public enum BehaviorAnalyzer {
         struct Beacon { let host: String; let timestamps: [Date] }
         var byHost: [String: [Date]] = [:]
         for case .network(let n) in events {
-            let key = n.remoteHostname ?? n.tlsSNI ?? n.remoteEndpoint.address
+            let key = n.connectionHostname ?? n.remoteEndpoint.address
             byHost[key, default: []].append(n.firstSeen)
         }
 
@@ -84,7 +83,7 @@ public enum BehaviorAnalyzer {
             case .file(let f):
                 hits.append(Hit(key: "file:" + collapsePath(f.path), timestamp: f.timestamp))
             case .network(let n):
-                let host = n.remoteHostname ?? n.tlsSNI ?? n.remoteEndpoint.address
+                let host = n.connectionHostname ?? n.remoteEndpoint.address
                 hits.append(Hit(key: "host:" + host, timestamp: n.firstSeen))
             case .process: continue
             }
@@ -119,38 +118,32 @@ public enum BehaviorAnalyzer {
 
     private static func detectUndeclaredHosts(events: [DynamicEvent],
                                               staticReport: StaticReport) -> [BehaviorReport.Anomaly] {
-        // Build a haystack of declared hosts: hard-coded domains/URLs and
-        // ATS exception domains. Anything contacted at runtime that isn't
-        // in this set is "undeclared".
-        var declared = Set<String>()
-        for u in staticReport.hardcodedURLs {
-            if let host = URL(string: u)?.host?.lowercased() { declared.insert(host) }
+        // A reported name or a reverse lookup of a shared IP is not evidence
+        // of the name requested on a connection. Compare only TLS server names.
+        let observed = Set(events.compactMap { event -> String? in
+            guard case .network(let network) = event else { return nil }
+            return network.connectionHostname
+        })
+        guard !observed.isEmpty else { return [] }
+
+        var scanned = Set<String>()
+        if let evidence = staticReport.hostnameEvidence {
+            scanned.formUnion(evidence.files.flatMap { $0.matches.map(\.host) })
+        } else {
+            scanned.formUnion(staticReport.hardcodedDomains.map { $0.lowercased() })
+            scanned.formUnion(staticReport.hardcodedURLs.compactMap { URL(string: $0)?.host?.lowercased() })
         }
-        for d in staticReport.hardcodedDomains { declared.insert(d.lowercased()) }
         if let ats = staticReport.atsConfig {
-            for ex in ats.exceptionDomains { declared.insert(ex.domain.lowercased()) }
+            scanned.formUnion(ats.exceptionDomains.map { $0.domain.lowercased() })
         }
-
-        var contacted = Set<String>()
-        for case .network(let n) in events {
-            let host = (n.remoteHostname ?? n.tlsSNI)?.lowercased()
-            guard let host, !host.isEmpty else { continue }
-            contacted.insert(host)
-        }
-
-        let undeclared = contacted.filter { host in
-            // Match if any declared domain is a suffix of `host` (so
-            // `assets.example.com` matches a declared `example.com`).
-            !declared.contains(where: { host == $0 || host.hasSuffix("." + $0) })
-        }
-
-        guard !undeclared.isEmpty else { return [] }
+        let unmatched = observed.subtracting(scanned).sorted()
+        guard !unmatched.isEmpty else { return [] }
         return [BehaviorReport.Anomaly(
             kind: .undeclaredHost,
             severity: .low,
-            title: "Contacted \(undeclared.count) host\(undeclared.count == 1 ? "" : "s") not declared in the bundle",
-            summary: "These destinations didn't appear in the binary's hard-coded URLs / domains or any ATS exception. Often a CDN or third-party SDK.",
-            evidence: Array(undeclared.sorted().prefix(10)),
+            title: "Observed TLS names outside the selected scan",
+            summary: "These server names were recorded on connections and had no exact match in the scanned hostnames or ATS entries. The monitored build's identity is unverified.",
+            evidence: unmatched.prefix(10).map { "Observed during run · TLS SNI · \($0)" },
             kbArticleID: "behavior-undeclared-host")]
     }
 

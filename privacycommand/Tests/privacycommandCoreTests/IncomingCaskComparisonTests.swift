@@ -46,3 +46,126 @@ final class IncomingCaskComparisonTests: XCTestCase {
         XCTAssertTrue(result.diff.changedSections.isEmpty)
     }
 }
+
+extension IncomingCaskComparisonTests {
+    private func evidence(_ files: [String: String], limit: String? = nil, version: Int = 1) -> HostnameEvidence {
+        let root = Fix.bundle().url
+        var index = HostnameEvidence(version: version)
+        for (path, text) in files {
+            var sample = HostnameSample()
+            sample.collect(text, encoding: "ASCII", offset: 0)
+            sample.finish(data: Data(text.utf8), fileSize: text.utf8.count)
+            index.record(root.appendingPathComponent(path), in: root, executable: true, sample: sample)
+        }
+        if let limit { index.limit(limit) }
+        return index
+    }
+
+    private func compare(_ before: HostnameEvidence?, _ after: HostnameEvidence?) -> ReportDiff {
+        IncomingCaskComparison.compare(installed: Fix.report(hostnameEvidence: before),
+                                       incoming: Fix.report(hostnameEvidence: after)).diff
+    }
+
+    func testFilesystemComponentsAndEmailAreNotBareHostnames() {
+        var sample = HostnameSample()
+        sample.collect("/tmp/pkg.build/target.build/main.o ops@company.example.com updates.example.com",
+                       encoding: "ASCII")
+        XCTAssertEqual(Set(sample.hits.keys), ["updates.example.com"])
+    }
+
+    func testKnownHostnameInNewHelperAndNewHostnameInSameBuild() throws {
+        let old = evidence(["A": "updates.example.com"])
+        let new = evidence(["A": "updates.example.com", "B": "updates.example.com https://cdn.example.net/v2"])
+        let result = compare(old, new)
+        XCTAssertEqual(result.riskScoreDelta, 0)
+        let rows = try XCTUnwrap(result.changedSections.first { $0.title == "Hostname sources" }).added
+        XCTAssertTrue(rows.contains { $0.contains("B (executable)") && $0.contains("updates.example.com") && $0.contains("elsewhere") })
+        XCTAssertTrue(rows.contains { $0.contains("cdn.example.net") && $0.contains("new hostname") })
+        XCTAssertTrue(compare(old, old).changedSections.isEmpty)
+    }
+
+    func testInsufficientCoverageNeverConfirmsHostnameRemovalOrAddition() throws {
+        let full = evidence(["UpdateHelper": "updates.example.com"])
+        for partial in [nil, evidence([:], limit: "Resource count limit"), evidence([:], version: 99)] {
+            for result in [compare(full, partial), compare(partial, full)] {
+                XCTAssertFalse(result.coverageNotes.isEmpty)
+                let section = try XCTUnwrap(result.changedSections.first { $0.title == "Hostname sources" })
+                XCTAssertTrue(section.added.isEmpty && section.removed.isEmpty)
+                XCTAssertTrue(try XCTUnwrap(section.modified.first).display.contains("coverage incomplete"))
+            }
+        }
+        let legacy = try JSONDecoder().decode(StaticReport.self, from: JSONEncoder().encode(Fix.report()))
+        XCTAssertNil(legacy.hostnameEvidence)
+    }
+
+    func testUniqueSigningIdentityFlagsPossibleMove() throws {
+        func report(_ path: String) -> StaticReport {
+            let item = BundleSigningAudit.Entry(url: Fix.bundle().url.appendingPathComponent(path), role: .helper,
+                                                teamID: "TEAM", signingIdentifier: "example.updater", hardenedRuntime: true,
+                                                isAdhocSigned: false, isPlatformBinary: false, validates: true, validationError: nil)
+            return Fix.report(hostnameEvidence: evidence([path: "updates.example.com"]),
+                              bundleSigning: BundleSigningAuditor.summarize(entries: [item]))
+        }
+        let diff = IncomingCaskComparison.compare(installed: report("A"), incoming: report("B")).diff
+        let section = try XCTUnwrap(diff.changedSections.first { $0.title == "Hostname sources" })
+        XCTAssertTrue(section.added.isEmpty && section.removed.isEmpty)
+        XCTAssertTrue(try XCTUnwrap(section.modified.first).display.contains("possible component move"))
+    }
+
+    func testNearbyHostnameMovesBetweenNamedFunctionsWithoutLeakingURL() throws {
+        func site(_ name: String, _ hints: [String]) -> DisassemblyAnalyzer.NetworkCallSite {
+            .init(function: name, calls: [], hostHints: hints)
+        }
+        let url = "https://updates.example.com?secret=redacted"
+        let old = Fix.report(callSites: [site("_first", [url]), site("_second", [])])
+        let new = Fix.report(callSites: [site("_first", []), site("_second", [url])])
+        let result = IncomingCaskComparison.compare(installed: old, incoming: new).diff
+        let section = try XCTUnwrap(result.changedSections.first { $0.title == "Main executable code hints" })
+        XCTAssertEqual(section.modified.count, 2)
+        XCTAssertTrue(section.modified.allSatisfy { $0.display.contains("nearby hostname") && !$0.display.contains("secret") })
+        let ambiguous = Fix.report(callSites: [site("_second", []), site("_second", [])])
+        let skipped = IncomingCaskComparison.compare(installed: ambiguous, incoming: new).diff
+        XCTAssertTrue(skipped.coverageNotes.contains { $0.contains("ambiguous") })
+        XCTAssertFalse(skipped.changedSections.contains { $0.title == section.title })
+        let unrelated = Fix.report(bundle: Fix.bundle(bundleID: "unrelated.fixture"), callSites: new.networkCallSites)
+        let different = IncomingCaskComparison.compare(installed: old, incoming: unrelated).diff
+        XCTAssertTrue(different.coverageNotes.contains { $0.contains("different app") })
+        XCTAssertFalse(different.changedSections.contains { $0.title == section.title })
+    }
+
+    func testResourceAndExecutableSourcesRoundTripAndReopenOnlyMatchingBytes() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".app")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let helper = root.appendingPathComponent("UpdateHelper")
+        let resource = root.appendingPathComponent("ReleaseNotes.txt")
+        let contents = Data("updates.example.com https://updates.example.com/path?next=private.example.com https://cdn.example.org/v2".utf8)
+        try contents.write(to: resource)
+        try contents.write(to: helper)
+        var index = EmbeddedResourceScanner.scan(root: root).evidence
+        index.record(helper, in: root, executable: true, sample: BinaryStringScanner.scan(executable: helper).sample)
+        let stored = try JSONDecoder().decode(HostnameEvidence.self, from: JSONEncoder().encode(index))
+        XCTAssertEqual(stored, index)
+        for file in stored.files {
+            XCTAssertEqual(Set(file.matches.map(\.host)), ["updates.example.com", "cdn.example.org"])
+            XCTAssertEqual(file.matches.first { $0.host == "updates.example.com" }?.count, 2)
+        }
+        let matched = try XCTUnwrap(stored.files.first { $0.executable })
+        XCTAssertEqual(try matched.verifiedExecutable(in: root).path, helper.resolvingSymlinksInPath().path)
+        try Data(repeating: 65, count: contents.count).write(to: helper)
+        XCTAssertThrowsError(try matched.verifiedExecutable(in: root))
+        XCTAssertThrowsError(try XCTUnwrap(stored.files.first { !$0.executable }).verifiedExecutable(in: root))
+        let clipped = EmbeddedResourceScanner.scan(root: root, maxBytesPerFile: 19).evidence
+        XCTAssertFalse(clipped.complete)
+        let text = "<script>alert</script>"
+        var reportIndex = stored
+        var sample = HostnameSample()
+        sample.collect("updates.example.com", encoding: "Binary plist", plistKey: text)
+        reportIndex.record(resource, in: root, executable: false, sample: sample)
+        let wrapped = IncomingCaskComparison.wrap(Fix.report(hostnameEvidence: reportIndex), label: "fixture")
+        let html = HTMLExporter.render(report: wrapped)
+        XCTAssertTrue(html.contains("Found in file"))
+        XCTAssertFalse(html.contains(text))
+        XCTAssertFalse(html.contains("private.example.com"))
+    }
+}

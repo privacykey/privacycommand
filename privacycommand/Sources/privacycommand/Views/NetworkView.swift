@@ -32,7 +32,7 @@ struct NetworkView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Network destinations").font(.title3.bold())
+                Text("Observed during run").font(.title3.bold())
                 FidelityBadge(.bestEffort,
                               detail: "Polled from lsof every 500 ms. Short-lived UDP queries can be missed. TLS payloads are never decrypted.")
                 Spacer()
@@ -58,15 +58,13 @@ struct NetworkView: View {
                 Table(filtered) {
                     TableColumn("") { e in highlightButton(for: e) }
                         .width(28)
-                    TableColumn("Host") { e in
-                        HStack(spacing: 4) {
-                            Text(e.remoteHostname ?? e.remoteEndpoint.address)
-                                .fontWeight(highlightedIDs.contains(e.id) ? .semibold : .regular)
-                            DomainCategoryBadge(host: e.remoteHostname ?? e.remoteEndpoint.address, compact: true)
-                        }
+                    TableColumn("Hostname evidence") { e in
+                        Text(e.observedNameLabel ?? "No hostname recorded")
+                            .fontWeight(highlightedIDs.contains(e.id) ? .semibold : .regular)
+                            .help(e.observedEndpointLabel)
                     }
                     TableColumn("Type") { e in
-                        DomainCategoryBadge(host: e.remoteHostname ?? e.remoteEndpoint.address)
+                        DomainCategoryBadge(host: e.connectionHostname ?? e.remoteEndpoint.address)
                     }
                     .width(min: 100, ideal: 130)
                     TableColumn("IP") { e in ipMenu(for: e) }
@@ -128,6 +126,13 @@ struct NetworkView: View {
                 Text("Private / local address — no public lookup")
             }
             Divider()
+            Button {
+                let when = "\(e.firstSeen.ISO8601Format()) – \(e.lastSeen.ISO8601Format())"
+                let row = "Observed during run · \(when) · \(e.processName) [\(e.pid)] · \(e.netProto.rawValue.uppercased()) · \(e.observedEndpointLabel)"
+                copyToClipboard(row)
+            } label: {
+                Label("Copy observation", systemImage: "doc.on.doc")
+            }
             Button { copyToClipboard(ip) } label: {
                 Label("Copy IP", systemImage: "doc.on.doc")
             }
@@ -183,6 +188,7 @@ struct NetworkView: View {
         networkEvents.filter { e in
             let matchesText = hostFilter.isEmpty
                 || (e.remoteHostname ?? "").localizedCaseInsensitiveContains(hostFilter)
+                || (e.tlsSNI ?? "").localizedCaseInsensitiveContains(hostFilter)
                 || e.remoteEndpoint.address.localizedCaseInsensitiveContains(hostFilter)
             // Ignore the highlight filter when nothing is highlighted so the
             // toggle can't strand the user on an empty table.
@@ -220,8 +226,15 @@ struct NetworkView: View {
     private var emptyState: some View {
         VStack(spacing: 8) {
             Image(systemName: "network").font(.largeTitle).foregroundStyle(.secondary)
-            if networkEvents.isEmpty {
-                Text("No network connections observed yet")
+            if networkEvents.isEmpty, coordinator.isMonitoring || !coordinator.events.isEmpty,
+               let start = coordinator.startedAt {
+                Text("No connections observed in this run")
+                    .font(.headline)
+                let window = "\(start.formatted()) – \(coordinator.endedAt?.formatted() ?? "now")"
+                Text("\(window) · Socket polling can miss short-lived connections.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if networkEvents.isEmpty {
+                Text("No network observations recorded")
                     .font(.headline)
                 Text("Start a monitored run from the toolbar to begin polling for outbound connections.")
                     .font(.callout).foregroundStyle(.secondary)

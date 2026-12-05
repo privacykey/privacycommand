@@ -15,6 +15,8 @@ public struct StaticReport: Codable, Hashable, Sendable {
     public let inferredCapabilities: [InferredCapability]
     public let hardcodedURLs: [String]      // string form to keep URLs that can't round-trip Codable
     public let hardcodedDomains: [String]
+    public let hostnameEvidence: HostnameEvidence?
+    public let networkCallSiteLimit: String?
     public let hardcodedPaths: [String]
     public let warnings: [Finding]
     public let atsConfig: ATSConfig?
@@ -87,6 +89,8 @@ public struct StaticReport: Codable, Hashable, Sendable {
         notarizationDeepDive: NotarizationDeepDiveReport = .empty,
         flagFindings: [FlagFinding] = [],
         networkCallSites: [DisassemblyAnalyzer.NetworkCallSite] = [],
+        hostnameEvidence: HostnameEvidence? = nil,
+        networkCallSiteLimit: String? = nil,
         appStoreInfo: AppStoreInfo = .notMAS,
         analyzedAt: Date = .init()
     ) {
@@ -118,19 +122,22 @@ public struct StaticReport: Codable, Hashable, Sendable {
         self.privacyManifest = privacyManifest
         self.notarizationDeepDive = notarizationDeepDive
         self.flagFindings = flagFindings
+        self.networkCallSiteLimit = networkCallSiteLimit
+        self.hostnameEvidence = hostnameEvidence
         self.networkCallSites = networkCallSites
         self.appStoreInfo = appStoreInfo
         self.analyzedAt = analyzedAt
     }
 
     private enum CodingKeys: String, CodingKey {
+        case networkCallSiteLimit
         case bundle, declaredPrivacyKeys, entitlements, codeSigning, notarization
         case urlSchemes, documentTypes, loginItems, xpcServices, helpers, frameworks
         case inferredCapabilities, hardcodedURLs, hardcodedDomains, hardcodedPaths, warnings
         case atsConfig, provenance, updateMechanism, sdkHits
         case secrets, bundleSigning, antiAnalysis, rpathAudit, embeddedAssets
         case privacyManifest, notarizationDeepDive, flagFindings
-        case networkCallSites
+        case networkCallSites, hostnameEvidence
         case appStoreInfo
         case analyzedAt
     }
@@ -164,6 +171,8 @@ public struct StaticReport: Codable, Hashable, Sendable {
         self.privacyManifest = try c.decodeIfPresent(PrivacyManifest.self, forKey: .privacyManifest)
         self.notarizationDeepDive = try c.decodeIfPresent(NotarizationDeepDiveReport.self, forKey: .notarizationDeepDive) ?? .empty
         self.flagFindings = try c.decodeIfPresent([FlagFinding].self, forKey: .flagFindings) ?? []
+        self.networkCallSiteLimit = try c.decodeIfPresent(String.self, forKey: .networkCallSiteLimit)
+        self.hostnameEvidence = try c.decodeIfPresent(HostnameEvidence.self, forKey: .hostnameEvidence)
         self.networkCallSites = try c.decodeIfPresent([DisassemblyAnalyzer.NetworkCallSite].self, forKey: .networkCallSites) ?? []
         self.appStoreInfo = try c.decodeIfPresent(AppStoreInfo.self, forKey: .appStoreInfo) ?? .notMAS
         self.analyzedAt = try c.decode(Date.self, forKey: .analyzedAt)

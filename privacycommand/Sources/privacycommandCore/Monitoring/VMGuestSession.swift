@@ -387,6 +387,7 @@ public actor VMGuestSession {
                 localEndpoint: .init(address: "", port: 0),
                 remoteEndpoint: .init(address: remoteAddress, port: remotePort),
                 remoteHostname: remoteHost,
+                remoteHostnameSource: remoteHost == nil ? nil : .guestReported,
                 bytesSent: bytesSent, bytesReceived: bytesReceived,
                 tlsSNI: tlsSNI, payloadSamples: [],
                 risk: .expected)

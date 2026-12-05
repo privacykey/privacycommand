@@ -111,6 +111,9 @@ struct CompareView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     headlineCard(diff)
+                    ForEach(diff.coverageNotes, id: \.self) { note in
+                        Text(note).font(.caption).foregroundStyle(.secondary)
+                    }
                     let sections = showOnlyChanges ? diff.changedSections : diff.sections
                     if sections.isEmpty {
                         emptyState
@@ -234,7 +237,7 @@ struct CompareView: View {
                 } else {
                     diffList("Added in \(rightName)", items: s.added, color: .green, symbol: "plus")
                     diffList("Removed in \(rightName)", items: s.removed, color: .red, symbol: "minus")
-                    modifiedList("Modified — build token only", changes: s.modified)
+                    modifiedList(s.modifiedLabel, changes: s.modified)
                 }
             }
             .padding(8)

@@ -524,11 +524,15 @@ enum PreviewCommand {
                          analyzing: ((String) -> Void)? = nil) async -> FetchOutcome {
         guard let installed else { return .skipped("installed build couldn't be analyzed") }
         do {
+            var sourceArtifact: URL?
             let incoming = try await CaskArtifactFetcher.withDownloadedApp(
-                token: token, preferredAppName: appName, pkgPath: pkgPath, progress: progress
+                token: token, preferredAppName: appName, pkgPath: pkgPath, progress: { phase in
+                    if case .downloading(let cacheFile) = phase { sourceArtifact = cacheFile }
+                    progress?(phase)
+                }
             ) { app in
                 analyzing?("Reading the app")
-                return try StaticAnalyzer().analyze(bundleAt: app) { analyzing?($0) }
+                return try StaticAnalyzer().analyze(bundleAt: app, sourceArtifact: sourceArtifact) { analyzing?($0) }
             }
             return .analyzed(IncomingCaskComparison.compare(installed: installed, incoming: incoming))
         } catch let e as CaskArtifactFetcher.FetchError {
@@ -803,9 +807,10 @@ enum PreviewCommand {
             let delta = d.riskScoreDelta
             let deltaText = ansi.paint("(\(deltaLabel(delta)))", delta > 0 ? .yellow : delta < 0 ? .green : .dim)
             print("    incoming\(version): risk \(d.installedRiskScore) → \(d.incomingRiskScore) \(deltaText)")
+            for note in d.diff.coverageNotes { print("      " + ansi.paint(note, .dim)) }
             let changed = d.diff.changedSections
             if changed.isEmpty {
-                print("      " + ansi.paint("no privacy-relevant changes", .green))
+                print("      " + ansi.paint(d.diff.coverageNotes.isEmpty ? "no privacy-relevant changes" : "no differences recorded within available coverage", .green))
             } else {
                 for sec in changed {
                     for a in sec.added    { print("      " + ansi.paint("+ \(sec.title): \(a)", .yellow)) }
@@ -880,6 +885,8 @@ enum PreviewCommand {
         let incomingRiskScore: Int?
         let riskScoreDelta: Int?
         let changedSections: [SectionJSON]?
+        var coverageNotes: [String]? = nil
+        var incomingArtifactSHA256: String? = nil
     }
 
     struct SectionJSON: Codable {
@@ -963,7 +970,9 @@ enum PreviewCommand {
                              installedRiskScore: d.installedRiskScore,
                              incomingRiskScore: d.incomingRiskScore,
                              riskScoreDelta: d.riskScoreDelta,
-                             changedSections: sections)
+                             changedSections: sections,
+                             coverageNotes: d.diff.coverageNotes.isEmpty ? nil : d.diff.coverageNotes,
+                             incomingArtifactSHA256: d.diff.right.artifactSHA256)
         }
     }
 

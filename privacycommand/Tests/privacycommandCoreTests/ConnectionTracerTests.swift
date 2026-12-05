@@ -7,6 +7,45 @@ import XCTest
 /// symbolicate → parse) works on this machine.
 final class ConnectionTracerTests: XCTestCase {
 
+    private func endpoint(name: String? = nil, source: NetworkEvent.HostnameSource? = nil,
+                          sni: String? = nil) -> NetworkEvent {
+        NetworkEvent(firstSeen: Date(), lastSeen: Date(), pid: 42, processName: "Updater",
+                     netProto: .tcp, localEndpoint: .init(address: "::1", port: 12000),
+                     remoteEndpoint: .init(address: "2001:db8::1", port: 443),
+                     remoteHostname: name, remoteHostnameSource: source, bytesSent: 0,
+                     bytesReceived: 0, tlsSNI: sni, payloadSamples: [], risk: .expected)
+    }
+
+    func testReverseAndGuestNamesStaySeparateFromConnectionNames() throws {
+        let ptr = endpoint(name: "cdn.example.com", source: .reverseDNS)
+        XCTAssertEqual(ptr.observedEndpointLabel, "[2001:db8::1]:443 · Reverse DNS · cdn.example.com")
+        XCTAssertNil(ptr.connectionHostname)
+        let legacy = endpoint(name: "edge.example.com")
+        let data = try JSONEncoder().encode(legacy)
+        let decoded = try JSONDecoder().decode(NetworkEvent.self, from: data)
+        XCTAssertNil(decoded.remoteHostnameSource)
+        XCTAssertEqual(decoded.observedNameLabel, "Name of unknown origin · edge.example.com")
+        let guest = endpoint(name: "edge.example.com", source: .guestReported)
+        XCTAssertEqual(guest.observedNameLabel, "Guest-reported name · edge.example.com")
+        let report = BehaviorAnalyzer.analyse(events: [ptr, guest, decoded].map(DynamicEvent.network),
+                                             staticReport: Fix.report())
+        XCTAssertTrue(report.anomalies.isEmpty)
+    }
+
+    func testSocketTLSNameComparedExactlyAsAnObservation() {
+        let app = Fix.report(hardcodedDomains: ["example.com", "updates.example.com"])
+        let shared = endpoint(name: "cdn.example.com", source: .reverseDNS,
+                              sni: "UPDATES.EXAMPLE.COM.")
+        XCTAssertEqual(shared.connectionHostname, "updates.example.com")
+        let match = BehaviorAnalyzer.analyse(events: [.network(shared)], staticReport: app)
+        XCTAssertTrue(match.anomalies.isEmpty)
+        let sibling = endpoint(name: "updates.example.com", source: .reverseDNS,
+                               sni: "other.example.com")
+        let unmatched = BehaviorAnalyzer.analyse(events: [.network(sibling)], staticReport: app)
+        XCTAssertEqual(unmatched.anomalies.first?.evidence, ["Observed during run · TLS SNI · other.example.com"])
+        XCTAssertTrue(unmatched.anomalies.first?.summary.contains("identity is unverified") == true)
+    }
+
     func testParseFrameNormalisesOffsetToHex() {
         let f = ConnectionTracer.parseFrame("2   myprog   0x000000010abcd1f0 main + 64", index: 2)
         XCTAssertEqual(f?.module, "myprog")

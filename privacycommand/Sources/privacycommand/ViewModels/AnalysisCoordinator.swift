@@ -162,7 +162,9 @@ final class AnalysisCoordinator: ObservableObject {
     /// bundle walking, SDK matching, secrets scanning, etc.) runs on a
     /// `Task.detached` so the main thread stays responsive — the UI
     /// observes `isAnalyzing` for the modal spinner.
-    func select(url: URL) {
+    func select(url: URL) { select(url: url, sourceArtifact: nil) }
+
+    private func select(url: URL, sourceArtifact: URL?) {
         guard !isAnalyzing else { return }
 
         // Reject .zip up-front with a clear message.
@@ -199,7 +201,7 @@ final class AnalysisCoordinator: ObservableObject {
                     self.mountedDMG = mount
                     self.isAnalyzing = false   // re-enter via .app branch
                     self.analyzingURL = nil
-                    self.select(url: app)
+                    self.select(url: app, sourceArtifact: url)
                 } catch {
                     self.lastError = "Couldn't mount \(url.lastPathComponent): \(error.localizedDescription)"
                     self.isAnalyzing = false
@@ -221,16 +223,9 @@ final class AnalysisCoordinator: ObservableObject {
             // capture sidesteps Sendable-checking for class-isolated state.
             let result: Result<StaticReport, Error> = await Task.detached(priority: .userInitiated) {
                 let auditorVersion = RunReport.currentAuditorVersion
-                // Reuse the report from a prior scan of this exact build (e.g. a
-                // "Scan all apps" pass) instead of re-running the identical,
-                // expensive static analysis. A miss — or a changed app — falls
-                // through to a fresh scan, whose result seeds the cache.
-                if let cached = StaticReportCache.shared.load(
-                    for: url, auditorVersion: auditorVersion) {
-                    return .success(cached)
-                }
+                // An embedded file can change without changing the cheap batch-cache fingerprint.
                 do {
-                    let report = try StaticAnalyzer().analyze(bundleAt: url)
+                    let report = try StaticAnalyzer().analyze(bundleAt: url, sourceArtifact: sourceArtifact)
                     StaticReportCache.shared.store(
                         report, for: url, auditorVersion: auditorVersion)
                     return .success(report)
@@ -419,6 +414,9 @@ final class AnalysisCoordinator: ObservableObject {
                 privacyManifest: report.privacyManifest,
                 notarizationDeepDive: report.notarizationDeepDive,
                 flagFindings: report.flagFindings,
+                networkCallSites: report.networkCallSites,
+                hostnameEvidence: report.hostnameEvidence,
+                networkCallSiteLimit: report.networkCallSiteLimit,
                 appStoreInfo: updated,
                 analyzedAt: report.analyzedAt
             )
@@ -1095,10 +1093,6 @@ final class AnalysisCoordinator: ObservableObject {
         Task {
             let outcome: Result<StaticReport, Error> = await Task.detached(priority: .userInitiated) {
                 let auditorVersion = RunReport.currentAuditorVersion
-                if let cached = StaticReportCache.shared.load(
-                    for: url, auditorVersion: auditorVersion) {
-                    return .success(cached)
-                }
                 do {
                     let report = try StaticAnalyzer().analyze(bundleAt: url)
                     StaticReportCache.shared.store(

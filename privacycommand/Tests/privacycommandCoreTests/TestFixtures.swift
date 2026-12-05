@@ -60,6 +60,9 @@ enum Fix {
         embeddedAssets: EmbeddedAssets = .empty,
         privacyManifest: PrivacyManifest? = nil,
         flagFindings: [FlagFinding] = [],
+        hostnameEvidence: HostnameEvidence? = nil,
+        callSites: [DisassemblyAnalyzer.NetworkCallSite] = [],
+        bundleSigning: BundleSigningAudit = .empty,
         appStoreInfo: AppStoreInfo = .notMAS
     ) -> StaticReport {
         StaticReport(
@@ -75,9 +78,12 @@ enum Fix {
             updateMechanism: updateMechanism,
             sdkHits: sdkHits,
             secrets: secrets,
+            bundleSigning: bundleSigning,
             embeddedAssets: embeddedAssets,
             privacyManifest: privacyManifest,
             flagFindings: flagFindings,
+            networkCallSites: callSites,
+            hostnameEvidence: hostnameEvidence,
             appStoreInfo: appStoreInfo
         )
     }

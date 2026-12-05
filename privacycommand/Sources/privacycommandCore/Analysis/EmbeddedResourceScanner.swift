@@ -13,6 +13,7 @@ public enum EmbeddedResourceScanner {
     public struct Result: Hashable, Sendable {
         public var urls: Set<String> = []
         public var domains: Set<String> = []
+        var evidence = HostnameEvidence()
         public init(urls: Set<String> = [], domains: Set<String> = []) {
             self.urls = urls; self.domains = domains
         }
@@ -37,42 +38,89 @@ public enum EmbeddedResourceScanner {
                      maxBytesPerFile: Int = 4 * 1024 * 1024) -> Result {
         var result = Result()
         let fm = FileManager.default
-        guard let walker = fm.enumerator(at: root,
-                                         includingPropertiesForKeys: [.isRegularFileKey],
-                                         options: [.skipsHiddenFiles]) else { return result }
+        var enumerationFailed = false
+        guard let walker = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey],
+                                         options: [.skipsHiddenFiles], errorHandler: { _, _ in
+            enumerationFailed = true
+            return true
+        }) else {
+            result.evidence.limit("Resource inventory unavailable")
+            return result
+        }
         var scanned = 0
+        var processed = Set<String>()
+        let rootPrefix = root.resolvingSymlinksInPath().standardizedFileURL.path + "/"
         for case let url as URL in walker {
-            if scanned >= maxFiles { break }
             let ext = url.pathExtension.lowercased()
             guard scannableExtensions.contains(ext) else { continue }
-            guard let data = try? Data(contentsOf: url) else { continue }
+            let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+            guard resolved.path.hasPrefix(rootPrefix)
+            else { result.evidence.limit("Resource outside selected bundle"); continue }
+            guard (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            else { result.evidence.limit("Resource unavailable"); continue }
+            guard processed.insert(resolved.path).inserted else { continue }
+            guard scanned < maxFiles else { result.evidence.limit("Resource count limit"); break }
             scanned += 1
-            ingest(data: data.prefix(maxBytesPerFile), ext: ext, into: &result)
+            var sample = HostnameSample()
+            do {
+                let handle = try FileHandle(forReadingFrom: resolved)
+                defer { try? handle.close() }
+                let size = try handle.seekToEnd()
+                try handle.seek(toOffset: 0)
+                let data = try handle.read(upToCount: maxBytesPerFile) ?? Data()
+                ingest(data: data, ext: ext, truncated: UInt64(data.count) < size, into: &result, sample: &sample)
+                sample.finish(data: data, fileSize: Int(clamping: size))
+            } catch { sample.limits.insert("Unreadable resource") }
+            result.evidence.record(url, in: root, executable: false, sample: sample)
         }
+        if enumerationFailed { result.evidence.limit("Incomplete resource inventory") }
         return result
     }
 
-    private static func ingest(data: some DataProtocol, ext: String, into r: inout Result) {
-        let bytes = Data(data)
-        // Binary plists (and binary `.strings`) won't reveal their strings as
-        // UTF-8 text, so deserialize and walk the value tree first.
-        if ext == "plist" || ext == "strings" {
-            if let obj = try? PropertyListSerialization.propertyList(
-                from: bytes, options: [], format: nil) {
-                walkPlist(obj, into: &r)
-            }
+    private static func ingest(data bytes: Data, ext: String, truncated: Bool, into r: inout Result, sample: inout HostnameSample) {
+        let isPlist = ext == "plist" || ext == "strings"
+        let binaryPlist = isPlist && bytes.starts(with: "bplist".utf8)
+        let wideText = bytes.starts(with: [0xff, 0xfe]) || bytes.starts(with: [0xfe, 0xff])
+        if isPlist, let obj = try? PropertyListSerialization.propertyList(from: bytes, options: [], format: nil) {
+            walkPlist(obj, into: &r, sample: &sample, collect: binaryPlist, path: nil)
+        } else if binaryPlist {
+            sample.limits.insert("Unreadable binary plist")
         }
-        // Then a plain-text pass — covers XML plists, JSON, text `.strings`,
-        // and everything else. Lossy UTF-8 so odd bytes don't abort the scan.
-        extractText(String(decoding: bytes, as: UTF8.self), into: &r)
+        let legacyText = String(decoding: bytes, as: UTF8.self)
+        extractText(legacyText, into: &r)
+        if binaryPlist {
+            sample.coverage = [.init(mode: "Binary plist", offset: 0, length: bytes.count)]
+            return
+        }
+        let text = wideText ? String(data: bytes, encoding: .utf16) : String(data: bytes, encoding: .utf8)
+        guard let text else {
+            sample.limits.insert("Unsupported text encoding")
+            return
+        }
+        let bareHosts = bytes.count <= 256 * 1024
+        if !bareHosts { sample.limits.insert("Bare-host text limit") }
+        let mode = (wideText ? "UTF-16" : "UTF-8") + (bareHosts ? " hostnames and URLs" : " URLs")
+        sample.coverage = [.init(mode: mode, offset: 0, length: bytes.count)]
+        sample.collect(text, encoding: wideText ? "UTF-16 text" : "Text", offset: wideText ? nil : 0,
+                       bareHosts: bareHosts, truncatedEnd: truncated)
     }
 
-    private static func walkPlist(_ obj: Any, into r: inout Result) {
+    private static func walkPlist(_ obj: Any, into r: inout Result, sample: inout HostnameSample,
+                                  collect: Bool, path: String?) {
         switch obj {
-        case let s as String: extractText(s, into: &r)
-        case let arr as [Any]: for v in arr { walkPlist(v, into: &r) }
+        case let s as String:
+            extractText(s, into: &r)
+            if collect { sample.collect(s, encoding: "Binary plist", plistKey: path) }
+        case let arr as [Any]:
+            for (i, v) in arr.enumerated() { walkPlist(v, into: &r, sample: &sample, collect: collect, path: (path ?? "") + "[\(i)]") }
         case let dict as [String: Any]:
-            for (k, v) in dict { extractText(k, into: &r); walkPlist(v, into: &r) }
+            for k in dict.keys.sorted() {
+                extractText(k, into: &r)
+                if collect { sample.collect(k, encoding: "Binary plist", plistKey: path) }
+                let safeKey = k.count <= 80 && k.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
+                let child = [path, safeKey ? k : "[key]"].compactMap { $0 }.joined(separator: ".")
+                if let v = dict[k] { walkPlist(v, into: &r, sample: &sample, collect: collect, path: child) }
+            }
         default: break
         }
     }

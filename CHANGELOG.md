@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Upgrade previews identify the executable or resource that introduced a hostname string, including a known hostname appearing in another file. A partial scan qualifies the comparison.
+- In the desktop Static tab, search for a hostname, inspect its file and byte location, and open the matching executable to examine nearby networking code. Reports distinguish these findings from network connections recorded during a run. Reverse DNS labels include the observed address.
+
 ## 0.2.2
 
 The command-line tool now shows what it's doing while it works, and its upgrade reports are easier to read.

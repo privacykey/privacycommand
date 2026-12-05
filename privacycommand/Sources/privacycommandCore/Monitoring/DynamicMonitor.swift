@@ -133,7 +133,7 @@ public actor DynamicMonitor {
         let networkEvents = events.compactMap { e -> NetworkEvent? in
             if case .network(let n) = e { return n } else { return nil }
         }
-        let topHosts = Dictionary(grouping: networkEvents, by: { $0.remoteHostname ?? $0.remoteEndpoint.address })
+        let topHosts = Dictionary(grouping: networkEvents, by: { $0.connectionHostname ?? $0.remoteEndpoint.address })
             .map { (host, evs) in
                 HostFrequency(
                     host: host,

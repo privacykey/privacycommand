@@ -15,17 +15,57 @@ public enum BinaryStringScanner {
         public var urls: Set<String> = []
         public var domains: Set<String> = []
         public var paths: Set<String> = []
+        var sample = HostnameSample()
     }
+
+    public static let defaultExecutableByteLimit = 64 * 1024 * 1024
+    /// A bundle's embedded-executable pass can read at most 512 MiB beyond
+    /// its extraction prefixes for whole-file identification.
+    private static let embeddedIdentityTailBudget = 512 * 1024 * 1024
 
     /// Scan a single Mach-O on disk. Caps work at `maxBytes` and `timeoutSeconds`.
     public static func scan(
         executable url: URL,
         symbols: [String] = defaultPrivacySymbols,
-        maxBytes: Int = 64 * 1024 * 1024,
-        timeoutSeconds: TimeInterval = 5
+        maxBytes: Int = defaultExecutableByteLimit,
+        timeoutSeconds: TimeInterval = 5,
+        captureFullIdentity: Bool = false
     ) -> Result {
-        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { return Result() }
-        return scan(data: data.prefix(maxBytes), symbols: symbols, timeoutSeconds: timeoutSeconds)
+        var budget = captureFullIdentity ? ExecutableIdentity.maxFileSize : 0
+        return scan(executable: url, symbols: symbols, maxBytes: maxBytes,
+                    timeoutSeconds: timeoutSeconds, remainingIdentityBytes: &budget)
+    }
+
+    static func scan(executable url: URL, symbols: [String], maxBytes: Int,
+                     timeoutSeconds: TimeInterval, remainingIdentityBytes: inout Int) -> Result {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return unreadable() }
+        defer { try? handle.close() }
+        do {
+            let identity = remainingIdentityBytes > 0 ? ExecutableIdentity(handle) : nil
+            let size = try handle.seekToEnd()
+            try handle.seek(toOffset: 0)
+            let data = try handle.read(upToCount: max(0, maxBytes)) ?? Data()
+            let fileSize = Int(clamping: size)
+            var result = scan(data: data, symbols: symbols, truncatedEnd: data.count < fileSize,
+                              expired: expiration(after: timeoutSeconds))
+            result.sample.finish(data: data, fileSize: fileSize)
+            result.sample.applySlices(MachOInspector.evidenceSlices(in: data, fileSize: fileSize))
+            let tailLength = fileSize - data.count
+            if !result.sample.hits.isEmpty, let identity, identity.size == fileSize,
+               tailLength > 0, tailLength <= remainingIdentityBytes {
+                remainingIdentityBytes -= tailLength
+                if let full = try? identity.digest(on: handle, prefix: data), identity.stillNames(url) {
+                    result.sample.fullSHA256 = full
+                }
+            }
+            return result
+        } catch { return unreadable() }
+    }
+
+    private static func unreadable() -> Result {
+        var result = Result()
+        result.sample.limits.insert("Unreadable executable")
+        return result
     }
 
     /// Core scan over an arbitrary byte buffer. Extracts ASCII strings (a la
@@ -36,27 +76,40 @@ public enum BinaryStringScanner {
     public static func scan(data bytes: some DataProtocol,
                             symbols: [String] = defaultPrivacySymbols,
                             timeoutSeconds: TimeInterval = 5) -> Result {
+        scan(data: bytes, symbols: symbols, truncatedEnd: false, expired: expiration(after: timeoutSeconds))
+    }
+
+    private static func expiration(after seconds: TimeInterval) -> () -> Bool {
+        let start = ProcessInfo.processInfo.systemUptime
+        return { ProcessInfo.processInfo.systemUptime - start >= seconds }
+    }
+
+    static func scan(data bytes: some DataProtocol, symbols: [String] = defaultPrivacySymbols,
+                     truncatedEnd: Bool = false, expired: () -> Bool) -> Result {
         var result = Result()
         let symbolSet = Set(symbols)
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
 
         // Pass 1 -- ASCII printable runs.
         var current = [UInt8]()
         current.reserveCapacity(256)
+        var position = 0
         for b in bytes {
-            if Date() > deadline { break }
+            if expired() { result.sample.limits.insert("Scan deadline"); break }
             if b >= 0x20 && b < 0x7F {
                 current.append(b)
             } else {
                 if current.count >= 4, let s = String(bytes: current, encoding: .ascii) {
-                    ingest(s, symbols: symbolSet, into: &result)
+                    ingest(s, symbols: symbolSet, into: &result, encoding: "ASCII", offset: position - current.count)
                 }
                 current.removeAll(keepingCapacity: true)
             }
+            position += 1
         }
         if current.count >= 4, let s = String(bytes: current, encoding: .ascii) {
-            ingest(s, symbols: symbolSet, into: &result)
+            ingest(s, symbols: symbolSet, into: &result, encoding: "ASCII", offset: position - current.count,
+                   truncatedEnd: truncatedEnd || position < bytes.count)
         }
+        result.sample.coverage.append(.init(mode: "ASCII", offset: 0, length: position))
 
         // Pass 2 -- UTF-16LE wide runs: a printable ASCII byte followed by 0x00.
         // (We only decode the ASCII subset -- sufficient for the endpoints,
@@ -66,22 +119,26 @@ public enum BinaryStringScanner {
         var j = bytes.startIndex
         let hi = bytes.endIndex
         while j < hi {
-            if Date() > deadline { break }
+            if expired() { result.sample.limits.insert("Scan deadline"); break }
             let next = bytes.index(after: j)
             if next < hi, bytes[j] >= 0x20, bytes[j] < 0x7F, bytes[next] == 0 {
                 wide.append(bytes[j])
                 j = bytes.index(after: next)
             } else {
                 if wide.count >= 4, let s = String(bytes: wide, encoding: .ascii) {
-                    ingest(s, symbols: symbolSet, into: &result)
+                    ingest(s, symbols: symbolSet, into: &result, encoding: "UTF-16LE", offset: bytes.distance(from: bytes.startIndex, to: j) - 2 * wide.count)
                 }
                 wide.removeAll(keepingCapacity: true)
                 j = next
             }
         }
         if wide.count >= 4, let s = String(bytes: wide, encoding: .ascii) {
-            ingest(s, symbols: symbolSet, into: &result)
+            ingest(s, symbols: symbolSet, into: &result, encoding: "UTF-16LE",
+                   offset: bytes.distance(from: bytes.startIndex, to: j) - 2 * wide.count,
+                   truncatedEnd: truncatedEnd || j < hi)
         }
+        result.sample.coverage.append(.init(mode: "UTF-16LE", offset: 0,
+                                            length: bytes.distance(from: bytes.startIndex, to: j)))
         return result
     }
 
@@ -95,16 +152,20 @@ public enum BinaryStringScanner {
                             symbols: [String] = defaultPrivacySymbols,
                             maxBytesPerFile: Int = 16 * 1024 * 1024,
                             timeoutSecondsPerFile: TimeInterval = 3,
-                            maxFiles: Int = 600) -> Result {
+                            maxFiles: Int = 600,
+                            onFile: ((URL, Result) -> Void)? = nil) -> Result {
         var merged = Result()
+        var remainingIdentityBytes = onFile == nil ? 0 : embeddedIdentityTailBudget
         for url in urls.prefix(maxFiles) {
-            let r = scan(executable: url, symbols: symbols,
-                         maxBytes: maxBytesPerFile, timeoutSeconds: timeoutSecondsPerFile)
+            let r = scan(executable: url, symbols: symbols, maxBytes: maxBytesPerFile,
+                         timeoutSeconds: timeoutSecondsPerFile, remainingIdentityBytes: &remainingIdentityBytes)
+            onFile?(url, r)
             merged.foundFrameworkSymbols.formUnion(r.foundFrameworkSymbols)
             merged.urls.formUnion(r.urls)
             merged.domains.formUnion(r.domains)
             merged.paths.formUnion(r.paths)
         }
+        if urls.count > maxFiles { merged.sample.limits.insert("Executable count limit") }
         return merged
     }
 
@@ -129,7 +190,13 @@ public enum BinaryStringScanner {
         return false
     }
 
-    private static func ingest(_ s: String, symbols: Set<String>, into r: inout Result, depth: Int = 0) {
+    private static func ingest(_ s: String, symbols: Set<String>, into r: inout Result, depth: Int = 0,
+                               encoding: String, offset: Int? = nil, truncatedEnd: Bool = false,
+                               collectEvidence: Bool = true) {
+        if collectEvidence {
+            r.sample.collect(s, encoding: encoding, offset: offset, stride: encoding == "UTF-16LE" ? 2 : 1,
+                             truncatedEnd: truncatedEnd)
+        }
         // Symbol hits.
         for sym in symbols where Self.containsToken(s, sym) {
             r.foundFrameworkSymbols.insert(sym)
@@ -152,23 +219,25 @@ public enum BinaryStringScanner {
         }
         // Lightly-obfuscated endpoints: decode an embedded base64/hex blob one
         // level deep and re-ingest if it's mostly-printable ASCII.
-        if depth == 0 { decodeBlobs(in: s, symbols: symbols, into: &r) }
+        if depth == 0 { decodeBlobs(in: s, symbols: symbols, into: &r, truncatedEnd: truncatedEnd) }
     }
 
     /// Decode a base64 or hex run embedded in `s`; if it decodes to
     /// overwhelmingly printable ASCII, re-ingest it (depth 1 -- recursion-
     /// guarded so a decoded blob can't trigger another decode pass).
-    private static func decodeBlobs(in s: String, symbols: Set<String>, into r: inout Result) {
+    private static func decodeBlobs(in s: String, symbols: Set<String>, into r: inout Result, truncatedEnd: Bool) {
         guard s.utf8.count >= 24 else { return }
         if let m = s.range(of: #"[A-Za-z0-9+/]{24,}={0,2}"#, options: .regularExpression),
            let data = Data(base64Encoded: String(s[m])),
            let decoded = printableASCII(data) {
-            ingest(decoded, symbols: symbols, into: &r, depth: 1)
+            ingest(decoded, symbols: symbols, into: &r, depth: 1, encoding: "Decoded base64",
+                   collectEvidence: !truncatedEnd || m.upperBound < s.endIndex)
         }
         if let m = s.range(of: #"(?:[0-9a-fA-F]{2}){20,}"#, options: .regularExpression),
            let data = hexDecode(String(s[m])),
            let decoded = printableASCII(data) {
-            ingest(decoded, symbols: symbols, into: &r, depth: 1)
+            ingest(decoded, symbols: symbols, into: &r, depth: 1, encoding: "Decoded hex",
+                   collectEvidence: !truncatedEnd || m.upperBound < s.endIndex)
         }
     }
 

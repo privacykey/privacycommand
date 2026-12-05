@@ -11,17 +11,17 @@ public struct StaticAnalyzer {
         self.privacyDB = privacyDB
     }
 
-    public func analyze(bundleAt url: URL,
+    public func analyze(bundleAt url: URL, sourceArtifact: URL? = nil,
                         progress: ((String) -> Void)? = nil) throws -> StaticReport {
         let bundle = try AppBundle.resolve(bundleURL: url)
-        return analyze(bundle: bundle, progress: progress)
+        return analyze(bundle: bundle, sourceArtifact: sourceArtifact, progress: progress)
     }
 
     /// `progress`, when supplied, is called on the calling thread before each
     /// major pass with a short human-readable phase label (e.g. for a CLI
     /// spinner or a GUI progress line). Passing `nil` — the default — keeps the
     /// analyzer's behaviour identical for every existing caller.
-    public func analyze(bundle: AppBundle,
+    public func analyze(bundle: AppBundle, sourceArtifact: URL? = nil,
                         progress: ((String) -> Void)? = nil) -> StaticReport {
         progress?("Reading Info.plist & entitlements")
         let plistResult = InfoPlistReader.read(for: bundle, db: privacyDB)
@@ -33,7 +33,8 @@ public struct StaticAnalyzer {
         let framework = FrameworkScanner.scan(bundle: bundle)
         let scan = BinaryStringScanner.scan(
             executable: bundle.executableURL,
-            symbols: BinaryStringScanner.defaultPrivacySymbols + AntiAnalysisDetector.scanSymbols)
+            symbols: BinaryStringScanner.defaultPrivacySymbols + AntiAnalysisDetector.scanSymbols,
+            captureFullIdentity: true)
         let provenance = ProvenanceReader.read(for: bundle)
         let updateMechanism = UpdateMechanismDetector.detect(
             in: bundle, plist: plistResult.raw, scan: scan)
@@ -56,8 +57,9 @@ public struct StaticAnalyzer {
                 : url.lastPathComponent
         }
         let mainExec = bundle.executableURL.standardizedFileURL
-        let embeddedMachOs = BundleSigningAuditor.enumerateExecutables(in: bundle.url)
-            .filter { $0.standardizedFileURL != mainExec }
+        var inventoryIncomplete = false
+        let embeddedMachOs = BundleSigningAuditor.enumerateExecutables(in: bundle.url, onReadError: { inventoryIncomplete = true })
+            .filter { $0.standardizedFileURL.resolvingSymlinksInPath().path != mainExec.resolvingSymlinksInPath().path }
         let secretFiles = ([mainExec] + embeddedMachOs)
             .map { (url: $0, label: bundleRelative($0)) }
         let secrets = SecretsScanner.scan(files: secretFiles).findings
@@ -96,10 +98,18 @@ public struct StaticAnalyzer {
         // binary, so the main-exec-only scan missed them entirely. Capability
         // inference deliberately still keys on the main executable's symbols.
         progress?("Extracting endpoints from embedded binaries")
-        let embeddedScan = BinaryStringScanner.scan(executables: embeddedMachOs)
+        var evidence = HostnameEvidence()
+        if let sourceArtifact { evidence.artifactSHA256 = try? ProvenanceReader.sha256(of: sourceArtifact) }
+        if inventoryIncomplete { evidence.limit("Incomplete executable inventory") }
+        evidence.record(mainExec, in: bundle.url, executable: true, sample: scan.sample)
+        let embeddedScan = BinaryStringScanner.scan(executables: embeddedMachOs.sorted { $0.path < $1.path }) { url, result in
+            evidence.record(url, in: bundle.url, executable: true, sample: result.sample)
+        }
+        for reason in embeddedScan.sample.limits { evidence.limit(reason) }
         // Endpoints also live in bundled config/resource files (Settings
         // bundles, config.json, SDK plists), which the binary scan never reads.
         let resourceScan = EmbeddedResourceScanner.scan(bundle: bundle)
+        evidence.append(resourceScan.evidence)
         let domains = scan.domains.union(embeddedScan.domains).union(resourceScan.domains).sorted()
         let urls = scan.urls.union(embeddedScan.urls).union(resourceScan.urls).sorted()
         let paths = scan.paths.union(embeddedScan.paths).sorted()
@@ -402,7 +412,7 @@ public struct StaticAnalyzer {
             if !tx.undeclaredTrackingDomains.isEmpty {
                 enrichedWarnings.append(Finding(
                     severity: .info,
-                    message: "\(tx.undeclaredTrackingDomains.count) tracker domain(s) contacted but not listed in NSPrivacyTrackingDomains.",
+                    message: "\(tx.undeclaredTrackingDomains.count) tracker domain(s) found in this build but not listed in NSPrivacyTrackingDomains.",
                     evidence: Array(tx.undeclaredTrackingDomains.prefix(12)),
                     kbArticleID: "privacy-manifest"))
             }
@@ -462,6 +472,8 @@ public struct StaticAnalyzer {
             notarizationDeepDive: notarizationDeep,
             flagFindings: flagFindings,
             networkCallSites: netCallSites.sites,
+            hostnameEvidence: evidence,
+            networkCallSiteLimit: netCallSites.limit,
             appStoreInfo: appStoreInfo
         )
     }
@@ -478,16 +490,16 @@ public struct StaticAnalyzer {
     /// call-site map. Returns the sites plus an optional fidelity note when we
     /// deliberately skipped because the binary is too large.
     static func networkCallSites(for executable: URL)
-        -> (sites: [DisassemblyAnalyzer.NetworkCallSite], note: String?) {
+        -> (sites: [DisassemblyAnalyzer.NetworkCallSite], note: String?, limit: String?) {
         let attrs = try? FileManager.default.attributesOfItem(atPath: executable.path)
         let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
         if size > disassemblySizeCap {
-            return ([], "Network call-site map skipped: the executable is \(size / (1024 * 1024)) MB (cap \(disassemblySizeCap / (1024 * 1024)) MB).")
+            return ([], "Network call-site map skipped: the executable is \(size / (1024 * 1024)) MB (cap \(disassemblySizeCap / (1024 * 1024)) MB).", "Main executable exceeds the disassembly size limit")
         }
-        guard let text = DisassemblyAnalyzer.disassemble(executable: executable) else {
-            return ([], nil)   // no disassembler installed — stay silent
-        }
-        return (DisassemblyAnalyzer.analyse(disassembly: text).networkCallSites, nil)
+        let output = DisassemblyAnalyzer.scanDisassembly(executable: executable)
+        guard let text = output.text else { return ([], nil, output.limit) }
+        let summary = DisassemblyAnalyzer.analyse(disassembly: text)
+        return (summary.networkCallSites, nil, output.limit ?? (summary.totalLines > 200_000 ? "Disassembly line limit" : nil))
     }
 
     // MARK: - Inference
