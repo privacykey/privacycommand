@@ -192,7 +192,7 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
 
     public static let currentVersion = 1
     /// Extraction and retention rules used to compare saved scans.
-    static let currentScannerRevision = 13
+    static let currentScannerRevision = 14
     public internal(set) var scannerRevision: Int? = Self.currentScannerRevision
     public private(set) var resourceExtensions: [String]? = EmbeddedResourceScanner.supportedExtensions.sorted()
     public let version: Int
@@ -677,7 +677,7 @@ struct HostnameSample: Hashable, Sendable {
     private static let urlPrefix = #"(?:[a-z][a-z0-9+.-]*(?::|%(?:25)*3a))?(?:\\?/|%(?:25)*2f){2}"#
     // A separator followed by another URL can terminate a bare authority in a list.
     // Once a path, query or fragment starts, any nested URLs remain part of that payload.
-    private static let listPunctuation = #"[,;|](?![a-z][a-z0-9+.-]*://)"#
+    private static let listPunctuation = #"[,;|](?!"# + urlPrefix + ")"
     private static let authority = #"(?:[^,;|\s"<>\\/?#]|"# + listPunctuation + #"|\\(?:u[0-9a-f]{4}|["\\])(?=[^\s"<>]))*"#
     private static let urlTail = authority + #"(?:\\?/(?:\\/|\\(?:u[0-9a-f]{4}|["\\])(?=[^\s"<>])|[^\s"<>\\?#])*)?(?:[?#](?:\\[^\r\n]|[^\s"<>\\])*)?"#
     private static let tokenPatterns = [
@@ -691,38 +691,49 @@ struct HostnameSample: Hashable, Sendable {
     // A decoded JSON or XML field can contain prose around a URL. Keep punctuation in
     // its path/query, including quoted or bracketed whitespace and adjacent nested URLs.
     // In embedded markup, the enclosing attribute quote gives an independent boundary.
-    private static let structuredPayload = #"(?:[^\s"'<>\[\]]++|"[^"]*+"|'[^']*+'|<[^<>]*+>|\[[^\[\]]*+\]|["'<>\[\]]|\s++(?=(?:[,;|]\s*+)?[a-z][a-z0-9+.-]*://))*+"#
-    private static let structuredAuthority = #"(?:[^\s/?#]*@)?(?:[^,;|\s"<>/?#]++|"# + listPunctuation + #")*+"#
-    private static let attributeEnd = #"\s*(?:/?>|[a-z_:][a-z0-9_:.-]*\s*=)"#
-    private static let structuredTokens = try! NSRegularExpression(pattern: (
-        ["(" + #"(?<==")"# + urlPrefix + #"[^"]*+(?=""# + attributeEnd + ")"
-         + "|" + #"(?<==')"# + urlPrefix + #"[^']*+(?='"# + attributeEnd + ")"
-         + "|" + urlPrefix + structuredAuthority + "(?:[/?#]" + structuredPayload + ")?)"] + tokenPatterns.dropFirst()
-    ).joined(separator: "|"), options: .caseInsensitive)
+    private static let structuredPayload = #"(?:[^\s"'<>\[\]]++|"[^"]*+"|'[^']*+'|<[^<>]*+>|\[[^\[\]]*+\]|["'<>\[\]]|\s++(?=(?:[,;|]\s*+)?"# + urlPrefix + "))*+"
+    private static let encodedPayloadDelimiter = #"(?:25)*(?:2f|3f|23)"#
+    private static let fieldPayloadStart = #"(?:[/?#]|%"# + encodedPayloadDelimiter + ")"
+    private static let otherPercent = "%(?!" + encodedPayloadDelimiter + ")"
+    private static let structuredAuthority = #"(?:(?:[^\s/?#%@]++|"# + otherPercent + #")*+@)?"#
+        + #"(?:[^,;|\s"<>/?#%]++|"# + otherPercent + "|" + listPunctuation + #")*+"#
+    // A complete start tag supplies the boundaries of its attribute values, even
+    // when HTML whitespace separates the name, equals sign and opening quote.
+    private static let markupSpace = #"[ \t\n\f\r]"#
+    private static let markupName = #"[^ \t\n\f\r\x00"'<>/=]++"#
+    private static let markupValue = #""[^"]*+"|'[^']*+'|[^ \t\n\f\r"'=<>`]++"#
+    private static let markupEquals = markupSpace + "*+=" + markupSpace + "*+"
+    private static let markupTag = "<[a-z][a-z0-9:._-]*+(?:" + markupSpace + "++" + markupName
+        + "(?:" + markupEquals + "(?:" + markupValue + "))?)*+" + markupSpace + "*+/?+>"
+    private static let markupAttributes = try! NSRegularExpression(
+        pattern: markupSpace + "++" + markupName + markupEquals + #"(?:"([^"]*+)"|'([^']*+)'|([^ \t\n\f\r"'=<>`]++))"#, options: .caseInsensitive)
+    private static let structuredPattern = (["(" + urlPrefix + structuredAuthority + "(?:" + fieldPayloadStart + structuredPayload + ")?)"] + tokenPatterns.dropFirst()).joined(separator: "|")
+    private static let structuredValueTokens = try! NSRegularExpression(pattern: structuredPattern, options: .caseInsensitive)
+    private static let structuredTokens = try! NSRegularExpression(pattern: structuredPattern + "|(" + markupTag + ")", options: .caseInsensitive)
     private static let apparentURLSeparator = try! NSRegularExpression(
-        pattern: #"(?<![\s,;|])[\s,;|]++(?=[a-z][a-z0-9+.-]*://)"#, options: .caseInsensitive)
+        pattern: #"(?<![\s,;|])[\s,;|]++(?="# + urlPrefix + ")", options: .caseInsensitive)
     /// A delimiter in the path can introduce either a second endpoint or private payload.
     /// A delimiter already inside a query/fragment has no authority of its own.
-    private static func apparentListSeparator(in token: String) -> NSRange? {
-        guard let start = token.range(of: "//")?.upperBound,
-              let path = token[start...].firstIndex(where: { "/?#".contains($0) }), token[path] == "/",
-              token[path...].contains("://"),
-              let match = apparentURLSeparator.firstMatch(in: token, range: NSRange(path..., in: token)),
+    private static func firstURLInAmbiguousList(_ token: String, standalone: Bool) -> (url: String, length: Int)? {
+        guard let match = apparentURLSeparator.firstMatch(in: token, range: NSRange(token.startIndex..., in: token)),
               let boundary = Range(match.range, in: token)?.lowerBound,
-              !token[path..<boundary].contains(where: { "?#".contains($0) }) else { return nil }
-        return match.range
+              let first = normalizedURL(String(token[..<boundary]), standalone: standalone),
+              let authority = first.range(of: "//")?.upperBound,
+              let path = first[authority...].firstIndex(where: { "/?#".contains($0) }), first[path] == "/",
+              !first[path...].contains(where: { "?#".contains($0) }) else { return nil }
+        return (first, match.range.location)
     }
 
     private static let fieldPrefix = try! NSRegularExpression(pattern: #"^\s*"# + urlPrefix, options: .caseInsensitive)
     // A bounded value can carry an authority list. A path, query or fragment owns
     // the entire remaining value, including whitespace, quotes and further URLs.
-    private static let fieldPunctuation = #"[,;|](?!\s*[a-z][a-z0-9+.-]*://)|\s++(?!(?:[,;|]\s*)?[a-z][a-z0-9+.-]*://|\z)"#
+    private static let fieldPunctuation = #"[,;|](?!\s*"# + urlPrefix + #")|\s++(?!(?:[,;|]\s*)?"# + urlPrefix + #"|\z)"#
     private static let fieldTokens = try! NSRegularExpression(pattern: (
         ["(" + urlPrefix + #"(?:[^,;|\s/?#]++|"# + fieldPunctuation + #")*+(?:[/?#][\s\S]*+)?)"#] + tokenPatterns.dropFirst()
     ).joined(separator: "|"), options: .caseInsensitive)
     private static let encodedFieldTokens = try! NSRegularExpression(pattern: (
-        ["(" + urlPrefix + #"(?:[^,;|\s/?#%]++|%(?!(?:25)*(?:2f|3f|23))|"# + fieldPunctuation
-         + #")*+(?:(?:[/?#]|%(?:25)*(?:2f|3f|23))[\s\S]*+)?)"#] + tokenPatterns.dropFirst()
+        ["(" + urlPrefix + #"(?:[^,;|\s/?#%]++|"# + otherPercent + "|" + fieldPunctuation
+         + #")*+(?:"# + fieldPayloadStart + #"[\s\S]*+)?)"#] + tokenPatterns.dropFirst()
     ).joined(separator: "|"), options: .caseInsensitive)
     static func startsWithURL(_ text: String) -> Bool {
         fieldPrefix.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) != nil
@@ -817,7 +828,7 @@ struct HostnameSample: Hashable, Sendable {
         }
         collectTokens(text, encoding: encoding, offset: offset, stride: stride, plistKey: plistKey, bareHosts: bareHosts,
                       wholeBareLiteral: wholeBareLiteral, truncatedEnd: truncatedEnd, documentType: documentType,
-                      nonHostFields: nonHostFields, boundedURL: boundedURL || encoding == "Binary plist")
+                      nonHostFields: nonHostFields, jsonString: encoding == "Binary plist", boundedURL: boundedURL)
     }
 
     enum JSONInput { case resource, container, clipped, ambiguousEscapes }
@@ -985,12 +996,12 @@ struct HostnameSample: Hashable, Sendable {
                                         bareHosts: Bool, wholeBareLiteral: Bool, truncatedEnd: Bool = false,
                                         documentType: NSRange? = nil, nonHostFields: [NSRange] = [],
                                         jsonString: Bool = false, sourceBytes: [Int]? = nil,
-                                        boundedURL: Bool = false) {
+                                        boundedURL: Bool = false, embeddedMarkup: Bool = true) {
         // A percent-encoded hostname can lack a literal dot in the entire input.
         guard text.utf8.contains(46) || (text.utf8.contains(37) && text.range(of: "2e", options: .caseInsensitive) != nil)
                 || (text.utf8.contains(58) && text.range(of: "mongodb", options: .caseInsensitive) != nil) else { return }
         let ns = text as NSString
-        var tokens = jsonString ? Self.structuredTokens : Self.tokens
+        var tokens = jsonString ? (embeddedMarkup ? Self.structuredTokens : Self.structuredValueTokens) : Self.tokens
         var standalone = false
         if jsonString || boundedURL, text.utf8.contains(47) || text.utf8.contains(37),
            let prefix = Self.fieldPrefix.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) {
@@ -999,16 +1010,37 @@ struct HostnameSample: Hashable, Sendable {
             // A space following a bare authority can introduce prose. If userinfo is
             // still open, that space can belong to the username or password instead.
             let whitespace = authority.firstIndex(where: \.isWhitespace)
-            let nextScheme = whitespace.map { authority[$0...].drop(while: \.isWhitespace) }
-            let isList = nextScheme?.range(of: #"^(?:[,;|]\s*)?[a-z][a-z0-9+.-]*:$"#, options: [.regularExpression, .caseInsensitive]) != nil
+            let isList = whitespace.map {
+                let next = tail[$0...].drop(while: { $0.isWhitespace || ",;|".contains($0) })
+                return Self.startsWithURL(String(next.prefix(260)))
+            } ?? false
             let encodedPrefix = ns.substring(with: prefix.range).contains("%")
             if encodedPrefix || whitespace == nil || isList || authority.contains("@") {
                 standalone = true
                 tokens = encodedPrefix ? Self.encodedFieldTokens : Self.fieldTokens
             }
         }
+        var markupIndex = 0, markupByte = offset ?? 0
         tokens.enumerateMatches(in: text, range: NSRange(location: 0, length: ns.length)) { match, _, stop in
             guard let match, !truncatedEnd || NSMaxRange(match.range) < ns.length else { return }
+            if match.numberOfRanges > 6, match.range(at: 6).location != NSNotFound {
+                Self.markupAttributes.enumerateMatches(in: text, range: match.range) { attribute, _, end in
+                    guard let attribute, let value = (1...3).map({ attribute.range(at: $0) }).first(where: { $0.location != NSNotFound }),
+                          value.length > 0 else { return }
+                    let mapped = sourceBytes.map { Array($0[value.location...NSMaxRange(value)]) }
+                    let start = offset.map { base in
+                        if let mapped { return mapped[0] }
+                        if stride == 2 { return base + value.location * 2 }
+                        markupByte += ns.substring(with: NSRange(location: markupIndex, length: value.location - markupIndex)).utf8.count
+                        markupIndex = value.location
+                        return markupByte
+                    }
+                    collectTokens(ns.substring(with: value), encoding: encoding, offset: start, stride: stride, plistKey: plistKey,
+                                  bareHosts: bareHosts, wholeBareLiteral: false, jsonString: true, sourceBytes: mapped, embeddedMarkup: false)
+                    if limits.contains("Occurrence limit") { end.pointee = true; stop.pointee = true }
+                }
+                return
+            }
             let token = ns.substring(with: match.range)
             var evidenceRange = match.range
             let rawHosts: [String]
@@ -1027,18 +1059,18 @@ struct HostnameSample: Hashable, Sendable {
                 return
             }
             if isURL {
-                // JSON may escape solidi. Keep match.range in source coordinates.
-                guard let decoded = Self.normalizedURL(token, standalone: standalone) else {
+                let normalized: String?
+                if jsonString, let first = Self.firstURLInAmbiguousList(token, standalone: standalone) {
+                    // Bytes after the separator can use an independent encoding.
+                    normalized = first.url
+                    evidenceRange.length = first.length
+                    limits.insert("Ambiguous URL list in a structured field")
+                } else {
+                    normalized = Self.normalizedURL(token, standalone: standalone)
+                }
+                guard let decoded = normalized else {
                     limits.insert(HostnameEvidence.encodingNote)
                     return
-                }
-                if jsonString, let separator = Self.apparentListSeparator(in: token) {
-                    limits.insert("Ambiguous URL list in a structured field")
-                    // Only shorten a simple path list. Escaped values and query/fragment
-                    // payloads retain their original token span for source verification.
-                    if !token.contains(where: { #"?#%"'<>[]\"#.contains($0) }) {
-                        evidenceRange.length = separator.location
-                    }
                 }
                 let schemePrefix = decoded.prefix(14).lowercased()
                 if schemePrefix.hasPrefix("mongodb://") || schemePrefix == "mongodb+srv://" {
@@ -1049,7 +1081,7 @@ struct HostnameSample: Hashable, Sendable {
                     if url.hasPrefix("//"), match.range.location > 0 {
                         let before = ns.character(at: match.range.location - 1)
                         guard let scalar = UnicodeScalar(before),
-                              CharacterSet.whitespacesAndNewlines.contains(scalar) || "\"'=:(,[{<>".unicodeScalars.contains(scalar) else { return }
+                              CharacterSet.whitespacesAndNewlines.contains(scalar) || "\"'=:(,;|[{<>".unicodeScalars.contains(scalar) else { return }
                     }
                     // Look only inside the authority for a template. A placeholder in a query is unrelated.
                     if url.contains("%") || url.contains("{"), let start = url.range(of: "//")?.upperBound {

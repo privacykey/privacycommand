@@ -237,6 +237,15 @@ esac
     added = next(i for i, line in enumerate(hostname_lines) if "new-api.example.org" in line)
     removed = next(i for i, line in enumerate(hostname_lines) if "arm.example.org" in line and "removed from this file" in line)
     assert added < removed, hostname_lines
+    # Keep the same endpoint spellings but remove their independent array boundaries.
+    mirrors = Path("Contents/Resources/Mirrors.json")
+    independent = ["https://first.example.org/feed", "//mirror.example.org/feed"]
+    (old / mirrors).write_text(json.dumps({"mirrors": independent}))
+    (new / mirrors).write_text(json.dumps({"mirrors": " ".join(independent)}))
+    links = Path("Contents/Resources/Links.json")
+    markup = '<a href="https://manual.example.org/a">A</a><a href="https://help.example.org/b">B</a>'
+    (old / links).write_text(json.dumps({"html": markup}))
+    (new / links).write_text(json.dumps({"html": markup.replace("href=", "href = ")}))
     # Exercise the different incoming authority forms through a saved upgrade.
     endpoint = new / "Contents/Resources/Protocols.txt"
     endpoint.write_text("mqtts://user:secret@broker.newvendor.org:8883/?token=secret.example.org "
@@ -261,6 +270,15 @@ esac
     assert next(m for m in protocol_file["matches"] if m["host"] == "telemetry.newvendor.org")["hostWithPort"]
     assert "Templated hostname outside scan scope" in protocol_file["limits"]
     assert len([r for r in protocol_diff["hostnameChanges"] if r["path"].endswith("/Protocols.txt")]) == 4
+    mirror_row = next(r for r in protocol_diff["hostnameChanges"] if r["host"] == "mirror.example.org" and r["path"] == str(mirrors))
+    assert mirror_row["kind"] == "earlierOnly" and not mirror_row["laterScanComplete"], mirror_row
+    for side in ("installedHostnameEvidence", "incomingHostnameEvidence"):
+        record = next(f for f in protocol_diff[side]["files"] if f["path"] == str(links))
+        assert {m["host"] for m in record["matches"]} == {"manual.example.org", "help.example.org"}, record
+    assert not any(r["path"] == str(links) for r in protocol_diff["hostnameChanges"])
+    for app in (old, new):
+        (app / mirrors).unlink()
+        (app / links).unlink()
     endpoint.unlink()
     control_path.unlink()
     env["FIXTURE_CASK_INFO"] = json.dumps(inventory)
@@ -290,18 +308,37 @@ esac
     assert "--verbose for locations" not in verbose
 
     structured = make_app(root / "structured", 1, "")
+    # The disassembler annotates these strings in the same function as getaddrinfo.
+    # Inspecting the compiled binary never executes that function.
+    hint_source = root / "function-hints.c"
+    hint_source.write_text(r'''#include <netdb.h>
+#include <stdio.h>
+int main(void) {
+    puts("https://service.example.org/search/\"reader.profile.net\"/end");
+    puts("https://service.example.org/search/<private.example.net>/end");
+    puts("https%3A%2F%2Fencoded.example.org%2Fv1");
+    puts("//backup.example.org/path");
+    struct addrinfo *out = 0;
+    return getaddrinfo("public.example.org", "443", 0, &out);
+}
+''')
+    subprocess.run(["xcrun", "clang", "-O0", hint_source, "-o", structured / "Contents/MacOS/Example"], check=True)
     description_file = structured / "Contents/Resources/HostDescriptions.json"
     # Include a URL inside a sentence, a list of URLs in one scalar, and a nested URL in a query.
     descriptions = {
         "Help": 'Read https://docs.example.org/search/"reader.profile.net"/guide for details',
         "Mirrors": "https://first-mirror.example.org/feed https://second-mirror.example.org/feed",
         "Redirect": "https://login.example.org/start?next=https://account.profile.net/settings",
+        "Links": '<a href = "https://guide.example.org/start">Guide</a><a href = "https://faq.example.org/faq">FAQ</a>',
     }
     description_file.write_text(json.dumps(descriptions))
-    evidence = json.loads(run("audit", structured, "--json"))["hostnameEvidence"]
+    structured_report = json.loads(run("audit", structured, "--json"))
+    hints = next(row for row in structured_report["nearbyCodeHints"] if row["function"] == "_main")
+    assert set(hints["nearbyHostnames"]) == {"service.example.org", "encoded.example.org", "backup.example.org", "public.example.org"}, hints
+    evidence = structured_report["hostnameEvidence"]
     indexed = next(f for f in evidence["files"] if f["path"].endswith("/HostDescriptions.json"))
     hosts = {m["host"] for m in indexed["matches"]}
-    assert hosts == {"docs.example.org", "first-mirror.example.org", "login.example.org"}, indexed
+    assert hosts == {"docs.example.org", "first-mirror.example.org", "login.example.org", "guide.example.org", "faq.example.org"}, indexed
     assert "Ambiguous URL list in a structured field" in indexed["limits"], indexed
     description_bytes = description_file.read_bytes()
     for match in indexed["matches"]:

@@ -6,6 +6,20 @@ import XCTest
 /// static-capability map that backs the timeline's call-site disclosure.
 final class DisassemblyNetworkCallSiteTests: XCTestCase {
 
+    func testStoredFunctionHintsKeepOnlyHostsFromAnnotatedLiterals() throws {
+        let listing = #"""
+        _fetch:
+        1000: bl 0x1 ; symbol stub for: _getaddrinfo
+        1004: adr x1 ; literal pool for: "https://service.example.org/search/"private.example.net"/end"
+        1008: adr x2 ; literal pool for: "https%3A%2F%2Fencoded.example.org%2Fv1"
+        100c: adr x3 ; literal pool for: "//backup.example.org/path"
+        """#
+        let site = try XCTUnwrap(DisassemblyAnalyzer.analyse(disassembly: listing).networkCallSites.first)
+        XCTAssertEqual(Set(site.hostHints), ["service.example.org", "encoded.example.org", "backup.example.org"])
+        XCTAssertEqual(site.nearbyHostnames, site.hostHints)
+        XCTAssertEqual(DisassemblyAnalyzer.references(to: "private.example.net", in: listing).total, 0)
+    }
+
     func testSelectedHostnameReferencesInStrippedComponent() {
         let rows = """
         10001a64d:  leaq 0x297fc(%rip), %rdx ## Objc cfstring ref: @"Please visit https://updates.example.org/help"

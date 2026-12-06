@@ -378,7 +378,9 @@ public enum DisassemblyAnalyzer {
                     return $0.symbol < $1.symbol
                 }
             var hostSample = HostnameSample()
-            for hint in fnHostHints[fn] ?? [] { hostSample.collect(hint, encoding: "Code hint") }
+            for hint in fnHostHints[fn] ?? [] {
+                hostSample.collect(hint, encoding: "Code hint", wholeBareLiteral: true, boundedURL: true)
+            }
             var site = NetworkCallSite(function: fn, address: fnAddress[fn], calls: fnCalls,
                                        hostHints: hostSample.hits.keys.sorted(), ambiguousSymbol: repeatedFunctions.contains(fn) ? true : nil)
             if !hostSample.limits.allSatisfy(HostnameEvidence.isTokenScopeNote) || ((truncated || lines.count > maxLines) && fn == currentFunction) {
@@ -485,7 +487,7 @@ public enum DisassemblyAnalyzer {
     /// Deliberately conservative: rejects file paths and anything with spaces.
     static func isHostLike(_ raw: String) -> Bool {
         let s = raw.trimmingCharacters(in: .whitespaces)
-        if s.contains("://") { return true }
+        if s.contains("://") || HostnameSample.startsWithURL(s) { return true }
         // Bare domain — share the scanner's validator so a real IANA TLD and a
         // non-reverse-DNS first label are required here too (no bundle IDs /
         // cert fields masquerading as network destinations).

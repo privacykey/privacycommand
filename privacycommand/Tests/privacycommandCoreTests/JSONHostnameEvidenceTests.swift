@@ -11,6 +11,52 @@ final class JSONHostnameEvidenceTests: XCTestCase {
         return try XCTUnwrap(EmbeddedResourceScanner.scan(root: root, maxBytesPerFile: byteLimit ?? bytes.count).evidence.files.first)
     }
 
+    func testEmbeddedMarkupUsesQuotedAttributeBoundariesAcrossHTMLWhitespace() throws {
+        let one = "https://one.example.org/a", two = "https://two.example.org/b"
+        let three = "https://three.example.org/q?next=https://private.example.net/path"
+        for whitespace in ["=", " =", " = ", "=\t", "\n=\n", "\u{c}=\r"] {
+            for quote in ["\"", "'"] {
+                let attribute = " href" + whitespace + quote
+                let html = "Open <a disabled" + attribute + one + quote + ">1</a><a" + attribute + two
+                    + quote + " data-url" + whitespace + quote + three + quote + ">2</a>"
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = .withoutEscapingSlashes
+                let bytes = try encoder.encode(["html": html])
+                let file = try resource(bytes)
+                XCTAssertEqual(file.matches.map(\.host).sorted(), ["one.example.org", "three.example.org", "two.example.org"])
+                XCTAssertTrue(file.complete)
+                for (host, literal) in [("one.example.org", one), ("two.example.org", two), ("three.example.org", three)] {
+                    let hit = try XCTUnwrap(file.matches.first { $0.host == host }, html)
+                    XCTAssertEqual(hit.offset, bytes.range(of: Data(literal.utf8))?.lowerBound)
+                    XCTAssertEqual(hit.byteLength, literal.utf8.count)
+                }
+            }
+        }
+        let xmlURL = "https://one&#46;example.org/a"
+        let xml = "<w>Read &lt;a href = &quot;" + xmlURL + "&quot;&gt;1&lt;/a&gt;</w>"
+        let data = Data(xml.utf8)
+        let xmlFile = try resource(data, name: "text.xml")
+        let hit = try XCTUnwrap(xmlFile.matches.first)
+        XCTAssertEqual(hit.host, "one.example.org")
+        XCTAssertEqual(hit.offset, data.range(of: Data(xmlURL.utf8))?.lowerBound)
+        XCTAssertEqual(hit.byteLength, xmlURL.utf8.count)
+
+        let cdata = "<w><![CDATA[🚀<a href = '" + one + "'>1</a><a href = '" + two + "'>2</a>]]></w>"
+        let raw = Data(cdata.utf8)
+        let cdataFile = try resource(raw, name: "text.xml")
+        for (match, literal) in zip(cdataFile.matches.sorted { $0.host < $1.host }, [one, two]) {
+            XCTAssertEqual(match.offset, raw.range(of: Data(literal.utf8))?.lowerBound)
+            XCTAssertEqual(match.byteLength, literal.utf8.count)
+        }
+        XCTAssertEqual(cdataFile.matches.count, 2)
+
+        let prose = #"Open url = "https://real.example.org/search/"private.example.net"/end" to continue"#
+        let nested = #"Open https://real.example.org/path/<a href="https://private.example.net">/end"#
+        for value in [prose, nested] {
+            XCTAssertEqual(try resource(JSONEncoder().encode([value])).matches.map(\.host), ["real.example.org"])
+        }
+    }
+
     func testAngleQuotedXMLOriginUsesTheOriginalURLBytes() throws {
         for (prefix, literal) in [("<w>", "https://ent1.example.org"), ("<w>🚀 ", "https://ent1&#46;example.org")] {
             let xml = prefix + "&lt;" + literal + "&gt;</w>"
@@ -199,7 +245,11 @@ final class JSONHostnameEvidenceTests: XCTestCase {
             XCTAssertEqual(hit.inURL, true, value)
             XCTAssertEqual(hit.count, 1, value)
             XCTAssertEqual(hit.offset, 2, value)
-            XCTAssertEqual(hit.byteLength, data.count - 4, value)
+            // Raw separators before another URL only make the first path verifiable.
+            let prefix = ["first", "redirect"].map { "https://real.example.org/search/" + $0 }
+                .first { value.hasPrefix($0) }
+            let recorded = try JSONEncoder().encode(prefix ?? value)
+            XCTAssertEqual(hit.byteLength, recorded.count - 2, value)
         }
     }
 
@@ -339,6 +389,98 @@ final class JSONHostnameEvidenceTests: XCTestCase {
         XCTAssertEqual(row.kind, .earlierOnly)
         XCTAssertTrue(row.inconclusive)
         XCTAssertTrue(diff.coverageNotes.contains { $0.contains(reason) })
+    }
+
+    func testStructuredListBoundariesAcrossURLPrefixSpellings() throws {
+        let reason = "Ambiguous URL list in a structured field"
+        let first = "https://one.example.org/東京"
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        func scan(_ values: [String]) throws -> (HostnameSample, Data) {
+            let data = try encoder.encode(values)
+            var sample = HostnameSample()
+            sample.collect(String(decoding: data, as: UTF8.self), encoding: "Text", offset: 0, jsonResource: true)
+            return (sample, data)
+        }
+        // Both slash positions, and the optional scheme/colon, are independently encoded.
+        let slashes = ["/", #"\/"#, "%2f", "%252F"]
+        for scheme in ["", "https:", "HTTPS%3a", "wss%253A"] {
+            for left in slashes {
+                for right in slashes {
+                    let prefix = scheme + left + right
+                    let second = prefix + "two.example.net/b?x=secret.example.org"
+                    let (array, bytes) = try scan([first, second])
+                    XCTAssertEqual(Set(array.hits.keys), ["one.example.org", "two.example.net"], prefix)
+                    XCTAssertTrue(array.limits.isEmpty, prefix)
+                    let rawSecond = (try encoder.encode(second)).dropFirst().dropLast()
+                    XCTAssertEqual(array.hits["two.example.net"]?.offset, bytes.range(of: rawSecond)?.lowerBound, prefix)
+                    XCTAssertEqual(array.hits["two.example.net"]?.byteLength, rawSecond.count, prefix)
+
+                    for delimiter in [" ", ",", "; ", " |  ", "\u{2003}"] {
+                        for prose in ["", "🚀 Read "] {
+                            let scalar = prose + first + delimiter + second
+                            let (sample, bytes) = try scan([scalar])
+                            XCTAssertEqual(sample.limits, [reason], scalar)
+                            XCTAssertEqual(Set(sample.hits.keys), ["one.example.org"], scalar)
+                            XCTAssertEqual(sample.hits["one.example.org"]?.offset, bytes.range(of: Data(first.utf8))?.lowerBound, scalar)
+                            XCTAssertEqual(sample.hits["one.example.org"]?.byteLength, first.utf8.count, scalar)
+                        }
+                    }
+                    for joint in ["?next= ", "# ", "/%20", "/%252C", "/route/"] {
+                        let (privateField, _) = try scan(["Read " + first + joint + second])
+                        XCTAssertEqual(Set(privateField.hits.keys), ["one.example.org"], prefix + joint)
+                        XCTAssertTrue(privateField.limits.isEmpty, prefix + joint)
+                    }
+                }
+            }
+        }
+        for (first, query, fragment) in [
+            (#"https:\/\/one.example.org\/東京"#, "?", "#"),
+            ("https%3a%2f%2fone.example.org%2fTokyo", "%3f", "%23"),
+            ("%252f%252fone.example.org%252fTokyo", "%253f", "%2523")
+        ] {
+            let second = "//two.example.net/b"
+            for prose in ["", "Read "] {
+                for path in ["", "/%FF"] {
+                    let (array, _) = try scan([first, second + path])
+                    XCTAssertEqual(Set(array.hits.keys), ["one.example.org", "two.example.net"], first)
+                    let (sample, _) = try scan([prose + first + " " + second + path])
+                    XCTAssertEqual(Set(sample.hits.keys), ["one.example.org"], first)
+                    XCTAssertEqual(sample.limits, [reason], first)
+                    XCTAssertEqual(sample.hits["one.example.org"]?.byteLength, (try encoder.encode(first)).count - 2, first)
+                }
+                for joint in [query + "mail=x@inner.example.org ", fragment + " "] {
+                    let (privateField, _) = try scan([prose + first + joint + second])
+                    XCTAssertEqual(Set(privateField.hits.keys), ["one.example.org"], first + joint)
+                    XCTAssertTrue(privateField.limits.isEmpty, first + joint)
+                }
+            }
+        }
+        for (name, source, firstRaw) in [
+            ("forms.json", #"{"urls":"Read https:\/\/one\u002eexample.org\/東京\u00a0\u002f\u002ftwo.example.net/b"}"#,
+             #"https:\/\/one\u002eexample.org\/東京"#),
+            ("forms.xml", "<root>Read https://one&#46;example.org/東京&#160;&#47;&#47;two.example.net/b</root>",
+             "https://one&#46;example.org/東京")
+        ] {
+            let bytes = Data(source.utf8)
+            let file = try resource(bytes, name: name)
+            XCTAssertEqual(file.limits, [reason], name)
+            XCTAssertEqual(file.matches.map(\.host), ["one.example.org"], name)
+            XCTAssertEqual(file.matches.first?.offset, bytes.range(of: Data(firstRaw.utf8))?.lowerBound, name)
+            XCTAssertEqual(file.matches.first?.byteLength, firstRaw.utf8.count, name)
+        }
+        let plist = try PropertyListSerialization.data(fromPropertyList: ["urls": first + " //two.example.net/b"],
+                                                       format: .binary, options: 0)
+        let plistFile = try resource(plist, name: "forms.plist")
+        XCTAssertEqual(plistFile.limits, [reason])
+        XCTAssertEqual(plistFile.matches.map(\.host), ["one.example.org"])
+        XCTAssertEqual(plistFile.matches.first?.plistKey, "urls")
+
+        for value in ["lib//private.example.net/a", "relative%2F%2Fprivate.example.net/a"] {
+            let (sample, _) = try scan(["Read " + first + " " + value])
+            XCTAssertEqual(Set(sample.hits.keys), ["one.example.org"], value)
+            XCTAssertTrue(sample.limits.isEmpty, value)
+        }
     }
 
     func testMongoDBSeedListsRetainOnlyValidatedAuthoritiesAndTheirSharedSpan() throws {
