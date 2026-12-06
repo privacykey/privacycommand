@@ -54,6 +54,40 @@ final class BinaryStringScannerTests: XCTestCase {
         }
     }
 
+    func testUpgradeCacheConcurrentFirstOpenAndDirectoryPermissions() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        for round in 0..<12 {
+            let directory = root.appendingPathComponent("cache-\(round)")
+            let ready = DispatchGroup(), done = DispatchGroup(), start = DispatchSemaphore(value: 0)
+            for _ in 0..<4 {
+                ready.enter()
+                done.enter()
+                Thread.detachNewThread {
+                    ready.leave()
+                    start.wait()
+                    XCTAssertNotNil(UpgradeScanCache(directory: directory, revision: "race"))
+                    done.leave()
+                }
+            }
+            ready.wait()
+            for _ in 0..<4 { start.signal() }
+            done.wait()
+            XCTAssertEqual((try fm.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+        }
+
+        let publicDirectory = root.appendingPathComponent("public")
+        try fm.createDirectory(at: publicDirectory, withIntermediateDirectories: false)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: publicDirectory.path)
+        XCTAssertNil(UpgradeScanCache(directory: publicDirectory, revision: "race"))
+        XCTAssertEqual((try fm.attributesOfItem(atPath: publicDirectory.path)[.posixPermissions] as? NSNumber)?.intValue, 0o755)
+        let alias = root.appendingPathComponent("alias")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: root.appendingPathComponent("cache-0"))
+        XCTAssertNil(UpgradeScanCache(directory: alias, revision: "race"))
+    }
+
     func testUpgradeCacheReplaysPrivateFindingsFromVerifiedBytesAcrossInstallPaths() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

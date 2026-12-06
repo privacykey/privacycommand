@@ -774,11 +774,16 @@ public final class UpgradeScanCache {
     }()
 
     init?(directory: URL, revision: String, allowRead: Bool = true, onHit: ((URL) -> Void)? = nil) {
-        let fm = FileManager.default
-        do {
-            try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        } catch { return nil }
-        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        let parent = directory.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let parentFD = open(parent.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard parentFD >= 0 else { return nil }
+        defer { close(parentFD) }
+        // FileManager applies custom attributes after creating the directory. Other
+        // workers can observe the default mode in between. Publish it private at mkdir.
+        let name = directory.lastPathComponent
+        guard mkdirat(parentFD, name, 0o700) == 0 || errno == EEXIST else { return nil }
+        let fd = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         var info = stat()
