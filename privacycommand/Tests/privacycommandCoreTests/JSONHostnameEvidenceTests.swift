@@ -11,6 +11,120 @@ final class JSONHostnameEvidenceTests: XCTestCase {
         return try XCTUnwrap(EmbeddedResourceScanner.scan(root: root, maxBytesPerFile: byteLimit ?? bytes.count).evidence.files.first)
     }
 
+    func testEmbeddedHTMLAttributeEntitiesComposeWithOuterSourceCoordinates() throws {
+        let uris = ["https://one&#46;example&#x2e;org/a",
+                    "https&#58;&#47;&#x2F;name.example.net&#58;pass.example.net&#64;one%2Eexample.org/秘密",
+                    "https://one.example.org/a?first=private.example.net&amp;next=https://secret.example.org",
+                    "https://one.example.org/path/&quot;private.example.net&#32;quoted&quot;",
+                    "https://one.example.org/&#128640;?x=private.example.net&another=private.example.net",
+                    "https://name.example.net&colon;pass.example.net&commat;one&period;example.org/a",
+                    "https://one.example.org&sol;person@private.example.net/x",
+                    "https://one.example.org&quest;email=person@private.example.net/x",
+                    "https://one.example.org&num;person@private.example.net/x"]
+        for (index, uri) in uris.enumerated() {
+            let quote = index.isMultiple(of: 2) ? "\"" : "'"
+            let html = "東京🚀 <a href = " + quote + uri + quote + ">read</a>"
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .withoutEscapingSlashes
+            for document in [try encoder.encode(html), try encoder.encode([html])] {
+                // Escaping ampersands at the outer JSON layer changes the source coordinates.
+                let json = String(decoding: document, as: UTF8.self).replacingOccurrences(of: "&", with: #"\u0026"#)
+                let raw = uri.replacingOccurrences(of: "&", with: #"\u0026"#)
+                for (encoding, bom) in [(String.Encoding.utf8, [UInt8]()), (.utf16LittleEndian, [0xff, 0xfe]),
+                                        (.utf16BigEndian, [0xfe, 0xff])] {
+                    let bytes = Data(bom) + (try XCTUnwrap(json.data(using: encoding)))
+                    let expected = try XCTUnwrap(raw.data(using: encoding))
+                    let file = try resource(bytes)
+                    XCTAssertEqual(file.matches.map(\.host), ["one.example.org"], uri)
+                    XCTAssertTrue(file.complete, uri)
+                    let hit = try XCTUnwrap(file.matches.first)
+                    XCTAssertEqual(hit.inURL, true)
+                    XCTAssertEqual(hit.offset, bytes.range(of: expected)?.lowerBound, uri)
+                    XCTAssertEqual(hit.byteLength, expected.count, uri)
+                }
+            }
+            for (text, raw) in [("<w><![CDATA[" + html + "]]></w>", uri),
+                                ("<w>" + html.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+                                    .replacingOccurrences(of: ">", with: "&gt;") + "</w>", uri.replacingOccurrences(of: "&", with: "&amp;"))] {
+                let bytes = Data(text.utf8), expected = Data(raw.utf8)
+                let file = try resource(bytes, name: "embedded.xml")
+                XCTAssertEqual(file.matches.map(\.host), ["one.example.org"], uri)
+                XCTAssertTrue(file.complete)
+                let match = try XCTUnwrap(file.matches.first)
+                XCTAssertEqual(match.offset, bytes.range(of: expected)?.lowerBound)
+                XCTAssertEqual(match.byteLength, expected.count)
+            }
+        }
+    }
+
+    func testUnresolvedEmbeddedHTMLEntitiesQualifyOnlyWhatCouldNotBeRead() throws {
+        let uri = "https://user.example.net&unknown;pass.example.net&#64;one.example.org/path"
+        let html = "<a href='" + uri + "'>1</a><a href='https://known&#46;example.org/q?secret=&unknown;'>2</a>"
+            + "<a href='https://also.example.org/'>3</a>"
+        let file = try resource(JSONEncoder().encode(html))
+        XCTAssertEqual(Set(file.matches.map(\.host)), ["known.example.org", "also.example.org"])
+        XCTAssertEqual(file.limits, ["Unresolved HTML entity"])
+        XCTAssertFalse(file.complete)
+
+        // HTML names have no built-in meaning in an ordinary XML attribute.
+        let xml = "<a href='https://one.example.org&sol;person@private.example.net/x'>read</a>"
+        let outer = try resource(Data(xml.utf8), name: "ordinary.xml")
+        XCTAssertTrue(outer.matches.isEmpty)
+        XCTAssertEqual(outer.limits, ["Unresolved XML entity"])
+    }
+
+    func testEntityOnlyMarkupUpgradePreservesTheRecordedHostname() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for name in ["links.json", "links.txt"] {
+            let root = dir.appendingPathComponent(name + "-fixture")
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            func evidence(_ url: String) throws -> HostnameEvidence {
+                let html = "<a href='" + url + "'>read</a>"
+                let bytes = name.hasSuffix(".txt") ? Data(html.utf8) : try JSONEncoder().encode(["html": html])
+                try bytes.write(to: root.appendingPathComponent(name))
+                return EmbeddedResourceScanner.scan(root: root).evidence
+            }
+            let plain = try evidence("https://one.example.org/a?token=private.example.net")
+            let encoded = try evidence("https://one&#46;example.org/a?token=private.example.net")
+            let unsupported = try evidence("https://one&custom;example.org/a?token=private.example.net")
+            let original = Fix.report(hostnameEvidence: plain)
+            let difference = IncomingCaskComparison.compare(installed: original, incoming: Fix.report(hostnameEvidence: encoded)).diff
+            XCTAssertTrue(difference.hostnameChanges.isEmpty, name)
+            XCTAssertTrue(difference.coverageNotes.isEmpty, name)
+            let partial = IncomingCaskComparison.compare(installed: original, incoming: Fix.report(hostnameEvidence: unsupported)).diff
+            XCTAssertEqual(partial.hostnameChanges.map(\.kind), [.earlierOnly], name)
+        }
+    }
+
+    func testPlainTextEntityDecodingRequiresACompleteStartTag() throws {
+        for quote in ["'", "\""] {
+            let url = "https://user.example.net&#64;one&#46;example.org/a?x=private.example.net"
+            let html = "🐈 文 <a href = " + quote + url + quote + ">more</a>"
+            let raw = Data(html.utf8)
+            let file = try resource(raw, name: "links.txt")
+            XCTAssertEqual(file.matches.map(\.host), ["one.example.org"])
+            XCTAssertEqual(file.matches.first?.offset, raw.range(of: Data(url.utf8))?.lowerBound)
+            XCTAssertEqual(file.matches.first?.byteLength, url.utf8.count)
+            XCTAssertTrue(file.complete)
+            let pseudo = "The href = " + quote + "https://one&#46;example&#46;org/a" + quote
+            XCTAssertTrue(try resource(Data(pseudo.utf8), name: "links.txt").matches.isEmpty)
+            let unclear = "Use href = " + quote + "https://api.example.org&sol;person@private.example.net/x" + quote
+            let field = try resource(Data(unclear.utf8), name: "links.txt")
+            XCTAssertTrue(field.matches.isEmpty)
+            XCTAssertFalse(field.complete)
+        }
+        let prose = "Server <old.example.org> <em>new.example.org</em>."
+        let plain = try resource(Data(prose.utf8), name: "links.txt")
+        XCTAssertEqual(Set(plain.matches.map(\.host)), ["old.example.org", "new.example.org"])
+        XCTAssertTrue(plain.complete)
+        let nested = #"Open https://real.example.org/path/<a href="https://private.example.net">"#
+        let field = try resource(Data(nested.utf8), name: "links.txt")
+        XCTAssertEqual(field.matches.map(\.host), ["real.example.org"])
+        XCTAssertFalse(field.complete)
+    }
+
     func testEmbeddedMarkupUsesQuotedAttributeBoundariesAcrossHTMLWhitespace() throws {
         let one = "https://one.example.org/a", two = "https://two.example.org/b"
         let three = "https://three.example.org/q?next=https://private.example.net/path"
@@ -245,10 +359,12 @@ final class JSONHostnameEvidenceTests: XCTestCase {
             XCTAssertEqual(hit.inURL, true, value)
             XCTAssertEqual(hit.count, 1, value)
             XCTAssertEqual(hit.offset, 2, value)
-            // Raw separators before another URL only make the first path verifiable.
+            // Only the source through the first ambiguous separator is attributed.
             let prefix = ["first", "redirect"].map { "https://real.example.org/search/" + $0 }
                 .first { value.hasPrefix($0) }
-            let recorded = try JSONEncoder().encode(prefix ?? value)
+            let spaced = value.range(of: #"\s+(?=https://)"#, options: .regularExpression)
+            let first = prefix ?? spaced.map { String(value[..<$0.lowerBound]) } ?? value
+            let recorded = try JSONEncoder().encode(first)
             XCTAssertEqual(hit.byteLength, recorded.count - 2, value)
         }
     }
@@ -340,7 +456,7 @@ final class JSONHostnameEvidenceTests: XCTestCase {
             let field = "Open https://real.example.org/lookup" + suffix + " to continue"
             let file = try resource(JSONEncoder().encode([field]))
             XCTAssertEqual(file.matches.map(\.host), ["real.example.org"], suffix)
-            XCTAssertTrue(file.complete, suffix)
+            XCTAssertEqual(file.complete, !suffix.contains(" "), suffix)
         }
     }
 
@@ -382,6 +498,26 @@ final class JSONHostnameEvidenceTests: XCTestCase {
             index.record(root.appendingPathComponent("Contents/Resources/endpoints.json"), in: root, executable: false, sample: sample)
             return index
         }
+        for first in ["https://one.example.org?q=1", "https://one.example.org/#part", "https%3A%2F%2Fone%2Eexample.org%3Fq%3D1"] {
+            for next in ["//two.example.net/y", "https%3A%2F%2Ftwo.example.net/y"] {
+                let both = evidence(try encoder.encode([first, next]))
+                let merged = evidence(try encoder.encode([first + " " + next]))
+                let difference = IncomingCaskComparison.compare(installed: Fix.report(hostnameEvidence: both),
+                                                                incoming: Fix.report(hostnameEvidence: merged)).diff
+                XCTAssertEqual(difference.hostnameChanges.map(\.kind), [.earlierOnly], first)
+                XCTAssertEqual(difference.hostnameChanges.map(\.host), ["two.example.net"], first)
+                let xml = Data(("<w>" + first + " " + next + "</w>").utf8)
+                let file = try resource(xml, name: "links.xml")
+                XCTAssertEqual(file.matches.map(\.host), ["one.example.org"], first)
+                XCTAssertEqual(file.matches.first?.byteLength, first.utf8.count)
+                XCTAssertEqual(file.limits, [reason])
+            }
+        }
+        let joined = "https://one.example.org/?q=first,https://payload.example.net"
+        let multiple = try resource(try encoder.encode([joined + " https://two.example.net/y"]))
+        XCTAssertEqual(multiple.matches.map(\.host), ["one.example.org"])
+        XCTAssertEqual(multiple.matches.first?.byteLength, joined.utf8.count)
+        XCTAssertEqual(multiple.limits, [reason])
         let ambiguous = try encoder.encode([one + " " + two])
         let diff = IncomingCaskComparison.compare(installed: Fix.report(hostnameEvidence: evidence(array)),
                                                   incoming: Fix.report(hostnameEvidence: evidence(ambiguous))).diff
@@ -429,7 +565,7 @@ final class JSONHostnameEvidenceTests: XCTestCase {
                     for joint in ["?next= ", "# ", "/%20", "/%252C", "/route/"] {
                         let (privateField, _) = try scan(["Read " + first + joint + second])
                         XCTAssertEqual(Set(privateField.hits.keys), ["one.example.org"], prefix + joint)
-                        XCTAssertTrue(privateField.limits.isEmpty, prefix + joint)
+                        XCTAssertEqual(privateField.limits, joint.contains(" ") ? [reason] : [], prefix + joint)
                     }
                 }
             }
@@ -452,7 +588,7 @@ final class JSONHostnameEvidenceTests: XCTestCase {
                 for joint in [query + "mail=x@inner.example.org ", fragment + " "] {
                     let (privateField, _) = try scan([prose + first + joint + second])
                     XCTAssertEqual(Set(privateField.hits.keys), ["one.example.org"], first + joint)
-                    XCTAssertTrue(privateField.limits.isEmpty, first + joint)
+                    XCTAssertEqual(privateField.limits, [reason], first + joint)
                 }
             }
         }

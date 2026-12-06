@@ -146,7 +146,8 @@ public enum EmbeddedResourceScanner {
                       bareHosts: bareHosts, truncated: truncated, sample: &sample)
             return
         }
-        sample.collect(text, encoding: encoding, offset: start, stride: stride, bareHosts: bareHosts, truncatedEnd: truncated)
+        sample.collect(text, encoding: encoding, offset: start, stride: stride, bareHosts: bareHosts,
+                       truncatedEnd: truncated, markupResource: true)
     }
 
     private static func ingestXML(_ text: String, encoding: String, start: Int, stride: Int, manifest: Bool,

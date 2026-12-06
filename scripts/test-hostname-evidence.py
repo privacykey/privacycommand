@@ -64,6 +64,9 @@ def check(binary, root):
     demo_paths = [f"/Library/Fixture/AuditResource{i}" for i in range(15)]
     with source.open("a") as handle:
         handle.write('\n__attribute__((used, noinline)) const char *encoded_endpoint(void) { return "https://encoded%2Eexample%2Eorg/feed"; }\n')
+        article = json.dumps({"html": "<a href='https://zzlinks.example.org/a?next=https://private.example.net/'>more</a>"})
+        handle.write("\n__attribute__((used, noinline)) int embedded_link(void) { struct addrinfo *a = 0; "
+                     f"return getaddrinfo({json.dumps(article)}, \"443\", 0, &a); }}\n")
         handle.write("\n#if defined(__arm64__)\n")
         for i, value in enumerate(demo_paths):
             handle.write(f'__attribute__((used)) static const char path{i}[] = "{value}";\n')
@@ -141,6 +144,12 @@ esac
     inspect_args = ["inspect", saved, "fixture", "incoming", "intel.example.org", component]
     encoded = json.loads(run("inspect", saved, "fixture", "incoming", "encoded.example.org", component, "--json"))
     assert encoded["instructionReferences"]["total"] >= 1 and not encoded["nearbyFunctions"], encoded
+    for side, args in (("incoming", []), ("installed", ["--arch", "arm64", "--app", old])):
+        article = json.loads(run("inspect", saved, "fixture", side, "zzlinks.example.org", component, *args, "--json"))
+        assert article["instructionReferences"]["total"] >= 1 and article["nearbyFunctions"] == ["_embedded_link"], article
+    article_hints = [h for h in installed["nearbyCodeHints"] if h["function"] == "_embedded_link"]
+    assert {h["architecture"] for h in article_hints} == {"arm64", "x86_64"}
+    assert all(h["nearbyHostnames"] == ["zzlinks.example.org"] for h in article_hints), article_hints
     resource = json.loads(run("inspect", saved, "fixture", "incoming", "new-api.example.org",
                               "Contents/Resources/Settings.txt", "--json"))
     assert resource["source"] == "resource" and resource["match"]["offset"] >= 0 and resource["verifiedArchiveSHA256"] == declared
@@ -239,13 +248,18 @@ esac
     assert added < removed, hostname_lines
     # Keep the same endpoint spellings but remove their independent array boundaries.
     mirrors = Path("Contents/Resources/Mirrors.json")
-    independent = ["https://first.example.org/feed", "//mirror.example.org/feed"]
+    independent = ["https://first.example.org/feed?q=private.example.net", "//mirror.example.org/feed"]
     (old / mirrors).write_text(json.dumps({"mirrors": independent}))
     (new / mirrors).write_text(json.dumps({"mirrors": " ".join(independent)}))
     links = Path("Contents/Resources/Links.json")
+    text_links = Path("Contents/Resources/Links.txt")
     markup = '<a href="https://manual.example.org/a">A</a><a href="https://help.example.org/b">B</a>'
     (old / links).write_text(json.dumps({"html": markup}))
-    (new / links).write_text(json.dumps({"html": markup.replace("href=", "href = ")}))
+    # HTML character references change the serialized bytes as well as the positions.
+    reformatted = markup.replace("href=", "href = ").replace("manual.", "manual&#46;").replace("help.", "help&#x2e;")
+    (new / links).write_text(json.dumps({"html": reformatted}))
+    (old / text_links).write_text(markup)
+    (new / text_links).write_text(reformatted)
     # Exercise the different incoming authority forms through a saved upgrade.
     endpoint = new / "Contents/Resources/Protocols.txt"
     endpoint.write_text("mqtts://user:secret@broker.newvendor.org:8883/?token=secret.example.org "
@@ -273,12 +287,23 @@ esac
     mirror_row = next(r for r in protocol_diff["hostnameChanges"] if r["host"] == "mirror.example.org" and r["path"] == str(mirrors))
     assert mirror_row["kind"] == "earlierOnly" and not mirror_row["laterScanComplete"], mirror_row
     for side in ("installedHostnameEvidence", "incomingHostnameEvidence"):
-        record = next(f for f in protocol_diff[side]["files"] if f["path"] == str(links))
-        assert {m["host"] for m in record["matches"]} == {"manual.example.org", "help.example.org"}, record
-    assert not any(r["path"] == str(links) for r in protocol_diff["hostnameChanges"])
+        installed = side == "installedHostnameEvidence"
+        expected = {
+            "manual.example.org": b"https://manual.example.org/a" if installed else b"https://manual&#46;example.org/a",
+            "help.example.org": b"https://help.example.org/b" if installed else b"https://help&#x2e;example.org/b",
+        }
+        for relative in (links, text_links):
+            record = next(f for f in protocol_diff[side]["files"] if f["path"] == str(relative))
+            assert {m["host"] for m in record["matches"]} == set(expected), record
+            content = ((old if installed else new) / relative).read_bytes()
+            for match in record["matches"]:
+                start = match["offset"]
+                assert content[start:start + match["byteLength"]] == expected[match["host"]], match
+    assert not any(r["path"] in (str(links), str(text_links)) for r in protocol_diff["hostnameChanges"])
     for app in (old, new):
         (app / mirrors).unlink()
         (app / links).unlink()
+        (app / text_links).unlink()
     endpoint.unlink()
     control_path.unlink()
     env["FIXTURE_CASK_INFO"] = json.dumps(inventory)

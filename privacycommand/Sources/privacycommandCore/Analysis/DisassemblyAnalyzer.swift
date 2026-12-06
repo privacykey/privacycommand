@@ -80,7 +80,46 @@ public enum DisassemblyAnalyzer {
     }
 
     private static let referenceLine = try! NSRegularExpression(
-        pattern: #"^\s*([0-9A-Fa-f]{4,16})[:\s]\s*[A-Za-z][A-Za-z0-9.]*\s+(?:[^;#]|#(?!#))*(?:;|##)\s*(Objc cfstring ref|literal pool for):\s*@?"(.*)"\s*$"#)
+        pattern: #"^\s*([0-9A-Fa-f]{4,16})[:\s]\s*(?:[0-9A-Fa-f]{2}[ \t]+){0,16}[A-Za-z][A-Za-z0-9.]*\s+(?:[^;#]|#(?!#))*(?:;|##)\s*(Objc cfstring ref|literal pool for):\s*@?"(.*)"\s*$"#)
+
+    /// LLVM quotes C literal-pool bytes, including UTF-8 bytes as three-digit octal.
+    /// Objective-C constant-string annotations display the original text verbatim.
+    private static func instructionLiteral(in line: String) -> (address: UInt64, objc: Bool, display: String, value: String?)? {
+        guard line.contains("literal pool for:") || line.contains("Objc cfstring ref:") else { return nil }
+        let text = line as NSString
+        guard let row = referenceLine.firstMatch(in: line, range: NSRange(location: 0, length: text.length)),
+              let address = UInt64(text.substring(with: row.range(at: 1)), radix: 16) else { return nil }
+        let objc = text.substring(with: row.range(at: 2)) == "Objc cfstring ref"
+        let display = text.substring(with: row.range(at: 3))
+        return (address, objc, display, objc ? display : decodedLiteralPool(display))
+    }
+
+    private static func decodedLiteralPool(_ display: String) -> String? {
+        guard display.utf8.contains(92) else { return display }
+        let bytes = Array(display.utf8)
+        var decoded = [UInt8]()
+        decoded.reserveCapacity(bytes.count)
+        var i = 0
+        while i < bytes.count {
+            let byte = bytes[i]
+            i += 1
+            guard byte == 92 else { decoded.append(byte); continue }
+            guard i < bytes.count else { return nil }
+            let escaped = bytes[i]
+            i += 1
+            switch escaped {
+            case 34, 92: decoded.append(escaped)
+            case 110: decoded.append(10)
+            case 116: decoded.append(9)
+            case 48...51:
+                guard i + 1 < bytes.count, (48...55).contains(bytes[i]), (48...55).contains(bytes[i + 1]) else { return nil }
+                decoded.append((escaped - 48) * 64 + (bytes[i] - 48) * 8 + (bytes[i + 1] - 48))
+                i += 2
+            default: return nil
+            }
+        }
+        return String(bytes: decoded, encoding: .utf8)
+    }
 
     public static func references(to hostname: String, in listing: String) -> HostnameReferences {
         let host = hostname.lowercased()
@@ -90,16 +129,12 @@ public enum DisassemblyAnalyzer {
         listing.enumerateLines { line, _ in
             // The displayed literal may spell a hostname with percent or JSON escapes.
             // Filter on the annotation type, then apply the same evidence rules as the file scan.
-            guard line.contains("literal pool for:") || line.contains("Objc cfstring ref:") else { return }
-            let text = line as NSString
-            guard let row = referenceLine.firstMatch(in: line, range: NSRange(location: 0, length: text.length)),
-                  let address = UInt64(text.substring(with: row.range(at: 1)), radix: 16) else { return }
-            let literal = text.substring(with: row.range(at: 3))
+            guard let annotation = instructionLiteral(in: line), let literal = annotation.value else { return }
             var sample = HostnameSample()
             sample.collect(literal, encoding: "Disassembly annotation", wholeBareLiteral: true, boundedURL: true)
-            guard let match = sample.hits[host], addresses.insert(address).inserted else { return }
+            guard let match = sample.hits[host], addresses.insert(annotation.address).inserted else { return }
             if shown.count < 12 {
-                shown.append(.init(address: address, isObjectiveCString: text.substring(with: row.range(at: 2)) == "Objc cfstring ref",
+                shown.append(.init(address: annotation.address, isObjectiveCString: annotation.objc,
                                    inLongerText: literal.contains(where: { $0.isWhitespace }), isURLAuthority: match.inURL == true))
             }
         }
@@ -257,7 +292,8 @@ public enum DisassemblyAnalyzer {
         var seenFunctions = Set<String>(), repeatedFunctions = Set<String>()
         var fnNetCalls: [String: [String: Int]] = [:]   // fn -> symbol -> count
         var fnHostHints: [String: [String]] = [:]       // fn -> ordered hints
-        var fnHostSeen: [String: Set<String>] = [:]      // fn -> dedup set
+        var fnHostSeen: [String: Set<String>] = [:]
+        var incompleteLiteralFunctions = Set<String>()      // fn -> dedup set
         var fnOrder: [String] = []                       // first-seen order of net fns
         var fnAddress: [String: String] = [:]            // fn -> start address (hex)
         // After a function label we grab the address off the first following
@@ -271,9 +307,6 @@ public enum DisassemblyAnalyzer {
         // in modern LLVM `objdump --macho` output — match either.
         let stubRE = try? NSRegularExpression(
             pattern: #"(?:;|#)+\s*symbol stub for:\s*([A-Za-z0-9_\$\.@:]+)"#,
-            options: [])
-        let literalRE = try? NSRegularExpression(
-            pattern: #"(?:;|#)+\s*literal pool for:\s*"(.+)"\s*$"#,
             options: [])
         let funcRE = try? NSRegularExpression(
             pattern: #"^[_A-Za-z][A-Za-z0-9_\.\$]*:\s*$"#,
@@ -321,18 +354,19 @@ public enum DisassemblyAnalyzer {
                     fnNetCalls[fn, default: [:]][sym, default: 0] += 1
                 }
             }
-            if let m = literalRE?.firstMatch(in: s, range: r),
-               m.numberOfRanges > 1, let rg = Range(m.range(at: 1), in: s) {
-                let lit = String(s[rg])
-                if seenLiterals.insert(lit).inserted, lit.count <= 240 {
-                    literals.append(lit)
+            if let annotation = instructionLiteral(in: s) {
+                // Keep the disassembly summary's existing displayed C literals.
+                if !annotation.objc, !annotation.display.isEmpty, annotation.display.count <= 240,
+                   seenLiterals.insert(annotation.display).inserted {
+                    literals.append(annotation.display)
                 }
-                // Collect host/URL-looking literals against the current
-                // function regardless of whether it ends up networking — we
-                // only surface hints for functions that do.
-                if let fn = currentFunction, isHostLike(lit) {
-                    if fnHostSeen[fn, default: []].insert(lit).inserted {
-                        fnHostHints[fn, default: []].append(lit)
+                if let fn = currentFunction {
+                    if let literal = annotation.value {
+                        if isHostLike(literal), fnHostSeen[fn, default: []].insert(literal).inserted {
+                            fnHostHints[fn, default: []].append(literal)
+                        }
+                    } else if annotation.display.contains(".") || annotation.display.contains("%") {
+                        incompleteLiteralFunctions.insert(fn)
                     }
                 }
             }
@@ -383,7 +417,8 @@ public enum DisassemblyAnalyzer {
             }
             var site = NetworkCallSite(function: fn, address: fnAddress[fn], calls: fnCalls,
                                        hostHints: hostSample.hits.keys.sorted(), ambiguousSymbol: repeatedFunctions.contains(fn) ? true : nil)
-            if !hostSample.limits.allSatisfy(HostnameEvidence.isTokenScopeNote) || ((truncated || lines.count > maxLines) && fn == currentFunction) {
+            if incompleteLiteralFunctions.contains(fn) || !hostSample.limits.allSatisfy(HostnameEvidence.isTokenScopeNote)
+                || ((truncated || lines.count > maxLines) && fn == currentFunction) {
                 site.incompleteBody = true
             }
             return site
@@ -488,6 +523,7 @@ public enum DisassemblyAnalyzer {
     static func isHostLike(_ raw: String) -> Bool {
         let s = raw.trimmingCharacters(in: .whitespaces)
         if s.contains("://") || HostnameSample.startsWithURL(s) { return true }
+        if s.first == "{" || s.first == "[", HostnameSample.embeddedJSON(s, truncated: false) != nil { return true }
         // Bare domain — share the scanner's validator so a real IANA TLD and a
         // non-reverse-DNS first label are required here too (no bundle IDs /
         // cert fields masquerading as network destinations).

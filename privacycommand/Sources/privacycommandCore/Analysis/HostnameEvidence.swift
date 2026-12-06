@@ -192,7 +192,7 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
 
     public static let currentVersion = 1
     /// Extraction and retention rules used to compare saved scans.
-    static let currentScannerRevision = 14
+    static let currentScannerRevision = 15
     public internal(set) var scannerRevision: Int? = Self.currentScannerRevision
     public private(set) var resourceExtensions: [String]? = EmbeddedResourceScanner.supportedExtensions.sorted()
     public let version: Int
@@ -710,18 +710,41 @@ struct HostnameSample: Hashable, Sendable {
     private static let structuredPattern = (["(" + urlPrefix + structuredAuthority + "(?:" + fieldPayloadStart + structuredPayload + ")?)"] + tokenPatterns.dropFirst()).joined(separator: "|")
     private static let structuredValueTokens = try! NSRegularExpression(pattern: structuredPattern, options: .caseInsensitive)
     private static let structuredTokens = try! NSRegularExpression(pattern: structuredPattern + "|(" + markupTag + ")", options: .caseInsensitive)
+    // In ordinary text an angle-enclosed hostname is also a valid tag name. Require
+    // a quote in the start tag, whose full grammar then establishes an attribute value.
+    private static let textTokensWithMarkup = try! NSRegularExpression(
+        pattern: tokenPatterns.joined(separator: "|") + #"|((?=<[^<>"']*+["'])"# + markupTag + ")", options: .caseInsensitive)
+    private static let possibleAuthorityEntity = try! NSRegularExpression(
+        pattern: #"^(?:[a-z][a-z0-9+.-]*:)?//[^/?#\s]*?&(?:#[xX]?[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);"#, options: .caseInsensitive)
+
+    private static func followsAssignmentQuote(_ text: NSString, at start: Int) -> Bool {
+        guard start >= 2, [34, 39].contains(text.character(at: start - 1)) else { return false }
+        var index = start - 2
+        while index > 0, [9, 10, 12, 13, 32].contains(text.character(at: index)) { index -= 1 }
+        return text.character(at: index) == 61
+    }
     private static let apparentURLSeparator = try! NSRegularExpression(
         pattern: #"(?<![\s,;|])[\s,;|]++(?="# + urlPrefix + ")", options: .caseInsensitive)
-    /// A delimiter in the path can introduce either a second endpoint or private payload.
-    /// A delimiter already inside a query/fragment has no authority of its own.
-    private static func firstURLInAmbiguousList(_ token: String, standalone: Bool) -> (url: String, length: Int)? {
-        guard let match = apparentURLSeparator.firstMatch(in: token, range: NSRange(token.startIndex..., in: token)),
-              let boundary = Range(match.range, in: token)?.lowerBound,
-              let first = normalizedURL(String(token[..<boundary]), standalone: standalone),
+    private static let spacedURLSeparator = try! NSRegularExpression(
+        pattern: #"(?<![\s,;|])[,;|]*+\s[\s,;|]*+(?="# + urlPrefix + ")", options: .caseInsensitive)
+    /// Punctuation can separate path-bearing links. In a query or fragment, literal
+    /// whitespace is required before the next URL to make the field ambiguous.
+    private static func firstURLInAmbiguousList(_ token: String, standalone: Bool, includePath: Bool) -> (url: String, length: Int)? {
+        let all = NSRange(token.startIndex..., in: token)
+        guard let match = apparentURLSeparator.firstMatch(in: token, range: all),
+              let delimiter = Range(match.range, in: token),
+              let first = normalizedURL(String(token[..<delimiter.lowerBound]), standalone: standalone),
               let authority = first.range(of: "//")?.upperBound,
-              let path = first[authority...].firstIndex(where: { "/?#".contains($0) }), first[path] == "/",
-              !first[path...].contains(where: { "?#".contains($0) }) else { return nil }
-        return (first, match.range.location)
+              let payload = first[authority...].firstIndex(where: { "/?#".contains($0) }) else { return nil }
+        if !first[payload...].contains(where: { "?#".contains($0) }) {
+            return includePath ? (first, match.range.location) : nil
+        }
+        if token[delimiter].contains(where: \.isWhitespace) { return (first, match.range.location) }
+        // An earlier comma inside a parameter does not rule out a later whitespace separator.
+        guard let spaced = spacedURLSeparator.firstMatch(in: token, range: NSRange(delimiter.upperBound..., in: token)),
+              let boundary = Range(spaced.range, in: token)?.lowerBound,
+              let prefix = normalizedURL(String(token[..<boundary]), standalone: standalone) else { return nil }
+        return (prefix, spaced.range.location)
     }
 
     private static let fieldPrefix = try! NSRegularExpression(pattern: #"^\s*"# + urlPrefix, options: .caseInsensitive)
@@ -818,7 +841,8 @@ struct HostnameSample: Hashable, Sendable {
     mutating func collect(_ text: String, encoding: String, offset: Int? = nil,
                           stride: Int = 1, plistKey: String? = nil, bareHosts: Bool = true,
                           wholeBareLiteral: Bool = false, truncatedEnd: Bool = false, documentType: NSRange? = nil,
-                          nonHostFields: [NSRange] = [], jsonResource: Bool = false, boundedURL: Bool = false) {
+                          nonHostFields: [NSRange] = [], jsonResource: Bool = false, boundedURL: Bool = false,
+                          markupResource: Bool = false) {
         let json = jsonResource ? JSONInput.resource : (wholeBareLiteral || encoding == "Text"
             ? Self.embeddedJSON(text, truncated: truncatedEnd) : nil)
         if let json {
@@ -828,7 +852,7 @@ struct HostnameSample: Hashable, Sendable {
         }
         collectTokens(text, encoding: encoding, offset: offset, stride: stride, plistKey: plistKey, bareHosts: bareHosts,
                       wholeBareLiteral: wholeBareLiteral, truncatedEnd: truncatedEnd, documentType: documentType,
-                      nonHostFields: nonHostFields, jsonString: encoding == "Binary plist", boundedURL: boundedURL)
+                      nonHostFields: nonHostFields, jsonString: encoding == "Binary plist", boundedURL: boundedURL, markupResource: markupResource)
     }
 
     enum JSONInput { case resource, container, clipped, ambiguousEscapes }
@@ -863,20 +887,43 @@ struct HostnameSample: Hashable, Sendable {
     /// XML character references denote one scalar. Never resolve DTD-defined names or
     /// recursively interpret a decoded ampersand. The optional map addresses original bytes.
     static func xmlValue(_ raw: String, start: Int, stride: Int) -> (text: String, bytes: [Int]?)? {
-        guard raw.utf8.contains(38) else { return (raw, nil) }
+        let value = decodedMarkupValue(raw, start: start, stride: stride)
+        return value.complete ? (value.text, value.bytes) : nil
+    }
+
+    // HTML names for ASCII URI syntax. Other named references remain explicit coverage limits.
+    private static let htmlURIScalars: [String: Unicode.Scalar] = [
+        "AMP": "&", "GT": ">", "LT": "<", "QUOT": "\"", "colon": ":", "commat": "@",
+        "period": ".", "sol": "/", "quest": "?", "num": "#", "percnt": "%", "equals": "=",
+        "semi": ";", "comma": ",", "plus": "+"
+    ]
+
+    private static func decodedMarkupValue(_ raw: String, start: Int, stride: Int, parentBytes: [Int]? = nil,
+                                           htmlAttribute: Bool = false) -> (text: String, bytes: [Int]?, complete: Bool) {
+        guard raw.utf8.contains(38) else { return (raw, parentBytes, true) }
         let units = Array(raw.utf16)
         var out = [UInt16](), bytes = [start], i = 0, byte = start
-        while i < units.count {
+        decode: while i < units.count {
             let u = units[i]
-            guard u == 38 else {
+            let bound = min(i + 34, units.count)
+            var reference = u == 38
+            if reference, htmlAttribute, i + 1 == units.count || units[i + 1] != 35 {
+                // HTML attributes can contain literal '&', as in a query's '&name=value'.
+                // A semicolon-terminated name is a reference even when it is unsupported.
+                let afterName = units[i + 1..<bound].firstIndex {
+                    !(65...90).contains($0) && !(97...122).contains($0) && !(48...57).contains($0)
+                } ?? bound
+                if afterName == bound && bound < units.count { break }
+                reference = afterName < units.count && units[afterName] == 59 && afterName > i + 1
+            }
+            guard reference else {
                 out.append(u)
-                byte += sourceWidth(u, stride: stride)
+                byte = parentBytes?[i + 1] ?? (byte + sourceWidth(u, stride: stride))
                 bytes.append(byte)
                 i += 1
                 continue
             }
-            let bound = min(i + 34, units.count)
-            guard let end = units[i + 1..<bound].firstIndex(of: 59) else { return nil }
+            guard let end = units[i + 1..<bound].firstIndex(of: 59) else { break decode }
             let name = String(decoding: units[i + 1..<end], as: UTF16.self)
             let scalar: Unicode.Scalar
             switch name {
@@ -886,23 +933,27 @@ struct HostnameSample: Hashable, Sendable {
             case "lt": scalar = "<"
             case "gt": scalar = ">"
             default:
-                guard name.hasPrefix("#") else { return nil }
-                let hex = name.hasPrefix("#x")
+                if htmlAttribute, let named = htmlURIScalars[name] {
+                    scalar = named
+                    break
+                }
+                guard name.hasPrefix("#") else { break decode }
+                let hex = name.hasPrefix("#x") || (htmlAttribute && name.hasPrefix("#X"))
                 let digits = name.dropFirst(hex ? 2 : 1).utf8
                 guard !digits.isEmpty, digits.allSatisfy({
                     (48...57).contains($0) || (hex && ((65...70).contains($0) || (97...102).contains($0)))
                 }), let n = UInt32(String(decoding: digits, as: UTF8.self), radix: hex ? 16 : 10),
                     n == 9 || n == 10 || n == 13 || (0x20...0xd7ff).contains(n)
                     || (0xe000...0xfffd).contains(n) || (0x10000...0x10ffff).contains(n),
-                    let decoded = UnicodeScalar(n) else { return nil }
+                    let decoded = UnicodeScalar(n) else { break decode }
                 scalar = decoded
             }
             // Entity spellings contain only ASCII, even for a supplementary-plane scalar.
-            byte += (end + 1 - i) * stride
+            byte = parentBytes?[end + 1] ?? (byte + (end + 1 - i) * stride)
             for unit in scalar.utf16 { out.append(unit); bytes.append(byte) }
             i = end + 1
         }
-        return (String(decoding: out, as: UTF16.self), bytes)
+        return (String(decoding: out, as: UTF16.self), bytes, i == units.count)
     }
 
     mutating func collectXMLValue(_ raw: String, encoding: String, offset: Int, stride: Int,
@@ -996,12 +1047,15 @@ struct HostnameSample: Hashable, Sendable {
                                         bareHosts: Bool, wholeBareLiteral: Bool, truncatedEnd: Bool = false,
                                         documentType: NSRange? = nil, nonHostFields: [NSRange] = [],
                                         jsonString: Bool = false, sourceBytes: [Int]? = nil,
-                                        boundedURL: Bool = false, embeddedMarkup: Bool = true) {
+                                        boundedURL: Bool = false, embeddedMarkup: Bool = true, markupResource: Bool = false) {
         // A percent-encoded hostname can lack a literal dot in the entire input.
         guard text.utf8.contains(46) || (text.utf8.contains(37) && text.range(of: "2e", options: .caseInsensitive) != nil)
+                || ((jsonString || markupResource) && embeddedMarkup && text.utf8.contains(60) && text.utf8.contains(38))
                 || (text.utf8.contains(58) && text.range(of: "mongodb", options: .caseInsensitive) != nil) else { return }
         let ns = text as NSString
-        var tokens = jsonString ? (embeddedMarkup ? Self.structuredTokens : Self.structuredValueTokens) : Self.tokens
+        var tokens = Self.tokens
+        if jsonString { tokens = embeddedMarkup ? Self.structuredTokens : Self.structuredValueTokens }
+        else if markupResource, text.utf8.contains(60) { tokens = Self.textTokensWithMarkup }
         var standalone = false
         if jsonString || boundedURL, text.utf8.contains(47) || text.utf8.contains(37),
            let prefix = Self.fieldPrefix.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) {
@@ -1021,9 +1075,14 @@ struct HostnameSample: Hashable, Sendable {
             }
         }
         var markupIndex = 0, markupByte = offset ?? 0
+        var adjacentPayloadEnd: Int?
         tokens.enumerateMatches(in: text, range: NSRange(location: 0, length: ns.length)) { match, _, stop in
             guard let match, !truncatedEnd || NSMaxRange(match.range) < ns.length else { return }
             if match.numberOfRanges > 6, match.range(at: 6).location != NSNotFound {
+                if match.range.location == adjacentPayloadEnd {
+                    limits.insert("Unresolved markup adjacent to a URL payload")
+                    return
+                }
                 Self.markupAttributes.enumerateMatches(in: text, range: match.range) { attribute, _, end in
                     guard let attribute, let value = (1...3).map({ attribute.range(at: $0) }).first(where: { $0.location != NSNotFound }),
                           value.length > 0 else { return }
@@ -1035,8 +1094,20 @@ struct HostnameSample: Hashable, Sendable {
                         markupIndex = value.location
                         return markupByte
                     }
-                    collectTokens(ns.substring(with: value), encoding: encoding, offset: start, stride: stride, plistKey: plistKey,
-                                  bareHosts: bareHosts, wholeBareLiteral: false, jsonString: true, sourceBytes: mapped, embeddedMarkup: false)
+                    let field = Self.decodedMarkupValue(ns.substring(with: value), start: start ?? 0, stride: stride,
+                                                        parentBytes: mapped, htmlAttribute: true)
+                    var token = field.text
+                    if !field.complete {
+                        limits.insert("Unresolved HTML entity")
+                        // Keep an authority only if its terminating slash, question mark or hash
+                        // was already decoded. Later unresolved bytes cannot change that host.
+                        guard Self.startsWithURL(token), let hostStart = token.range(of: "//")?.upperBound,
+                              let tail = token[hostStart...].firstIndex(where: { "/?#".contains($0) }) else { return }
+                        token = String(token[..<tail])
+                    }
+                    collectTokens(token, encoding: encoding, offset: start, stride: stride, plistKey: plistKey,
+                                  bareHosts: bareHosts, wholeBareLiteral: false, jsonString: true, sourceBytes: field.bytes,
+                                  embeddedMarkup: false)
                     if limits.contains("Occurrence limit") { end.pointee = true; stop.pointee = true }
                 }
                 return
@@ -1060,7 +1131,7 @@ struct HostnameSample: Hashable, Sendable {
             }
             if isURL {
                 let normalized: String?
-                if jsonString, let first = Self.firstURLInAmbiguousList(token, standalone: standalone) {
+                if jsonString || (boundedURL && standalone), let first = Self.firstURLInAmbiguousList(token, standalone: standalone, includePath: jsonString) {
                     // Bytes after the separator can use an independent encoding.
                     normalized = first.url
                     evidenceRange.length = first.length
@@ -1071,6 +1142,18 @@ struct HostnameSample: Hashable, Sendable {
                 guard let decoded = normalized else {
                     limits.insert(HostnameEvidence.encodingNote)
                     return
+                }
+                if markupResource {
+                    let end = NSMaxRange(match.range)
+                    if end < ns.length, ns.character(at: end) == 60, let host = decoded.range(of: "//")?.upperBound,
+                       decoded[host...].contains(where: { "/?#".contains($0) }) {
+                        adjacentPayloadEnd = end
+                    }
+                    if decoded.contains("&"), Self.followsAssignmentQuote(ns, at: match.range.location),
+                       Self.possibleAuthorityEntity.firstMatch(in: decoded, range: NSRange(decoded.startIndex..., in: decoded)) != nil {
+                        limits.insert("Unresolved entity outside a markup attribute")
+                        return
+                    }
                 }
                 let schemePrefix = decoded.prefix(14).lowercased()
                 if schemePrefix.hasPrefix("mongodb://") || schemePrefix == "mongodb+srv://" {
