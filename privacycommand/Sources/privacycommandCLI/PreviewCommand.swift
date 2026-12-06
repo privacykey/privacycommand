@@ -261,7 +261,7 @@ enum PreviewCommand {
         })
 
         // 2. Analyze the installed builds (parallel — I/O-bound on codesign/spctl).
-        var results = analyze(targets, board: board)
+        var results = analyze(targets, keepReports: fetch, board: board)
 
         // Display filter, reused for both the fetch set and rendering.
         let shouldShow: (Result) -> Bool = { r in
@@ -380,13 +380,13 @@ enum PreviewCommand {
         var upgradeStatus: UpgradeStatus?
     }
 
-    static func analyze(_ targets: [HomebrewCaskInventory.PreviewTarget], board: StatusBoard) -> [Result] {
+    static func analyze(_ targets: [HomebrewCaskInventory.PreviewTarget], keepReports: Bool, board: StatusBoard) -> [Result] {
         let total = targets.count
         board.setFooter("Analyzing installed apps — 0 of \(total) done")
         var slots = [Result?](repeating: nil, count: total)
         var done = 0
         let lock = NSLock()
-        DispatchQueue.concurrentPerform(iterations: total) { idx in
+        BoundedScanWorkers.perform(count: total, limit: 2) { idx in
             let target = targets[idx]
             let id = rowID(target)
             board.update(id) { $0.state = .working; $0.status = "reading the app" }
@@ -399,7 +399,7 @@ enum PreviewCommand {
                 result = Result(target: target,
                                 installedVersion: report.bundle.bundleVersion,
                                 summary: summary,
-                                installedReport: report,
+                                installedReport: keepReports ? report : nil,
                                 error: nil)
                 board.update(id) {
                     $0.state = summary.isNoteworthy ? .noteworthy : .clean
@@ -411,8 +411,11 @@ enum PreviewCommand {
                                 error: error.localizedDescription)
                 board.update(id) { $0.state = .failed; $0.status = "couldn't analyze — " + error.localizedDescription }
             }
-            lock.lock(); slots[idx] = result; done += 1; let n = done; lock.unlock()
-            board.setFooter("Analyzing installed apps — \(n) of \(total) done")
+            lock.lock()
+            slots[idx] = result
+            done += 1
+            board.setFooter("Analyzing installed apps — \(done) of \(total) done")
+            lock.unlock()
         }
         return slots.compactMap { $0 }
     }
