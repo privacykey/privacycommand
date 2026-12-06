@@ -24,6 +24,8 @@ struct DisassemblySummaryView: View {
     var selectedHostname: String? = nil
     var verifiedSHA256: String? = nil
     var sourceLabel: String? = nil
+    var componentDigest: String? = nil
+    var archiveDigest: String? = nil
 
     @StateObject private var runner = ForensicSummaryRunner()
     /// Whether a usable Ghidra `analyzeHeadless` was found — gates the
@@ -70,6 +72,15 @@ struct DisassemblySummaryView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
                     .textSelection(.enabled)
+            }
+            if selectedHostname != nil, let verifiedSHA256 {
+                DisclosureGroup("Verified identity") {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let componentDigest { Text("Component SHA-256 · " + componentDigest) }
+                        Text("Slice SHA-256 · " + verifiedSHA256)
+                        if let archiveDigest { Text("Scanned archive SHA-256 · " + archiveDigest) }
+                    }.font(.caption.monospaced()).textSelection(.enabled)
+                }.fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
             Button("Close") { onClose() }

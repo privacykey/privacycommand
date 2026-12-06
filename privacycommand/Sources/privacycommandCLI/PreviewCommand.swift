@@ -512,7 +512,7 @@ enum PreviewCommand {
         switch outcome {
         case .analyzed(let d):
             let n = d.diff.changedSections.reduce(0) { $0 + $1.added.count + $1.removed.count + $1.modified.count }
-            guard n > 0 else { return (.clean, d.diff.coverageNotes.isEmpty ? "no privacy-relevant changes" : "no changes within available coverage") }
+            guard n > 0 else { return (.clean, "no changes within available coverage") }
             return (.noteworthy, "\(n) change\(plural(n)) · risk \(d.installedRiskScore) → \(d.incomingRiskScore)")
         case .skipped(let why): return (.skipped, "skipped — " + why)
         case .failed(let why):  return (.failed, "couldn't fetch — " + why)
@@ -812,7 +812,7 @@ enum PreviewCommand {
             }
             let changed = d.diff.changedSections
             if changed.isEmpty {
-                print("      " + ansi.paint(d.diff.coverageNotes.isEmpty ? "no privacy-relevant changes" : "no differences recorded within available coverage", .green))
+                print("      " + ansi.paint("no differences recorded within available coverage", .green))
             } else {
                 for sec in changed {
                     if sec.title == "Signing and document metadata" {

@@ -30,7 +30,9 @@ def check(binary, root):
         (app / "Contents/Resources/Retained.txt").write_text("arm.example.org")
         (app / "Contents/Resources/URLs.txt").write_text(
             r"//user.example.net:secret.example.net@real.example.org/path.example.org?key=query.example.org "
-            r"https:\/\/escaped.example.org\/path.example.org?q=escapedquery.example.org")
+            r"https:\/\/escaped.example.org\/path.example.org?q=escapedquery.example.org "
+            r'<a href=\"https://nightly.iina.io\"> https://newline.example.org\n '
+            r'https%3A%2F%2Fpct.example.org%2Fpath%3Fq%3Dprivate.example.com lib//README.md')
     # The incoming Intel slice is byte-for-byte identical to the one in the installed universal app.
     source = root / "fixture.c"
     source.write_text('#include <netdb.h>\n__attribute__((used)) static const char shared[] = "shared.example.net";\nint main(void) { struct addrinfo *a = 0; return getaddrinfo(HOST, "443", 0, &a); }')
@@ -73,6 +75,10 @@ esac
     fetched = json.loads(saved.read_text())[0]["fetched"]
     component = "Contents/MacOS/Example"
     inspect_args = ["inspect", saved, "fixture", "incoming", "intel.example.org", component]
+    resource = json.loads(run("inspect", saved, "fixture", "incoming", "new-api.example.org",
+                              "Contents/Resources/Settings.txt", "--json"))
+    assert resource["source"] == "resource" and resource["match"]["offset"] >= 0 and resource["verifiedArchiveSHA256"] == declared
+    assert resource["fileSHA256"] == hashlib.sha256((new / "Contents/Resources/Settings.txt").read_bytes()).hexdigest()
     context = json.loads(run(*inspect_args, "--json"))
     assert context["architecture"] == "x86_64" and context["verifiedArchiveSHA256"] == declared
     assert context["nearbyFunctions"] == ["_main"] and context["instructionReferences"]["total"] >= 1
@@ -113,7 +119,7 @@ esac
         assert {m["host"] for m in source["matches"]} == {"stable.example.net", "socket.example.org", "new-api.example.org"}
         assert all(m["offset"] >= 0 for m in source["matches"])
         urls = next(f for f in evidence["files"] if f["path"] == "Contents/Resources/URLs.txt")
-        assert {m["host"] for m in urls["matches"]} == {"real.example.org", "escaped.example.org"}
+        assert {m["host"] for m in urls["matches"]} == {"real.example.org", "escaped.example.org", "nightly.iina.io", "newline.example.org", "pct.example.org"}
         assert all(m["inURL"] for m in urls["matches"])
     changes = next(s for s in fetched["changedSections"] if s["title"] == "Hostname sources")
     assert all(s["title"] != "Main executable code hints" for s in fetched["changedSections"])
@@ -135,6 +141,25 @@ esac
     added = next(i for i, line in enumerate(hostname_lines) if "new-api.example.org" in line)
     removed = next(i for i, line in enumerate(hostname_lines) if "arm.example.org" in line and "removed from this file" in line)
     assert added < removed, hostname_lines
+    # Exercise the different incoming authority forms through a saved upgrade.
+    endpoint = new / "Contents/Resources/Protocols.txt"
+    endpoint.write_text("mqtts://user:secret@broker.newvendor.org:8883/?token=secret.example.org "
+                        "telemetry.newvendor.org:443 ftp://files.newvendor.org/x sftp://drop.newvendor.org/in "
+                        "%@.cdn.newvendor.org")
+    archive.unlink()
+    subprocess.run(["ditto", "-c", "-k", "--keepParent", new, archive], check=True)
+    revised_inventory = json.loads(json.dumps(inventory))
+    revised_inventory["casks"][0]["sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+    env["FIXTURE_CASK_INFO"] = json.dumps(revised_inventory)
+    protocol_diff = json.loads(run("preview", "--fetch", "--json"))[0]["fetched"]
+    protocol_file = next(f for f in protocol_diff["incomingHostnameEvidence"]["files"] if f["path"].endswith("/Protocols.txt"))
+    assert {m["host"] for m in protocol_file["matches"]} == {
+        "broker.newvendor.org", "telemetry.newvendor.org", "files.newvendor.org", "drop.newvendor.org"}
+    assert next(m for m in protocol_file["matches"] if m["host"] == "telemetry.newvendor.org")["hostWithPort"]
+    assert "Templated hostname outside scan scope" in protocol_file["limits"]
+    assert len([r for r in protocol_diff["hostnameChanges"] if r["path"].endswith("/Protocols.txt")]) == 4
+    endpoint.unlink()
+    env["FIXTURE_CASK_INFO"] = json.dumps(inventory)
     bulk = new / "Contents/Resources/Many.txt"
     bulk.write_text("\n".join(f"https://host{i}.example.org/" for i in range(50)))
     (new / "Contents/Resources/Localizable.strings").write_text('"menu.video" = "Play";')
@@ -154,7 +179,7 @@ esac
     assert "ASAR archives outside scan scope" in human and "menu.video" not in human
     verbose = run("audit", new, "--verbose")
     assert "Hostnames" in verbose and "ASAR archives outside scan scope" in verbose
-    assert "explicit URL or associated-domain" in verbose and "bare candidates" in verbose and "signing/document metadata" in verbose
+    assert "explicit authority matches" in verbose and "bare candidates" in verbose and "signing/document metadata" in verbose
     assert verbose.count("  Found in file · ") == 40 and "Use --json for the full index" in verbose
     locations = [line for line in verbose.splitlines() if "Found in file ·" in line]
     assert all("URL authority" in line for line in locations), locations

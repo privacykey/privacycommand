@@ -432,20 +432,70 @@ struct HostnameChangePreview: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(display).font(.callout).textSelection(.enabled)
                 HStack {
-                    inspectButton(comparison.earlier.target(for: change, side: .earlier))
-                    inspectButton(comparison.later.target(for: change, side: .later))
+                    inspectButton(comparison.earlier.target(for: change, side: .earlier), lockedSlice: change.architecture != nil)
+                    inspectButton(comparison.later.target(for: change, side: .later), lockedSlice: change.architecture != nil)
                 }
+                if let target = comparison.earlier.resource(for: change, side: .earlier) { ResourceChangeDetails(target: target) }
+                if let target = comparison.later.resource(for: change, side: .later) { ResourceChangeDetails(target: target) }
             }
         }
     }
 
     @ViewBuilder
-    private func inspectButton(_ target: HostnameEvidence.InspectionTarget?) -> some View {
+    private func inspectButton(_ target: HostnameEvidence.InspectionTarget?, lockedSlice: Bool) -> some View {
         if let target {
             Button("Inspect \(target.side.rawValue) executable") { selected = target }
                 .controlSize(.small)
                 .help("\(target.file.path) · \(target.slice.architecture) · \(target.match.host)")
+            let slices = target.match.recordedSlices(in: target.file)
+            if !lockedSlice && slices.count > 1 {
+                Menu("Choose \(target.side.rawValue) slice") {
+                    ForEach(slices, id: \.self) { slice in
+                        Button(slice.architecture) { selected = target.selecting(slice) }
+                    }
+                }
+                .menuStyle(.borderlessButton).fixedSize().controlSize(.small)
+            }
         }
+    }
+}
+
+private struct ResourceChangeDetails: View {
+    let target: HostnameEvidence.ResourceTarget
+    @State private var needsApp = false
+    @State private var verifying = false
+
+    var body: some View {
+        DisclosureGroup("\(target.side.rawValue.capitalized) resource evidence") {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(target.occurrence.match.locationSummary)
+                Text(target.occurrence.file.coverageSummary)
+                Text(target.occurrence.file.identitySummary)
+                if target.occurrence.file.verifiedDigest != nil {
+                    if needsApp { Text("Choose the matching build to verify this resource.") }
+                    Button(needsApp ? "Choose matching app…" : "Reveal verified resource in Finder") {
+                        let app: URL
+                        if needsApp {
+                            let panel = NSOpenPanel()
+                            panel.allowedContentTypes = [.application]
+                            guard panel.runModal() == .OK, let url = panel.url else { return }
+                            app = url
+                        } else { app = target.bundle.url }
+                        verifying = true
+                        Task {
+                            defer { verifying = false }
+                            let scoped = app.startAccessingSecurityScopedResource()
+                            defer { if scoped { app.stopAccessingSecurityScopedResource() } }
+                            do {
+                                let file = try await Task.detached { [target] in try target.verifiedURL(in: app) }.value
+                                NSWorkspace.shared.activateFileViewerSelecting([file])
+                                needsApp = false
+                            } catch { needsApp = true }
+                        }
+                    }.disabled(verifying)
+                }
+            }.textSelection(.enabled)
+        }.font(.caption)
     }
 }
 
@@ -468,7 +518,8 @@ private struct ComparisonExecutableInspector: View {
             if let verified {
                 DisassemblySummaryView(executableURL: verified.url, onClose: { dismiss() },
                                        selectedHostname: target.match.host, verifiedSHA256: verified.digest,
-                                       sourceLabel: sourceLabel)
+                                       sourceLabel: sourceLabel, componentDigest: target.file.verifiedDigest,
+                                       archiveDigest: target.archiveDigest)
             } else {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(target.match.host).font(.headline)

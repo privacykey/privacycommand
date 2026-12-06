@@ -9,7 +9,7 @@ final class HostnameSliceComparisonTests: XCTestCase {
     private let arm: UInt32 = 0x0100000c
 
     /// Real thin headers inside a fat table, with each slice's string after its load commands.
-    private func evidence(_ entries: [(UInt32, Bool)], maxBytes: Int = 4096, marker: UInt8 = 0) throws -> HostnameEvidence {
+    private func evidence(_ entries: [(UInt32, Bool)], maxBytes: Int = 4096, marker: UInt8 = 0, duplicateIntel: Bool = false, bareCPU: UInt32? = nil) throws -> HostnameEvidence {
         let sliceSize = 128
         func words(_ values: [UInt32], big: Bool = false) -> Data {
             Data(values.flatMap { value in withUnsafeBytes(of: big ? value.bigEndian : value.littleEndian) { Array($0) } })
@@ -26,7 +26,11 @@ final class HostnameSliceComparisonTests: XCTestCase {
         for (cpu, hasMatch) in entries {
             var thin = words([cpu == 7 ? 0xfeedface : 0xfeedfacf, cpu, cpu == arm ? 0 : 3, 2, 0, 0, 0, 0])
             thin.append(Data(count: 32))
-            if hasMatch { thin.append(contentsOf: ("https://" + host + "/\0").utf8) }
+            if hasMatch {
+                let literal = (bareCPU == cpu ? host : "https://" + host + "/") + "\0"
+                thin.append(contentsOf: literal.utf8)
+                if duplicateIntel && cpu == intel { thin.append(contentsOf: literal.utf8) }
+            }
             thin.append(Data(count: sliceSize - thin.count - 1))
             thin.append(marker)
             bytes.append(thin)
@@ -73,11 +77,30 @@ final class HostnameSliceComparisonTests: XCTestCase {
         XCTAssertTrue(diff(universal, reordered).hostnameChanges.isEmpty)
     }
 
+    func testSameHostnameSwapsFormsBetweenTwoSurvivingSlices() throws {
+        let old = try evidence([(intel, true), (arm, true)], bareCPU: intel)
+        let next = try evidence([(intel, true), (arm, true)], bareCPU: arm)
+        let rows = diff(old, next).hostnameChanges
+        XCTAssertEqual(rows.count, 2)
+        let changed = try XCTUnwrap(rows.first { $0.architecture == "arm64" })
+        XCTAssertEqual(changed.sliceChange, .formsChanged)
+        XCTAssertEqual(changed.earlierSliceForms, ["URL authority"])
+        XCTAssertEqual(changed.laterSliceForms, ["bare candidate"])
+        XCTAssertEqual(changed.completeSliceForms, true)
+        XCTAssertFalse(changed.inconclusive)
+    }
+
     func testSharedSliceRequiresBothExtractionPassesAndUnambiguousAttribution() throws {
         let both = try evidence([(intel, true), (arm, true)])
         let x86Hit = try evidence([(intel, true), (arm, false)])
         XCTAssertEqual(diff(both, x86Hit).hostnameChanges.map(\.sliceChange), [.occurrenceRemoved])
         XCTAssertEqual(diff(x86Hit, both).hostnameChanges.map(\.sliceChange), [.occurrenceAdded])
+        let duplicate = try evidence([(intel, true), (arm, false)], duplicateIntel: true)
+        let match = try XCTUnwrap(duplicate.files.first?.matches.first { $0.host == host })
+        XCTAssertEqual(match.sliceOccurrences?.first?.architecture, "x86_64")
+        XCTAssertEqual(match.sliceOccurrences?.first?.count, 2)
+        XCTAssertEqual(diff(both, duplicate).hostnameChanges.map(\.sliceChange), [.occurrenceRemoved])
+        XCTAssertEqual(diff(duplicate, both).hostnameChanges.map(\.sliceChange), [.occurrenceAdded])
         // The prefix includes both headers and the Intel match, stopping before the ARM literal.
         let partial = try evidence([(intel, true), (arm, true)], maxBytes: 128 + 128 + 40)
         let clipped = try XCTUnwrap(diff(both, partial).hostnameChanges.first)

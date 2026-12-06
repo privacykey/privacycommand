@@ -609,13 +609,20 @@ struct HostnameEvidenceView: View {
     let report: StaticReport
     @State private var query = ""
     @State private var visibleCount = 8
-    @State private var requested: Occurrence?
+    private struct InspectionRequest: Identifiable {
+        let id = UUID()
+        let occurrence: Occurrence
+        let slice: HostnameEvidence.Slice
+    }
+
+    @State private var requested: InspectionRequest?
     @State private var verified: VerifiedTarget?
     @State private var verificationError: String?
 
     private struct VerifiedTarget: Identifiable {
         let id = UUID()
         let snapshot: HostnameEvidence.VerifiedSnapshot
+        let componentDigest: String?
         let sourceLabel: String
         let host: String
     }
@@ -648,14 +655,14 @@ struct HostnameEvidenceView: View {
         .onChange(of: query) { visibleCount = 8 }
         .task(id: requested?.id) {
             guard let request = requested else { return }
-            let file = request.file, bundle = report.bundle.url
+            let file = request.occurrence.file, bundle = report.bundle.url
             do {
                 let snapshot = try await Task.detached(priority: .userInitiated) {
-                    try file.verifiedSnapshot(in: bundle, slice: request.match.slice)
+                    try file.verifiedSnapshot(in: bundle, slice: request.slice)
                 }.value
                 try Task.checkCancellation()
-                let arch = request.match.slice?.architecture ?? "occurrence architecture unknown"
-                verified = VerifiedTarget(snapshot: snapshot, sourceLabel: file.path + " · " + arch, host: request.match.host)
+                let arch = request.slice.architecture
+                verified = VerifiedTarget(snapshot: snapshot, componentDigest: file.verifiedDigest, sourceLabel: file.path + " · " + arch, host: request.occurrence.match.host)
             } catch {
                 guard !Task.isCancelled else { return }
                 verificationError = "\(file.path) · \(HostnameEvidence.VerificationError.unverified.localizedDescription)"
@@ -664,7 +671,8 @@ struct HostnameEvidenceView: View {
         }
         .sheet(item: $verified) { target in
             DisassemblySummaryView(executableURL: target.snapshot.url, onClose: { verified = nil },
-                                   selectedHostname: target.host, verifiedSHA256: target.snapshot.digest, sourceLabel: target.sourceLabel)
+                                   selectedHostname: target.host, verifiedSHA256: target.snapshot.digest, sourceLabel: target.sourceLabel,
+                                   componentDigest: target.componentDigest, archiveDigest: report.hostnameEvidence?.artifactSHA256)
         }
     }
 
@@ -723,15 +731,27 @@ struct HostnameEvidenceView: View {
             }
             Spacer(minLength: 8)
             if file.executable {
-                if file.verifiedDigest != nil {
-                    Button(requested?.id == occurrence.id ? "Verifying…" : "Inspect executable") {
+                let slices = match.recordedSlices(in: file)
+                if let first = match.slice ?? slices.first, file.verifiedDigest != nil, slices.contains(first) {
+                    Button(requested?.occurrence.id == occurrence.id ? "Verifying…" : "Inspect executable") {
                         verificationError = nil
-                        requested = occurrence
+                        requested = InspectionRequest(occurrence: occurrence, slice: first)
                     }
-                    .disabled(requested != nil)
-                    .controlSize(.small)
+                    .disabled(requested != nil).controlSize(.small)
+                    if slices.count > 1 {
+                        Menu("Choose slice") {
+                            ForEach(slices, id: \.self) { slice in
+                                Button(slice.architecture) {
+                                    verificationError = nil
+                                    requested = InspectionRequest(occurrence: occurrence, slice: slice)
+                                }
+                            }
+                        }
+                        .menuStyle(.borderlessButton).fixedSize().controlSize(.small).disabled(requested != nil)
+                    }
                 } else {
-                    Text("Full file identity unavailable").font(.caption).foregroundStyle(.secondary)
+                    Text(file.verifiedDigest == nil ? "Full file identity unavailable" : "Occurrence slice unavailable")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             Button {

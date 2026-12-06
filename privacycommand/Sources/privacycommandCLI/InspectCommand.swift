@@ -5,7 +5,7 @@ enum InspectCommand {
     static let help = """
     usage: privacycommand inspect <preview.json> <cask> <installed|incoming> <hostname> <file> [--app <App.app>] [--arch <slice>] [--json]
 
-    Inspect a hostname and bundle-relative executable path from a saved
+    Inspect a hostname and bundle-relative file path from a saved
     'preview --fetch --json' report. For the installed side, supply the matching
     app with --app. For the incoming side, Homebrew's artifact must match the
     saved archive digest. Use --app to inspect a local copy by component digest.
@@ -36,6 +36,25 @@ enum InspectCommand {
         let instructionReferences: DisassemblyAnalyzer.HostnameReferences
         let nearbyFunctions: [String]
         let coverage: String
+        let evidenceNote: String
+    }
+
+    private struct ResourceResult: Encodable {
+        let source = "resource"
+        let host: String
+        let file: String
+        let side: String
+        let fileSHA256: String
+        let verifiedArchiveSHA256: String?
+        let verifiedMainExecutableSHA256: String?
+        let match: HostnameEvidence.Match
+        let coverage: String
+    }
+
+    private static func printJSON(_ result: some Encodable) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        print(String(decoding: try encoder.encode(result), as: UTF8.self))
     }
 
     static func run(_ args: [String]) async throws {
@@ -67,21 +86,49 @@ enum InspectCommand {
             die("Expected one fetched review for the selected cask.")
         }
         let evidence = side == "incoming" ? fetched.incomingHostnameEvidence : fetched.installedHostnameEvidence
-        let files = evidence?.files.filter { $0.path == path && $0.executable } ?? []
-        guard evidence?.version == HostnameEvidence.currentVersion, files.count == 1, let file = files.first,
-              let match = file.matches.first(where: { $0.host == host }), let digest = file.verifiedDigest else {
-            die("The saved review must contain the selected hostname, executable digest and occurrence slice.")
-        }
+        guard let evidence, evidence.version == HostnameEvidence.currentVersion else { die("No supported hostname index for the selected build.") }
+        let files = evidence.files.filter { $0.path == path }
+        guard files.count == 1, let file = files.first else { die("The selected file is missing or ambiguous in this build’s index.") }
+        guard let match = file.matches.first(where: { $0.host == host }) else { die("The selected hostname was not recorded in this file.") }
+        guard let digest = file.verifiedDigest else { die("The saved file lacks a full digest. Its recorded location is " + match.locationSummary) }
 
+        let main = evidence.files.first { $0.path == evidence.mainExecutablePath && $0.executable }
+        func withBuild<T>(_ inspect: (URL, String?) throws -> T) async throws -> T {
+            if let app {
+                if let main, main.path != path, main.verifiedDigest != nil { _ = try main.verifiedExecutable(in: app) }
+                return try inspect(app, nil)
+            }
+            guard side == "incoming", let archive = fetched.incomingArtifactSHA256,
+                  archive.count == 64, archive.allSatisfy({ $0.isHexDigit && $0.isASCII }) else {
+                die("Supply --app with the matching build. Reopening an incoming archive requires its saved SHA-256.")
+            }
+            let name = entry.path.map { URL(fileURLWithPath: $0).lastPathComponent }
+            return try await CaskArtifactFetcher.withDownloadedApp(token: token, preferredAppName: name,
+                                                                    expectedSHA256: archive, inspect)
+        }
+        if !file.executable {
+            guard architecture == nil else { die("A resource file has no architecture slice.") }
+            let result = try await withBuild { bundle, archive in
+                _ = try file.verifiedResource(in: bundle)
+                return ResourceResult(host: host, file: path, side: side, fileSHA256: digest, verifiedArchiveSHA256: archive,
+                                      verifiedMainExecutableSHA256: archive == nil ? main?.verifiedDigest : nil,
+                                      match: match, coverage: file.coverageSummary)
+            }
+            if json { try printJSON(result) }
+            else {
+                print("\(host) · \(side) resource · \(path)")
+                print(match.locationSummary)
+                print(result.coverage)
+                print("File SHA-256 · " + digest)
+                if let archive = result.verifiedArchiveSHA256 { print("Incoming artifact SHA-256 · " + archive) }
+            }
+            return
+        }
         guard let slice = match.recordedSlice(named: architecture, in: file) else {
             die("The saved review has no unique occurrence slice for this selection. Use --arch with a recorded architecture.")
         }
 
-        func inspect(_ bundle: URL, archiveDigest: String?) throws -> Result {
-            let main = evidence?.files.first { $0.path == evidence?.mainExecutablePath && $0.executable }
-            if archiveDigest == nil, let main, main.path != path, main.verifiedDigest != nil {
-                _ = try main.verifiedExecutable(in: bundle)
-            }
+        let result = try await withBuild { bundle, archiveDigest in
             let snapshot = try file.verifiedSnapshot(in: bundle, slice: slice)
             defer { withExtendedLifetime(snapshot) {} }
             let scan = DisassemblyAnalyzer.scanDisassembly(executable: snapshot.url)
@@ -94,26 +141,14 @@ enum InspectCommand {
                           fileSHA256: digest, sliceSHA256: snapshot.digest, verifiedArchiveSHA256: archiveDigest,
                           verifiedMainExecutableSHA256: archiveDigest == nil ? main?.verifiedDigest : nil,
                           instructionReferences: references, nearbyFunctions: functions.sorted(),
-                          coverage: scan.limit ?? "Disassembly completed")
+                          coverage: scan.limit ?? "Disassembly completed",
+                          evidenceNote: references.total == 0
+                            ? "No direct instruction annotation matched within this listing. References through global pointers can remain unresolved."
+                            : "An annotation references a string in this slice. Use in a network request is unverified.")
         }
 
-        let result: Result
-        if let app {
-            result = try inspect(app, archiveDigest: nil)
-        } else {
-            guard side == "incoming", let digest = fetched.incomingArtifactSHA256,
-                  digest.count == 64, digest.allSatisfy({ $0.isHexDigit && $0.isASCII }) else {
-                die("Supply --app with the matching build. Reopening an incoming archive requires its saved SHA-256.")
-            }
-            let name = entry.path.map { URL(fileURLWithPath: $0).lastPathComponent }
-            result = try await CaskArtifactFetcher.withDownloadedApp(token: token, preferredAppName: name, expectedSHA256: digest) {
-                bundle, verifiedDigest in try inspect(bundle, archiveDigest: verifiedDigest)
-            }
-        }
         if json {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-            print(String(decoding: try encoder.encode(result), as: UTF8.self))
+            try printJSON(result)
         } else {
             print("\(result.host) · \(side) · \(path) · \(result.architecture)")
             print("Component SHA-256 · " + result.fileSHA256)
@@ -121,15 +156,13 @@ enum InspectCommand {
             if let digest = result.verifiedMainExecutableSHA256 { print("Main executable SHA-256 · " + digest) }
             if let digest = result.verifiedArchiveSHA256 { print("Incoming artifact SHA-256 · " + digest) }
             print("\(result.instructionReferences.total) annotated instruction references · \(result.coverage)")
-            if result.instructionReferences.total == 0 {
-                print("No direct instruction annotation matched within this listing. References through global pointers can remain unresolved.")
-            }
+
             for row in result.instructionReferences.shown {
                 print("  0x" + String(row.address, radix: 16) + (row.isObjectiveCString ? " · Objective-C string" : " · literal pool string"))
             }
             if result.nearbyFunctions.isEmpty { print("No named networking function with this nearby hostname was recovered.") }
             else { print("Nearby hostname in networking function · " + result.nearbyFunctions.joined(separator: ", ")) }
-            print("These static references leave use in a network request unverified.")
+            print(result.evidenceNote)
         }
     }
 }

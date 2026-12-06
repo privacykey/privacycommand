@@ -22,8 +22,25 @@ final class HostnameInspectionTests: XCTestCase {
         for url in [main, helper] {
             index.record(url, in: app, executable: true, sample: BinaryStringScanner.scan(executable: url).sample)
         }
+        let resourcePath = "Contents/Resources/policy.txt"
+        let resource = app.appendingPathComponent(resourcePath)
+        try fm.createDirectory(at: resource.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let resourceBytes = Data(("https://" + host + "/policy").utf8)
+        try resourceBytes.write(to: resource)
+        var resourceSample = HostnameSample()
+        resourceSample.collect(String(decoding: resourceBytes, as: UTF8.self), encoding: "Text", offset: 0)
+        resourceSample.finish(data: resourceBytes, fileSize: resourceBytes.count)
+        index.record(resource, in: app, executable: false, sample: resourceSample)
         index.mainExecutablePath = "Contents/MacOS/Probe"
         let build = HostnameEvidence.InspectionBuild(Fix.report(bundle: try AppBundle.resolve(bundleURL: app), hostnameEvidence: index))
+        let resourceChange = ReportDiff.HostnameChange(host: host, path: resourcePath, kind: .newInFile, metadataOnly: false, display: "")
+        XCTAssertNil(build.resource(for: resourceChange, side: .earlier))
+        XCTAssertNil(build.target(for: resourceChange, side: .later))
+        let resourceTarget = try XCTUnwrap(build.resource(for: resourceChange, side: .later))
+        XCTAssertEqual(try resourceTarget.verifiedURL(in: app).resolvingSymlinksInPath(), resource.resolvingSymlinksInPath())
+        XCTAssertThrowsError(try resourceTarget.occurrence.file.verifiedSnapshot(in: app))
+        try Data(repeating: 88, count: resourceBytes.count).write(to: resource)
+        XCTAssertThrowsError(try resourceTarget.verifiedURL(in: app))
         let path = "Contents/MacOS/Helper"
         func change(_ kind: ReportDiff.HostnameChange.Kind) -> ReportDiff.HostnameChange {
             .init(host: host, path: path, previousPath: index.mainExecutablePath, kind: kind, metadataOnly: false, display: "")

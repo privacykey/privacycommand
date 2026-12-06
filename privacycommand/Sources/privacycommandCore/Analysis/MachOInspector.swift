@@ -201,8 +201,10 @@ public enum MachOInspector {
                                     let flags = u32(section + (is64 ? 64 : 56))
                                     let offset = UInt64(u32(section + (is64 ? 48 : 40)))
                                     let span = width(section + (is64 ? 40 : 36), wide: is64)
-                                    guard name(at: section + 16) == segment, flags & 0x80000400 == 0,
-                                          flags & 0xff == 2 || ["__const", "__data", "__ustring", "__swift5_reflstr"].contains(sectionName),
+                                    let type = flags & 0xff
+                                    let stringStorage = type == 2 || ["__const", "__data", "__rodata", "__ustring", "__swift5_reflstr"].contains(sectionName)
+                                        || (type == 0 && (segment == "__DATA" || segment == "__DATA_CONST"))
+                                    guard stringStorage, name(at: section + 16) == segment, flags & 0x80000400 == 0,
                                           offset >= fileOffset, offset <= fileOffset + fileLength,
                                           span > 0, span <= fileOffset + fileLength - offset else { continue }
                                     stringRanges?.append((start + Int(offset))..<(start + Int(offset + span)))

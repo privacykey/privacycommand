@@ -15,10 +15,13 @@ public struct ReportDiff: Hashable, Sendable {
             case newHostname, newInFile, knownInNewFile, removed, earlierOnly, laterOnly, possibleMove, regionChanged, authorityChanged, sliceChanged
         }
         public enum SliceChange: String, Codable, Sendable {
-            case sliceIntroduced, sliceDropped, occurrenceAdded, occurrenceRemoved, earlierOnly, laterOnly
+            case sliceIntroduced, sliceDropped, occurrenceAdded, occurrenceRemoved, earlierOnly, laterOnly, formsChanged
         }
         public var architecture: String? = nil
         public var sliceChange: SliceChange? = nil
+        public var earlierSliceForms: [String]? = nil
+        public var laterSliceForms: [String]? = nil
+        public var completeSliceForms: Bool? = nil
         public let host: String
         public let path: String
         public var previousPath: String? = nil
@@ -47,7 +50,7 @@ public struct ReportDiff: Hashable, Sendable {
         }
         fileprivate var isAddition: Bool { kind == .newHostname || kind == .newInFile || kind == .knownInNewFile }
         public var inconclusive: Bool {
-            kind == .earlierOnly || kind == .laterOnly || sliceChange == .earlierOnly || sliceChange == .laterOnly
+            kind == .earlierOnly || kind == .laterOnly || sliceChange == .earlierOnly || sliceChange == .laterOnly || completeSliceForms == false
         }
         fileprivate var previewGroup: String {
             [kind.rawValue, host, architecture, sliceChange?.rawValue].compactMap { $0 }.joined(separator: ":")
@@ -454,6 +457,19 @@ public struct ReportDiffer: Sendable {
             })
         }
 
+        func accountsForEveryOccurrence(_ match: HostnameEvidence.Match, observed: Set<String>) -> Bool {
+            guard let occurrences = match.sliceOccurrences else { return observed.count == match.count }
+            guard Set(occurrences.map(\.architecture)) == observed else { return false }
+            var remaining = match.count
+            for item in occurrences {
+                guard let slice = slices[item.architecture], item.offset >= slice.offset,
+                      item.offset <= slice.offset + slice.length, item.length > 0, item.length <= slice.offset + slice.length - item.offset,
+                      item.count > 0, item.count <= remaining else { return false }
+                remaining -= item.count
+            }
+            return remaining == 0
+        }
+
         func observed(_ match: HostnameEvidence.Match) -> Set<String> {
             var names = Set((match.otherArchitectures ?? []).filter { slices[$0] != nil })
             if let first = match.slice, slices[first.architecture] == first,
@@ -470,11 +486,10 @@ public struct ReportDiffer: Sendable {
                               old: SliceCoverage, new: SliceCoverage)
         -> [(record: ReportDiff.HostnameChange, row: ReportDiff.DiffSection.Change)] {
         let before = old.observed(earlier), after = new.observed(later)
-        guard before != after else { return [] }
         let label = "Found in file · " + later.host + " · " + new.file.sourceLabel
         let from = "earlier slice matches · " + (before.isEmpty ? "none attributed" : before.sorted().joined(separator: ", "))
         let to = "later slice matches · " + (after.isEmpty ? "none attributed" : after.sorted().joined(separator: ", "))
-        return before.symmetricDifference(after).sorted().map { arch in
+        var rows: [(record: ReportDiff.HostnameChange, row: ReportDiff.DiffSection.Change)] = before.symmetricDifference(after).sorted().map { arch in
             let gain = after.contains(arch)
             let opposite = gain ? old : new
             let match = gain ? earlier : later
@@ -484,8 +499,7 @@ public struct ReportDiffer: Sendable {
             if opposite.slices[arch] == nil, opposite.inventoryComplete {
                 kind = gain ? .sliceIntroduced : .sliceDropped
                 detail = gain ? "new executable slice with a match" : "executable slice with a match dropped"
-            } else if opposite.searched.contains(arch), observed.count == match.count {
-                // More detections than named slices can include an unlocated decoded occurrence.
+            } else if opposite.searched.contains(arch), opposite.accountsForEveryOccurrence(match, observed: observed) {
                 kind = gain ? .occurrenceAdded : .occurrenceRemoved
                 detail = gain ? "hostname gained in the scanned slice" : "hostname lost from the scanned slice"
             } else {
@@ -500,6 +514,22 @@ public struct ReportDiffer: Sendable {
             return (record, .init(before: label + " · " + arch + " · " + from,
                                   after: label + " · " + arch + " · " + to, display: display))
         }
+        guard let oldForms = earlier.sliceOccurrences, let newForms = later.sliceOccurrences else { return rows }
+        for arch in before.intersection(after).sorted() {
+            let was = Set(oldForms.filter { $0.architecture == arch }.map(\.label)).sorted()
+            let now = Set(newForms.filter { $0.architecture == arch }.map(\.label)).sorted()
+            guard !was.isEmpty, !now.isEmpty, was != now else { continue }
+            let complete = old.searched.contains(arch) && new.searched.contains(arch)
+                && old.accountsForEveryOccurrence(earlier, observed: before) && new.accountsForEveryOccurrence(later, observed: after)
+            let oldLabel = was.joined(separator: ", "), newLabel = now.joined(separator: ", ")
+            let display = label + " · " + arch + " · " + oldLabel + " → " + newLabel + (complete ? "" : " · observed forms only, coverage incomplete")
+            let record = ReportDiff.HostnameChange(architecture: arch, sliceChange: .formsChanged, earlierSliceForms: was,
+                laterSliceForms: now, completeSliceForms: complete, host: later.host, path: new.file.path, kind: .sliceChanged,
+                metadataOnly: earlier.metadataOnly == true && later.metadataOnly == true, explicitAuthority: later.explicitAuthority, display: display)
+            let source = label + " · " + arch + " · "
+            rows.append((record, .init(before: source + oldLabel, after: source + newLabel, display: display)))
+        }
+        return rows
     }
 
     // A valid signature and unique team and signing identifier on both sides

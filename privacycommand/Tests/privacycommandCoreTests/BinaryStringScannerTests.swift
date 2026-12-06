@@ -66,6 +66,35 @@ final class BinaryStringScannerTests: XCTestCase {
         }
     }
 
+    func testEscapedDelimitersEncodedAuthoritiesAndRelativePathBoundaries() {
+        let cases = [#"<a href=\"https://iina.io\">"#, #"https://newline.example.org\n"#,
+                     #"https://tab.example.org\t"#, #"https://good.example.org\@wrong.example.net/"#,
+                     "https%3A%2F%2Fpct.example.org%2Fpath%3Fq%3Dq5.example.com",
+                     "lib//README.md", "//user:secret@relative.example.org/path", "https://xn--bcher-kva.example.org/"]
+        let wanted: Set<String> = ["iina.io", "newline.example.org", "tab.example.org", "good.example.org",
+                                   "pct.example.org", "relative.example.org", "xn--bcher-kva.example.org"]
+        var resource = HostnameSample()
+        resource.collect(cases.joined(separator: " "), encoding: "Text", offset: 0)
+        XCTAssertEqual(Set(resource.hits.keys), wanted)
+        XCTAssertTrue(resource.hits.values.allSatisfy { $0.inURL == true })
+        let binary = BinaryStringScanner.scan(data: Data(cases.joined(separator: "\0").utf8))
+        XCTAssertEqual(Set(binary.sample.hits.keys), wanted)
+    }
+
+    func testNetworkProtocolsPortsAndTemplatesInMachineStrings() throws {
+        let strings = ["mqtts://broker.newvendor.org:8883", "telemetry.newvendor.org:443",
+                       "ftp://files.newvendor.org/private.example.net?q=private.example.net",
+                       "sftp://user:secret@drop.newvendor.org/in", "%@.cdn.newvendor.org", "https://%s.template.example.org",
+                       "custom://unused.example.org/path", "invalid.example.org:65536", "bad.example.org:443wrong"]
+        let scan = BinaryStringScanner.scan(data: Data(strings.joined(separator: "\0").utf8))
+        XCTAssertEqual(Set(scan.sample.hits.keys),
+                       ["broker.newvendor.org", "telemetry.newvendor.org", "files.newvendor.org", "drop.newvendor.org"])
+        XCTAssertEqual(scan.sample.hits["telemetry.newvendor.org"]?.hostWithPort, true)
+        XCTAssertEqual(scan.sample.hits["telemetry.newvendor.org"]?.evidenceKind, .explicit)
+        XCTAssertTrue(scan.sample.limits.contains("Templated hostname outside scan scope"))
+        XCTAssertTrue(scan.sample.limits.contains("Unsupported URL scheme"))
+    }
+
     func testEvidenceDropsHostnameCutOffByScanBudget() {
         let prefix = Data("zoom.us\0api.example.co".utf8)
         let result = BinaryStringScanner.scan(data: prefix, truncatedEnd: true, expired: { false })
@@ -112,6 +141,18 @@ final class BinaryStringScannerTests: XCTestCase {
         let hits = BinaryStringScanner.scan(executable: url).sample.hits
         XCTAssertEqual(Set(hits.keys), ["code.example.org", "real.example.org"])
         XCTAssertEqual(hits["real.example.org"]?.offset, codeStart + code.count)
+        // Go readonly strings and user-defined regular data sections also hold legitimate hosts.
+        for (segmentName, sectionName) in [("__TEXT", "__rodata"), ("__DATA", "__records")] {
+            var variant = bytes
+            let cmd = 32, second = cmd + 72 + 80
+            for start in [cmd + 8, cmd + 72 + 16, second + 16] {
+                variant.replaceSubrange(start..<(start + 16), with: name(segmentName))
+            }
+            variant.replaceSubrange(second..<(second + 16), with: name(sectionName))
+            variant.replaceSubrange((second + 64)..<(second + 68), with: little(0, bytes: 4))
+            try variant.write(to: url)
+            XCTAssertEqual(Set(BinaryStringScanner.scan(executable: url).sample.hits.keys), Set(hits.keys))
+        }
     }
 
     func testEvidenceIdentifiesSignatureBytesInThinSlice() throws {
