@@ -51,12 +51,19 @@ def check(binary, root):
         quoted_uri = "https://user.example.net'j:pass.example.net@api%2eexample.org/p/'person.example.net'/tail?q=O'Reilly&token=private.example.net"
         (app / "Contents/Resources/QuotedURL.txt").write_text(quoted_uri)
         (app / "Contents/Resources/QuotedURL.json").write_text(json.dumps({"endpoint": quoted_uri}))
+        urls = [f"https://service.example.org/{opening}person.profile.net{closing}/read?token=payload.example.net"
+                for opening, closing in [('"', '"'), ("<", ">"), ("%22", "%22"), ("%3C", "%3E")]]
+        fields = {"Endpoints": urls, "Backup": ["https://backup.example.org/"]}
+        (app / "Contents/Resources/URLFields.json").write_text(json.dumps(fields))
+        for name, fmt in [("XMLURLFields.plist", plistlib.FMT_XML), ("BinaryURLFields.plist", plistlib.FMT_BINARY)]:
+            (app / "Contents/Resources" / name).write_bytes(plistlib.dumps(fields, fmt=fmt))
     # The incoming Intel slice is byte-for-byte identical to the one in the installed universal app.
     source = root / "fixture.c"
     source.write_text('#include <netdb.h>\n__attribute__((used)) static const char shared[] = "shared.example.net";\n__attribute__((used)) static const char commonURL[] = "https://stable.example.org/";\nint main(void) { struct addrinfo *a = 0; return getaddrinfo(HOST, "443", 0, &a); }')
     # A large optional path section should stay in JSON without burying hostname changes in text.
     demo_paths = [f"/Library/Fixture/AuditResource{i}" for i in range(15)]
     with source.open("a") as handle:
+        handle.write('\n__attribute__((used, noinline)) const char *encoded_endpoint(void) { return "https://encoded%2Eexample%2Eorg/feed"; }\n')
         handle.write("\n#if defined(__arm64__)\n")
         for i, value in enumerate(demo_paths):
             handle.write(f'__attribute__((used)) static const char path{i}[] = "{value}";\n')
@@ -113,6 +120,13 @@ esac
     # check must catch a regression that a whole-file hostname comparison would miss.
     checker = Path(__file__).with_name("check-hostname-replay.py")
     subprocess.run([sys.executable, checker, saved, saved], capture_output=True, check=True)
+    audit_file = root / "audit.json"
+    audit_file.write_text(json.dumps(audit))
+    subprocess.run([sys.executable, checker, audit_file, audit_file], capture_output=True, check=True)
+    mismatched_file = root / "wrong-identity-audit.json"
+    mismatched_file.write_text(json.dumps(dict(audit, mainExecutableSHA256="0" * 64)))
+    mismatch = subprocess.run([sys.executable, checker, audit_file, mismatched_file], capture_output=True, text=True)
+    assert mismatch.returncode == 2 and "different identities" in mismatch.stderr
     altered = json.loads(saved.read_text())
     earlier = altered[0]["fetched"]["installedHostnameEvidence"]
     main = next(f for f in earlier["files"] if f["path"] == earlier["mainExecutablePath"])
@@ -125,6 +139,8 @@ esac
     assert replay.returncode == 1 and "stable.example.org\tarm64\tURL authority" in replay.stdout, replay
     component = "Contents/MacOS/Example"
     inspect_args = ["inspect", saved, "fixture", "incoming", "intel.example.org", component]
+    encoded = json.loads(run("inspect", saved, "fixture", "incoming", "encoded.example.org", component, "--json"))
+    assert encoded["instructionReferences"]["total"] >= 1 and not encoded["nearbyFunctions"], encoded
     resource = json.loads(run("inspect", saved, "fixture", "incoming", "new-api.example.org",
                               "Contents/Resources/Settings.txt", "--json"))
     assert resource["source"] == "resource" and resource["match"]["offset"] >= 0 and resource["verifiedArchiveSHA256"] == declared
@@ -190,6 +206,11 @@ esac
         for filename in ("QuotedURL.json", "QuotedURL.txt"):
             doc = next(f for f in evidence["files"] if f["path"].endswith("/" + filename))
             assert [(m["host"], m["inURL"]) for m in doc["matches"]] == [("api.example.org", True)], doc
+        for filename in ("URLFields.json", "XMLURLFields.plist", "BinaryURLFields.plist"):
+            doc = next(f for f in evidence["files"] if f["path"].endswith("/" + filename))
+            hosts = {m["host"]: m for m in doc["matches"] if not m.get("metadataOnly")}
+            assert set(hosts) == {"service.example.org", "backup.example.org"}, (filename, hosts)
+            assert hosts["service.example.org"]["inURL"] and hosts["service.example.org"]["count"] == 4
     changes = next(s for s in fetched["changedSections"] if s["title"] == "Hostname sources")
     assert all(s["title"] != "Main executable code hints" for s in fetched["changedSections"])
     assert len(changes["added"]) == 1 and "new-api.example.org" in changes["added"][0], changes
@@ -207,7 +228,7 @@ esac
     assert "new.example.net" not in json.dumps(fetched["incomingHostnameEvidence"])
     human = run("preview", "--fetch", "--no-color")
     assert "Contents/Resources/Settings.txt" in human and fetched["incomingArtifactSHA256"] in human
-    check_inspect_example(human, ["installed", "stable.example.org", component, "--app", str(old), "--arch", "arm64"],
+    check_inspect_example(human, ["installed", "encoded.example.org", component, "--app", str(old), "--arch", "arm64"],
                           "Slice SHA-256 · " + installed_context["sliceSHA256"])
     path_section = next(section for section in fetched["changedSections"] if section["title"] == "Hard-coded paths")
     assert set(demo_paths) <= set(path_section["removed"])

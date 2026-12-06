@@ -165,6 +165,21 @@ final class ExtractionReachTests: XCTestCase {
         }
     }
 
+    func testRepeatedByteOrderMarksPreserveXMLDispatchAndByteLocations() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let uri = "https://user.example.net&#64;real&#46;example.org/?key=private.example.net"
+        let body = "<root><url>" + uri + "</url></root>"
+        for (encoding, bom): (String.Encoding, [UInt8]) in [(.utf8, [0xef, 0xbb, 0xbf]), (.utf16LittleEndian, [0xff, 0xfe]), (.utf16BigEndian, [0xfe, 0xff])] {
+            let data = Data(bom + bom) + (try XCTUnwrap(body.data(using: encoding)))
+            try data.write(to: root.appendingPathComponent("config.xml"))
+            let file = try XCTUnwrap(EmbeddedResourceScanner.scan(root: root).evidence.files.first)
+            XCTAssertEqual(file.matches.map(\.host), ["real.example.org"])
+            XCTAssertEqual(file.matches.first?.offset, data.range(of: try XCTUnwrap(uri.data(using: encoding)))?.lowerBound)
+        }
+    }
+
     func testXMLTypeFieldsAndCustomEntitiesNeverPromotePrivateValues() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

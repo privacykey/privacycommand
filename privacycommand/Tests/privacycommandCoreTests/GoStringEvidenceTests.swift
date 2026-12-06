@@ -3,6 +3,30 @@ import XCTest
 @testable import privacycommandCore
 
 final class GoStringEvidenceTests: XCTestCase {
+    func testNonJSONPoolOpenersLeaveNeighboringURLAuthoritiesVisible() throws {
+        let link = "https://user.example.net:password.example.net@docs.example.org/path.example.net?next=https://query.example.net"
+        let docs = "See <" + link + ">"
+        let openers = [#"{{range .}} "\n""#, #"[guide](help) "\n""#, #"[38;2;%p1%d "\n""#]
+        for opener in openers {
+            let malformed = #"{"link":"https://private.example.net\u0040real.example.org"} trailing"#
+            let jsonField = #""link":"https://private.example.net\u0040login.example.org/ok?next=https://hidden.example.net""#
+            let after = "Read <https://other.example.org/help> for details."
+            let bytes = Data((opener + "\n" + docs + "\n{\n" + jsonField + "\n}\n" + after + "\0" + malformed + "\0").utf8)
+            var info = MachOInspector.EvidenceSlice(
+                slice: .init(architecture: "arm64", cpuType: 0x0100000c, cpuSubtype: 0,
+                             offset: 0, length: bytes.count, headerRead: true), signatureRange: nil)
+            info.isGo = true
+            info.goStrings = .init(literals: 0..<bytes.count, address: 0, headerSections: [])
+            let sample = BinaryStringScanner.scan(data: bytes, symbols: [], expired: nil, slices: [info]).sample
+            XCTAssertEqual(Set(sample.hits.keys), ["docs.example.org", "login.example.org", "other.example.org"], opener)
+            let hit = try XCTUnwrap(sample.hits["docs.example.org"])
+            XCTAssertEqual(hit.inURL, true)
+            XCTAssertEqual(hit.offset, opener.utf8.count + 1 + "See <".utf8.count)
+            XCTAssertEqual(hit.byteLength, link.utf8.count)
+            XCTAssertTrue(sample.limits.contains(HostnameEvidence.encodingNote))
+        }
+    }
+
     func testPackedGoURLBoundariesUseScannedHeadersAndPreservePhysicalOccurrences() throws {
         let outer = "https://actual.example.org/p?next=https://nested.example.net"
         let path = "https://path.example.org/a/https://nested.example.net"

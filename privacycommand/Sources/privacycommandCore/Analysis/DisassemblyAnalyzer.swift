@@ -88,13 +88,15 @@ public enum DisassemblyAnalyzer {
         var shown: [HostnameReference] = []
         var addresses = Set<UInt64>()
         listing.enumerateLines { line, _ in
-            guard line.range(of: host, options: .caseInsensitive) != nil else { return }
+            // The displayed literal may spell a hostname with percent or JSON escapes.
+            // Filter on the annotation type, then apply the same evidence rules as the file scan.
+            guard line.contains("literal pool for:") || line.contains("Objc cfstring ref:") else { return }
             let text = line as NSString
             guard let row = referenceLine.firstMatch(in: line, range: NSRange(location: 0, length: text.length)),
                   let address = UInt64(text.substring(with: row.range(at: 1)), radix: 16) else { return }
             let literal = text.substring(with: row.range(at: 3))
             var sample = HostnameSample()
-            sample.collect(literal, encoding: "Disassembly annotation", wholeBareLiteral: true)
+            sample.collect(literal, encoding: "Disassembly annotation", wholeBareLiteral: true, boundedURL: true)
             guard let match = sample.hits[host], addresses.insert(address).inserted else { return }
             if shown.count < 12 {
                 shown.append(.init(address: address, isObjectiveCString: text.substring(with: row.range(at: 2)) == "Objc cfstring ref",
@@ -145,7 +147,7 @@ public enum DisassemblyAnalyzer {
 
         public var nearbyHostnames: [String] {
             var sample = HostnameSample()
-            for literal in hostHints { sample.collect(literal, encoding: "Code hint") }
+            for literal in hostHints { sample.collect(literal, encoding: "Code hint", wholeBareLiteral: true, boundedURL: true) }
             return sample.hits.keys.sorted()
         }
 

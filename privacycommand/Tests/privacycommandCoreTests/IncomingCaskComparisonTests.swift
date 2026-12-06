@@ -74,6 +74,16 @@ extension IncomingCaskComparisonTests {
         XCTAssertEqual(Set(sample.hits.keys), ["updates.example.com"])
     }
 
+    func testMongoDBUpgradeAddsOnlyTheSecondSeed() {
+        let old = evidence(["Database": "mongodb://db1.example.org:27017/app"])
+        let new = evidence(["Database": "mongodb://db1.example.org:27017,db2.example.org:27017/app"])
+        let diff = compare(old, new)
+        XCTAssertEqual(diff.hostnameChanges.map(\.host), ["db2.example.org"])
+        XCTAssertEqual(diff.hostnameChanges.map(\.kind), [.newHostname])
+        XCTAssertEqual(diff.hostnameChanges.first?.explicitAuthority, true)
+        XCTAssertTrue(diff.coverageNotes.isEmpty)
+    }
+
     func testUnknownBoundaryCannotEstablishRemovalAndSourceLineNumbersAreAmbiguous() {
         let full = evidence(["Main": "https://seven.example.org"])
         let packed = evidence(["Main": "errorhttps://seven.example.org"])

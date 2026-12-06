@@ -55,6 +55,8 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
         public var bare: Bool? = nil
         /// Whether a URL authority or associated-domain entry occurred outside signing/document metadata.
         public var nonMetadataAuthority: Bool? = nil
+        /// The representative coordinate covers the complete MongoDB connection string, shared by its seeds.
+        public var mongoConnectionStringLocation: Bool? = nil
         var sliceIndex: Int? = nil
     }
 
@@ -190,7 +192,8 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
 
     public static let currentVersion = 1
     /// Extraction and retention rules used to compare saved scans.
-    public internal(set) var scannerRevision: Int? = 11
+    static let currentScannerRevision = 12
+    public internal(set) var scannerRevision: Int? = Self.currentScannerRevision
     public private(set) var resourceExtensions: [String]? = EmbeddedResourceScanner.supportedExtensions.sorted()
     public let version: Int
     public internal(set) var artifactSHA256: String? = nil
@@ -690,11 +693,28 @@ struct HostnameSample: Hashable, Sendable {
     private static let jsonTokens = try! NSRegularExpression(pattern: (
         ["(" + urlPrefix + #"(?:[^,;|\s"<>/?#]|"# + listPunctuation + #")*+(?:/[^\s"<>?#]*+)?(?:[?#](?:[^\s"<>]++|"[^"]*+"|")*+)?"# + ")"] + tokenPatterns.dropFirst()
     ).joined(separator: "|"), options: .caseInsensitive)
+    private static let fieldPrefix = try! NSRegularExpression(pattern: #"^\s*"# + urlPrefix, options: .caseInsensitive)
+    // A bounded value can carry an authority list. A path, query or fragment owns
+    // the entire remaining value, including whitespace, quotes and further URLs.
+    private static let fieldPunctuation = #"[,;|](?!\s*[a-z][a-z0-9+.-]*://)|\s++(?!(?:[,;|]\s*)?[a-z][a-z0-9+.-]*://|\z)"#
+    private static let fieldTokens = try! NSRegularExpression(pattern: (
+        ["(" + urlPrefix + #"(?:[^,;|\s/?#]++|"# + fieldPunctuation + #")*+(?:[/?#][\s\S]*+)?)"#] + tokenPatterns.dropFirst()
+    ).joined(separator: "|"), options: .caseInsensitive)
+    private static let encodedFieldTokens = try! NSRegularExpression(pattern: (
+        ["(" + urlPrefix + #"(?:[^,;|\s/?#%]++|%(?!(?:25)*(?:2f|3f|23))|"# + fieldPunctuation
+         + #")*+(?:(?:[/?#]|%(?:25)*(?:2f|3f|23))[\s\S]*+)?)"#] + tokenPatterns.dropFirst()
+    ).joined(separator: "|"), options: .caseInsensitive)
+    static func startsWithURL(_ text: String) -> Bool {
+        fieldPrefix.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) != nil
+    }
     private static let plainURLStart = try! NSRegularExpression(pattern: #"^(?:[a-z][a-z0-9+.-]*:)?//"#, options: .caseInsensitive)
     // An unqualified filename and source line can be identical to a two-label domain and port.
     private static let sourceSuffixes: Set<Substring> = ["sh", "md", "py", "cc", "rs", "so", "app", "pl", "js", "ts", "go", "cs", "c", "h", "m", "mm", "am", "ac", "mk", "pm", "ml", "in", "sb", "swift"]
 
-    private static func normalizedURL(_ token: String) -> String? {
+    private static func normalizedURL(_ token: String, standalone: Bool = false) -> String? {
+        if standalone, plainURLStart.firstMatch(in: token, range: NSRange(location: 0, length: min(260, token.utf16.count))) != nil {
+            return token
+        }
         var value = token.replacingOccurrences(of: #"\/"#, with: "/")
         for depth in 0...2 {
             let prefix = String(value.prefix(260))
@@ -705,10 +725,52 @@ struct HostnameSample: Hashable, Sendable {
         return nil
     }
 
+    // MongoDB standard URIs can name several hosts. Split the userinfo from the raw
+    // authority first: %40 and commas in credentials must never become seed delimiters.
+    private mutating func mongoHostnames(_ url: String, srv: Bool) -> [String] {
+        guard let start = url.range(of: "//")?.upperBound else { return [] }
+        let authority = url[start...].prefix { !"/?#".contains($0) }
+        let limit = "Unresolved MongoDB seed list"
+        guard authority.utf8.count <= 64 * 1024 else { limits.insert("MongoDB seed list limit"); return [] }
+        let userAndSeeds = authority.split(separator: "@", maxSplits: 2, omittingEmptySubsequences: false)
+        guard userAndSeeds.count <= 2, let hosts = userAndSeeds.last, !hosts.isEmpty else { limits.insert(limit); return [] }
+        let seeds = hosts.split(separator: ",", maxSplits: 128, omittingEmptySubsequences: false)
+        guard seeds.count <= 128 else { limits.insert("MongoDB seed list limit"); return [] }
+        guard !srv || seeds.count == 1 else { limits.insert(limit); return [] }
+        var names = [String]()
+        for seed in seeds {
+            let parts = seed.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            if parts.count == 2 {
+                guard !srv, parts[1].utf8.allSatisfy({ (48...57).contains($0) }),
+                      let port = UInt16(parts[1]), port > 0 else { limits.insert(limit); return [] }
+            }
+            guard let raw = parts.first, let name = String(raw).removingPercentEncoding?.lowercased() else {
+                limits.insert(limit); return []
+            }
+            let host = name.hasSuffix(".") ? String(name.dropLast()) : name
+            guard DomainValidator.isRegisteredHostname(host) else { limits.insert(limit); return [] }
+            names.append(host)
+        }
+        return names
+    }
+
+    private static func hasUnsupportedSeedList(_ address: String) -> Bool {
+        guard address.contains(","), let start = address.range(of: "://"),
+              networkSchemes.contains(address[..<start.lowerBound].lowercased()) else { return false }
+        let authority = address[start.upperBound...]
+        let hosts = authority.lastIndex(of: "@").map { authority[authority.index(after: $0)...] } ?? authority
+        let seeds = hosts.split(separator: ",", maxSplits: 2, omittingEmptySubsequences: false)
+        guard seeds.count >= 2 else { return false }
+        return seeds.prefix(2).allSatisfy { seed in
+            let name = seed.prefix { $0 != ":" }
+            return DomainValidator.isRegisteredHostname(String(name).lowercased())
+        }
+    }
+
     mutating func collect(_ text: String, encoding: String, offset: Int? = nil,
                           stride: Int = 1, plistKey: String? = nil, bareHosts: Bool = true,
                           wholeBareLiteral: Bool = false, truncatedEnd: Bool = false, documentType: NSRange? = nil,
-                          nonHostFields: [NSRange] = [], jsonResource: Bool = false) {
+                          nonHostFields: [NSRange] = [], jsonResource: Bool = false, boundedURL: Bool = false) {
         let json = jsonResource ? JSONInput.resource : (wholeBareLiteral || encoding == "Text"
             ? Self.embeddedJSON(text, truncated: truncatedEnd) : nil)
         if let json {
@@ -718,7 +780,7 @@ struct HostnameSample: Hashable, Sendable {
         }
         collectTokens(text, encoding: encoding, offset: offset, stride: stride, plistKey: plistKey, bareHosts: bareHosts,
                       wholeBareLiteral: wholeBareLiteral, truncatedEnd: truncatedEnd, documentType: documentType,
-                      nonHostFields: nonHostFields)
+                      nonHostFields: nonHostFields, boundedURL: boundedURL || encoding == "Binary plist")
     }
 
     enum JSONInput { case resource, container, clipped, ambiguousEscapes }
@@ -893,24 +955,35 @@ struct HostnameSample: Hashable, Sendable {
     private mutating func collectTokens(_ text: String, encoding: String, offset: Int?, stride: Int, plistKey: String?,
                                         bareHosts: Bool, wholeBareLiteral: Bool, truncatedEnd: Bool = false,
                                         documentType: NSRange? = nil, nonHostFields: [NSRange] = [],
-                                        jsonString: Bool = false, sourceBytes: [Int]? = nil, xmlField: Bool = false) {
+                                        jsonString: Bool = false, sourceBytes: [Int]? = nil, xmlField: Bool = false,
+                                        boundedURL: Bool = false) {
         // A percent-encoded hostname can lack a literal dot in the entire input.
-        guard text.utf8.contains(46) || (text.utf8.contains(37) && text.range(of: "2e", options: .caseInsensitive) != nil) else { return }
+        guard text.utf8.contains(46) || (text.utf8.contains(37) && text.range(of: "2e", options: .caseInsensitive) != nil)
+                || (text.utf8.contains(58) && text.range(of: "mongodb", options: .caseInsensitive) != nil) else { return }
         let ns = text as NSString
-        let tokens = xmlField ? Self.xmlTokens : (jsonString ? Self.jsonTokens : Self.tokens)
+        var tokens = xmlField ? Self.xmlTokens : (jsonString ? Self.jsonTokens : Self.tokens)
+        var standalone = false
+        if jsonString || boundedURL, text.utf8.contains(47) || text.utf8.contains(37),
+           let prefix = Self.fieldPrefix.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) {
+            let tail = ns.substring(from: NSMaxRange(prefix.range))
+            let authority = tail.prefix { !"/?#".contains($0) }
+            // A space following a bare authority can introduce prose. If userinfo is
+            // still open, that space can belong to the username or password instead.
+            let whitespace = authority.firstIndex(where: \.isWhitespace)
+            let nextScheme = whitespace.map { authority[$0...].drop(while: \.isWhitespace) }
+            let isList = nextScheme?.range(of: #"^(?:[,;|]\s*)?[a-z][a-z0-9+.-]*:$"#, options: [.regularExpression, .caseInsensitive]) != nil
+            let encodedPrefix = ns.substring(with: prefix.range).contains("%")
+            if encodedPrefix || whitespace == nil || isList || authority.contains("@") {
+                standalone = true
+                tokens = encodedPrefix ? Self.encodedFieldTokens : Self.fieldTokens
+            }
+        }
         tokens.enumerateMatches(in: text, range: NSRange(location: 0, length: ns.length)) { match, _, stop in
             guard let match, !truncatedEnd || NSMaxRange(match.range) < ns.length else { return }
             let token = ns.substring(with: match.range)
-            let rawHost: String
+            let rawHosts: [String]
+            var mongoLocation = false
             let isURL = match.range(at: 1).location != NSNotFound
-            // A JSON value starting with a URL can contain an unescaped space or newline in
-            // its query. The rest of that field is ambiguous and may be private query text.
-            if jsonString, isURL, match.range.location == 0, NSMaxRange(match.range) < ns.length,
-               token.contains("?") || token.contains("#"),
-               let next = UnicodeScalar(ns.character(at: NSMaxRange(match.range))),
-               CharacterSet.whitespacesAndNewlines.contains(next) {
-                stop.pointee = true
-            }
             let association = match.range(at: 2).location != NSNotFound
             let numericSuffix = match.range(at: 5).location != NSNotFound
             let numericHost = numericSuffix ? ns.substring(with: match.range(at: 4)).lowercased().split(separator: ".") : []
@@ -925,60 +998,71 @@ struct HostnameSample: Hashable, Sendable {
             }
             if isURL {
                 // JSON may escape solidi. Keep match.range in source coordinates.
-                guard let decoded = Self.normalizedURL(token) else {
+                guard let decoded = Self.normalizedURL(token, standalone: standalone) else {
                     limits.insert(HostnameEvidence.encodingNote)
                     return
                 }
-                let url = decoded.trimmingCharacters(in: Self.urlTerminators)
-                if url.hasPrefix("//"), match.range.location > 0 {
-                    let before = ns.character(at: match.range.location - 1)
-                    guard let scalar = UnicodeScalar(before),
-                          CharacterSet.whitespacesAndNewlines.contains(scalar) || "\"'=:(,[{<>".unicodeScalars.contains(scalar) else { return }
-                }
-                // Look only inside the authority for a template. A placeholder in a query is unrelated.
-                if url.contains("%") || url.contains("{"), let start = url.range(of: "//")?.upperBound {
-                    let authority = String(url[start...].prefix { $0 != "/" && $0 != "?" && $0 != "#" })
-                    if recordHostnameTemplate(in: authority) { return }
-                }
-                // Parse only the authority. Escaped payloads still belong to the URL token
-                // even when their spelling would be rejected by URLComponents.
-                guard let start = url.range(of: "//")?.upperBound else { return }
-                let end = url[start...].firstIndex { (jsonString ? "/?#" : "/?#\\").contains($0) } ?? url.endIndex
-                var address = String(url[..<end]).trimmingCharacters(in: Self.urlTerminators)
-                // A single quote is valid URI userinfo, path and query data (RFC 3986 §2.2).
-                // A trailing quote can also close an enclosing source string. Keep interior quotes
-                // intact until URLComponents has separated credentials from the host.
-                if address.last == "'", end == url.endIndex, match.range.location > 0,
-                   ns.character(at: match.range.location - 1) == 39 { address.removeLast() }
-                if jsonString, address.contains("\\") { return }
-                // A hostname followed immediately by another assignment can be part of an
-                // outer form. Without source-level field boundaries, absence is inconclusive.
-                if !address.contains("@"), let separator = address.firstIndex(of: "&"),
-                   address[address.index(after: separator)...].contains("="),
-                   let prefix = URLComponents(string: String(address[..<separator])),
-                   Self.networkSchemes.contains(prefix.scheme?.lowercased() ?? ""),
-                   let host = prefix.url?.host(percentEncoded: false), DomainValidator.isRegisteredHostname(host.lowercased()) {
-                    limits.insert("Unresolved URL authority followed by a form field")
-                    return
-                }
-                guard let parts = URLComponents(string: address),
-                      let name = parts.url?.host(percentEncoded: false) else { return }
-                if !url.hasPrefix("//"), !Self.networkSchemes.contains(parts.scheme?.lowercased() ?? "") {
-                    if parts.scheme?.lowercased() != "file", DomainValidator.isRegisteredHostname(name.lowercased()) {
-                        let scheme = parts.scheme?.lowercased() ?? ""
-                        if scheme.hasSuffix("http") || scheme.hasSuffix("https") {
-                            limits.insert("Possible packed URL without a known string boundary")
-                        } else {
-                            limits.insert(HostnameEvidence.schemeNote)
-                        }
+                let schemePrefix = decoded.prefix(14).lowercased()
+                if schemePrefix.hasPrefix("mongodb://") || schemePrefix == "mongodb+srv://" {
+                    mongoLocation = true
+                    rawHosts = mongoHostnames(decoded, srv: schemePrefix == "mongodb+srv://")
+                } else {
+                    let url = standalone ? decoded : decoded.trimmingCharacters(in: Self.urlTerminators)
+                    if url.hasPrefix("//"), match.range.location > 0 {
+                        let before = ns.character(at: match.range.location - 1)
+                        guard let scalar = UnicodeScalar(before),
+                              CharacterSet.whitespacesAndNewlines.contains(scalar) || "\"'=:(,[{<>".unicodeScalars.contains(scalar) else { return }
                     }
-                    return
+                    // Look only inside the authority for a template. A placeholder in a query is unrelated.
+                    if url.contains("%") || url.contains("{"), let start = url.range(of: "//")?.upperBound {
+                        let authority = String(url[start...].prefix { $0 != "/" && $0 != "?" && $0 != "#" })
+                        if recordHostnameTemplate(in: authority) { return }
+                    }
+                    // Parse only the authority. Escaped payloads still belong to the URL token
+                    // even when their spelling would be rejected by URLComponents.
+                    guard let start = url.range(of: "//")?.upperBound else { return }
+                    let end = url[start...].firstIndex { (standalone || jsonString ? "/?#" : "/?#\\").contains($0) } ?? url.endIndex
+                    var address = String(url[..<end])
+                    if !standalone { address = address.trimmingCharacters(in: Self.urlTerminators) }
+                    // A single quote is valid URI userinfo, path and query data (RFC 3986 §2.2).
+                    // A trailing quote can also close an enclosing source string. Keep interior quotes
+                    // intact until URLComponents has separated credentials from the host.
+                    if address.last == "'", end == url.endIndex, match.range.location > 0,
+                       ns.character(at: match.range.location - 1) == 39 { address.removeLast() }
+                    if jsonString, !standalone, address.contains("\\") { return }
+                    // A hostname followed immediately by another assignment can be part of an
+                    // outer form. Without source-level field boundaries, absence is inconclusive.
+                    if !address.contains("@"), let separator = address.firstIndex(of: "&"),
+                       address[address.index(after: separator)...].contains("="),
+                       let prefix = URLComponents(string: String(address[..<separator])),
+                       Self.networkSchemes.contains(prefix.scheme?.lowercased() ?? ""),
+                       let host = prefix.url?.host(percentEncoded: false), DomainValidator.isRegisteredHostname(host.lowercased()) {
+                        limits.insert("Unresolved URL authority followed by a form field")
+                        return
+                    }
+                    if Self.hasUnsupportedSeedList(address) {
+                        limits.insert("Unsupported multi-host URL authority")
+                        return
+                    }
+                    guard let parts = URLComponents(string: address),
+                          let name = parts.url?.host(percentEncoded: false) else { return }
+                    if !url.hasPrefix("//"), !Self.networkSchemes.contains(parts.scheme?.lowercased() ?? "") {
+                        if parts.scheme?.lowercased() != "file", DomainValidator.isRegisteredHostname(name.lowercased()) {
+                            let scheme = parts.scheme?.lowercased() ?? ""
+                            if scheme.hasSuffix("http") || scheme.hasSuffix("https") {
+                                limits.insert("Possible packed URL without a known string boundary")
+                            } else {
+                                limits.insert(HostnameEvidence.schemeNote)
+                            }
+                        }
+                        return
+                    }
+                    rawHosts = [name.lowercased()]
                 }
-                rawHost = name.lowercased()
             } else if association {
                 let value = token.drop(while: { $0 != ":" }).dropFirst()
                 guard let authority = value.split(separator: "?", maxSplits: 1).first else { return }
-                rawHost = (authority.hasPrefix("*.") ? authority.dropFirst(2) : authority).lowercased()
+                rawHosts = [(authority.hasPrefix("*.") ? authority.dropFirst(2) : authority).lowercased()]
             } else {
                 // Ignore relative paths, fragments, queries and mailto payloads as a unit.
                 guard match.range(at: 4).location != NSNotFound, hostPort || bareHosts, hostPort || !wholeBareLiteral || match.range == NSRange(location: 0, length: ns.length) else { return }
@@ -992,95 +1076,98 @@ struct HostnameSample: Hashable, Sendable {
                     guard let number = UInt16(port), number > 0,
                           end == ns.length || !Self.isPortSuffix(ns.character(at: end)) else { return }
                 }
-                rawHost = ns.substring(with: match.range(at: 4)).lowercased()
+                rawHosts = [ns.substring(with: match.range(at: 4)).lowercased()]
             }
-            let host = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
-            guard host.utf8.contains(46), explicit ? DomainValidator.isRegisteredHostname(host) : DomainValidator.isLikelyDomain(host) else { return }
-            let location = offset.flatMap { base -> Int? in
-                if let sourceBytes { return sourceBytes[match.range.location] }
-                if encoding == "Text" {
-                    guard hits[host] == nil, let start = Range(match.range, in: text)?.lowerBound else { return nil }
-                    return base + text.utf8.distance(from: text.utf8.startIndex, to: start)
-                }
-                return base + match.range.location * stride
-            }
-            let length = sourceBytes.map { $0[NSMaxRange(match.range)] - $0[match.range.location] }
-                ?? (stride == 2 ? match.range.length * 2 : token.utf8.count)
-            var slice: HostnameEvidence.Slice?
-            var region: String?
-            if let location, !binarySlices.isEmpty {
-                let candidates = binarySlices.filter {
-                    $0.slice.headerRead == true && location >= $0.slice.offset
-                        && location + length <= $0.slice.offset + $0.slice.length
-                }
-                if candidates.count == 1, let one = candidates.first {
-                    slice = one.slice
-                    if !explicit || hostPort, let ranges = one.bareStringRanges,
-                       !ranges.contains(where: { $0.contains(location) && $0.contains(location + length - 1) }) {
-                        return
+            for rawHost in rawHosts {
+                let host = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
+                guard host.utf8.contains(46), explicit ? DomainValidator.isRegisteredHostname(host) : DomainValidator.isLikelyDomain(host) else { return }
+                let location = offset.flatMap { base -> Int? in
+                    if let sourceBytes { return sourceBytes[match.range.location] }
+                    if encoding == "Text" || encoding == "UTF-8" {
+                        guard encoding != "Text" || hits[host] == nil, let start = Range(match.range, in: text)?.lowerBound else { return nil }
+                        return base + text.utf8.distance(from: text.utf8.startIndex, to: start)
                     }
-                    if one.cmsRange.map({ $0.contains(location) && $0.contains(location + length - 1) }) == true {
-                        region = "CMS signature"
-                    } else if one.entitlementRanges.contains(where: { $0.contains(location) && $0.contains(location + length - 1) }) {
-                        region = "Entitlements"
-                    } else {
-                        region = one.signatureRange.map { $0.contains(location) && $0.contains(location + length - 1) } == true
-                        ? "Code signature" : "Mach-O slice"
+                    return base + match.range.location * stride
+                }
+                let length = sourceBytes.map { $0[NSMaxRange(match.range)] - $0[match.range.location] }
+                    ?? (stride == 2 ? match.range.length * 2 : token.utf8.count)
+                var slice: HostnameEvidence.Slice?
+                var region: String?
+                if let location, !binarySlices.isEmpty {
+                    let candidates = binarySlices.filter {
+                        $0.slice.headerRead == true && location >= $0.slice.offset
+                            && location + length <= $0.slice.offset + $0.slice.length
                     }
+                    if candidates.count == 1, let one = candidates.first {
+                        slice = one.slice
+                        if !explicit || hostPort, let ranges = one.bareStringRanges,
+                           !ranges.contains(where: { $0.contains(location) && $0.contains(location + length - 1) }) {
+                            return
+                        }
+                        if one.cmsRange.map({ $0.contains(location) && $0.contains(location + length - 1) }) == true {
+                            region = "CMS signature"
+                        } else if one.entitlementRanges.contains(where: { $0.contains(location) && $0.contains(location + length - 1) }) {
+                            region = "Entitlements"
+                        } else {
+                            region = one.signatureRange.map { $0.contains(location) && $0.contains(location + length - 1) } == true
+                            ? "Code signature" : "Mach-O slice"
+                        }
+                    }
+                } else if let documentType, NSIntersectionRange(documentType, match.range) == match.range {
+                    region = "XML document type"
                 }
-            } else if let documentType, NSIntersectionRange(documentType, match.range) == match.range {
-                region = "XML document type"
-            }
-            // Code-directory hashes, requirements and DER entitlement keys are binary data.
-            // Only explicitly typed authorities in signatures can identify an app domain.
-            let signature = region == "Code signature" || region == "Entitlements" || region == "CMS signature"
-            if signature && !explicit { return }
-            if wholeBareLiteral, !explicit {
-                let labels = host.split(separator: ".")
-                if labels.count == 2, labels[0].count == 1, labels[1].count == 2 { return }
-            }
-            if isURL, host == "www.apple.com", text.contains("<!DOCTYPE"),
-               let dtd = Self.propertyListDTD.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
-               NSIntersectionRange(dtd.range, match.range) == match.range {
-                region = "XML document type"
-            }
-            let metadata = region == "CMS signature" || region == "XML document type"
-            guard hits[host] != nil || hits.count < matchLimit else {
-                limits.insert("Occurrence limit")
-                stop.pointee = true
-                return
-            }
-            let form: HostnameEvidence.SliceOccurrence.Form = isURL ? .url : (association ? .associated : (hostPort ? .hostPort : .bare))
-            let occurrence = slice.flatMap { slice in
-                location.map { HostnameEvidence.SliceOccurrence(architecture: slice.architecture, form: form, metadata: metadata,
-                                                                offset: $0, length: length, encoding: encoding, count: 1) }
-            }
-            if var existing = hits[host] {
-                existing.count += 1
-                if isURL { existing.inURL = true }
-                else if association { existing.associatedDomain = true }
-                else if hostPort { existing.hostWithPort = true }
-                else { existing.bare = true }
-                existing.metadataOnly = existing.metadataOnly == true && metadata
-                if !metadata && explicit { existing.nonMetadataAuthority = true }
-                if let occurrence {
-                    if let i = existing.sliceOccurrences?.firstIndex(where: {
-                        $0.architecture == occurrence.architecture && $0.form == form && $0.metadata == metadata
-                    }) {
-                        existing.sliceOccurrences?[i].count += 1
-                    } else { existing.sliceOccurrences?.append(occurrence) }
+                // Code-directory hashes, requirements and DER entitlement keys are binary data.
+                // Only explicitly typed authorities in signatures can identify an app domain.
+                let signature = region == "Code signature" || region == "Entitlements" || region == "CMS signature"
+                if signature && !explicit { return }
+                if wholeBareLiteral, !explicit {
+                    let labels = host.split(separator: ".")
+                    if labels.count == 2, labels[0].count == 1, labels[1].count == 2 { return }
                 }
-                if let arch = slice?.architecture, existing.slice?.architecture != arch,
-                   !(existing.otherArchitectures ?? []).contains(arch) {
-                    existing.otherArchitectures = ((existing.otherArchitectures ?? []) + [arch]).sorted()
+                if isURL, host == "www.apple.com", text.contains("<!DOCTYPE"),
+                   let dtd = Self.propertyListDTD.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+                   NSIntersectionRange(dtd.range, match.range) == match.range {
+                    region = "XML document type"
                 }
-                hits[host] = existing
-            } else {
-                hits[host] = .init(host: host, encoding: encoding, offset: location, plistKey: plistKey,
-                                  count: 1, slice: slice, region: region, byteLength: location == nil ? nil : length,
-                                  sliceOccurrences: binarySlices.isEmpty ? nil : occurrence.map { [$0] } ?? [],
-                                  metadataOnly: metadata, associatedDomain: association, hostWithPort: hostPort, inURL: isURL, bare: !explicit,
-                                  nonMetadataAuthority: !metadata && explicit)
+                let metadata = region == "CMS signature" || region == "XML document type"
+                guard hits[host] != nil || hits.count < matchLimit else {
+                    limits.insert("Occurrence limit")
+                    stop.pointee = true
+                    return
+                }
+                let form: HostnameEvidence.SliceOccurrence.Form = isURL ? .url : (association ? .associated : (hostPort ? .hostPort : .bare))
+                let occurrence = slice.flatMap { slice in
+                    location.map { HostnameEvidence.SliceOccurrence(architecture: slice.architecture, form: form, metadata: metadata,
+                                                                    offset: $0, length: length, encoding: encoding, count: 1) }
+                }
+                if var existing = hits[host] {
+                    existing.count += 1
+                    if isURL { existing.inURL = true }
+                    else if association { existing.associatedDomain = true }
+                    else if hostPort { existing.hostWithPort = true }
+                    else { existing.bare = true }
+                    existing.metadataOnly = existing.metadataOnly == true && metadata
+                    if !metadata && explicit { existing.nonMetadataAuthority = true }
+                    if let occurrence {
+                        if let i = existing.sliceOccurrences?.firstIndex(where: {
+                            $0.architecture == occurrence.architecture && $0.form == form && $0.metadata == metadata
+                        }) {
+                            existing.sliceOccurrences?[i].count += 1
+                        } else { existing.sliceOccurrences?.append(occurrence) }
+                    }
+                    if let arch = slice?.architecture, existing.slice?.architecture != arch,
+                       !(existing.otherArchitectures ?? []).contains(arch) {
+                        existing.otherArchitectures = ((existing.otherArchitectures ?? []) + [arch]).sorted()
+                    }
+                    hits[host] = existing
+                } else {
+                    hits[host] = .init(host: host, encoding: encoding, offset: location, plistKey: plistKey,
+                                      count: 1, slice: slice, region: region, byteLength: location == nil ? nil : length,
+                                      sliceOccurrences: binarySlices.isEmpty ? nil : occurrence.map { [$0] } ?? [],
+                                      metadataOnly: metadata, associatedDomain: association, hostWithPort: hostPort, inURL: isURL, bare: !explicit,
+                                      nonMetadataAuthority: !metadata && explicit,
+                                      mongoConnectionStringLocation: mongoLocation ? true : nil)
+                }
             }
         }
     }
@@ -1147,7 +1234,7 @@ public extension HostnameEvidence.Match {
         if bare == true { parts.append("bare hostname candidate") }
         parts.append(count == 1 ? "1 occurrence" : "\(count) occurrences")
         // Detection forms apply to the whole file. The coordinate and region describe one occurrence.
-        var location = "Recorded location · " + encoding
+        var location = (mongoConnectionStringLocation == true ? "MongoDB connection string · " : "Recorded location · ") + encoding
         if let offset { location += " at byte \(offset)" }
         else if let plistKey { location += " at key \(plistKey)" }
         else { location += " · original byte location unavailable" }

@@ -13,14 +13,21 @@ final class DisassemblyNetworkCallSiteTests: XCTestCase {
         10001a66c:  add x0, x0, #0x20 ; literal pool for: "UPDATES.EXAMPLE.ORG"
         10001a670:  leaq 0x297fc(%rip), %rdx ## literal pool for: "https://other.example.org/?next=updates.example.org"
         10001a674:  leaq 0x297fc(%rip), %rdx ## literal pool for: "https://sub.updates.example.org/"
+        10001a678:  leaq 0x297fc(%rip), %rdx ## literal pool for: "https://updates%2Eexample%2Eorg/feed"
+        10001a67c:  leaq 0x297fc(%rip), %rdx ## literal pool for: "https://other.example.org/?next=updates%2Eexample%2Eorg"
+        10001a680:  leaq 0x297fc(%rip), %rdx ## literal pool for: "https://actual.example.org/path/"updates.example.org"/end"
         updates.example.org:
         """
         let refs = DisassemblyAnalyzer.references(to: "updates.example.org", in: rows)
-        XCTAssertEqual(refs.shown.map(\.address), [0x10001a64d, 0x10001a66c])
-        XCTAssertEqual(refs.shown.map(\.isURLAuthority), [true, false])
-        XCTAssertEqual(refs.shown.map(\.inLongerText), [true, false])
-        XCTAssertEqual(refs.shown.map(\.isObjectiveCString), [true, false])
-        XCTAssertEqual(refs.total, 2)
+        XCTAssertEqual(refs.shown.map(\.address), [0x10001a64d, 0x10001a66c, 0x10001a678])
+        XCTAssertEqual(refs.shown.map(\.isURLAuthority), [true, false, true])
+        XCTAssertEqual(refs.shown.map(\.inLongerText), [true, false, false])
+        XCTAssertEqual(refs.shown.map(\.isObjectiveCString), [true, false, false])
+        XCTAssertEqual(refs.total, 3)
+        let site = DisassemblyAnalyzer.NetworkCallSite(function: "_review", calls: [], hostHints: [
+            "https://actual.example.org/path/\"updates.example.org\"/end"
+        ])
+        XCTAssertEqual(site.nearbyHostnames, ["actual.example.org"])
     }
 
     /// A function that calls `getaddrinfo` + `connect` and references a host

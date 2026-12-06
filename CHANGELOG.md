@@ -2,17 +2,10 @@
 
 ## Unreleased
 
-- Fetched upgrade previews show a runnable inspection command for a verified hostname source and summarize long lists of changed path strings. JSON retains each path. XML resource evidence resolves character references and points to their original bytes, including in UTF-16 files.
-- Upgrade reports decode JSON string escapes before collecting a hostname, keep credentials and query values out of the hostname index, and identify the hostname form on the selected architecture. Saved runs can be opened from History using the keyboard or VoiceOver. A matching local archive can reopen a verified resource after its original mount closes.
-- Hostname evidence includes network URL schemes such as MQTT and SFTP, and literal hostnames with a port. A template that needs a runtime value appears in coverage notes. Desktop change rows can reveal a verified resource and select a recorded architecture for executable inspection.
-- A saved CLI upgrade preview can reopen a matching build and inspect the selected hostname in its recorded executable slice. Hostname evidence recognizes scheme-relative URLs and JSON-escaped slashes and excludes their credentials, path and query values.
-- Bare executable hostname candidates use Mach-O data sections when available, excluding instruction bytes and trailing packed data. Hostname summaries distinguish explicit authorities, bare candidates and signing or document metadata. A removal shows how many other later files retain that host. In the desktop inspector, a selected hostname can reveal instruction references to its string even when no function names are available.
-- Upgrade previews scan the same hostname bytes when an app is checked alone or alongside other casks. The report lists files that exceed the scan budget.
-
-- CLI audits show how many files contain hostname strings. Use `audit --verbose` for locations or `audit --json` for the index. Upgrade previews show a short list of hostname changes. Their JSON includes both file indexes, the installed executable digest when available, and the digest of the incoming archive. Previews verify the archive against Homebrew’s checksum when the cask declares one.
-
-- Upgrade previews identify the executable or resource that introduced a hostname string, including a known hostname appearing in another file. Associated domains appear by name. The structured `hostnameChanges` rows distinguish removals, changes in how a hostname appears, and incomplete coverage. JavaScript and ASAR omissions are listed in scan coverage.
-- In the desktop Static tab, search for a hostname, inspect its file and byte location, and open the matching executable to examine nearby networking code. Reports distinguish these findings from network connections recorded during a run. Reverse DNS labels include the observed address. Select a TLS server name to find the same hostname in the selected scan.
+- Fetched upgrade previews show which executable or resource gained or lost a hostname, where else it appears, and whether the change is conclusive. Summaries prioritize URL authorities and associated domains, group repeated findings, and list coverage limits such as skipped JavaScript and ASAR archives.
+- `privacycommand audit --verbose` shows hostname locations. The JSON audit includes a per-file index, and upgrade JSON adds both indexes and typed `hostnameChanges` rows. Evidence records the byte or plist key, the architecture and how the host appears. The scanner reads escaped XML and JSON, supported network URLs, and MongoDB seed lists. Credentials and URL payloads are excluded from structured hostname evidence.
+- An upgrade preview prints an `inspect` command for a verified source. The desktop lets you inspect an executable on a selected architecture or reopen a resource from a matching app or archive. The tool checks the incoming archive against Homebrew’s checksum when available and verifies source digests before inspection.
+- The desktop Static tab can locate instructions referencing a hostname string, including a percent-encoded hostname, and show nearby named networking functions when available. Runtime views label reverse DNS and can match a recorded TLS server name to static findings. History supports keyboard and VoiceOver navigation.
 
 ## 0.2.2
 

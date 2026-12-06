@@ -119,7 +119,14 @@ public enum EmbeddedResourceScanner {
             sample.coverage = [.init(mode: "Binary plist", offset: 0, length: bytes.count)]
             return
         }
-        let text = wideText ? String(data: bytes, encoding: .utf16) : String(data: bytes, encoding: .utf8)
+        // Foundation versions differ on consuming a UTF-8 BOM. Remove leading byte-order marks explicitly so XML
+        // detection and offsets use the same byte origin on every supported macOS.
+        let bom = wideText ? Data(bytes.prefix(2)) : Data([0xef, 0xbb, 0xbf])
+        var start = bytes.startIndex
+        while bytes[start...].starts(with: bom) { start += bom.count }
+        let encodingForBytes: String.Encoding = wideText
+            ? (bytes.first == 0xff ? .utf16LittleEndian : .utf16BigEndian) : .utf8
+        let text = String(data: bytes[start...], encoding: encodingForBytes)
         guard let text else {
             sample.limits.insert("Unsupported text encoding")
             return
@@ -128,7 +135,6 @@ public enum EmbeddedResourceScanner {
         if ext != "strings" && !bareHosts { sample.limits.insert("Bare-host text limit") }
         let mode = (wideText ? "UTF-16" : "UTF-8") + (bareHosts ? " hostnames and URLs" : " URLs")
         sample.coverage = [.init(mode: mode, offset: 0, length: bytes.count)]
-        let start = wideText ? 2 : (bytes.starts(with: [0xef, 0xbb, 0xbf]) ? 3 : 0)
         let stride = wideText ? 2 : 1, encoding = wideText ? "UTF-16 text" : "Text"
         if ext == "json" {
             sample.collect(text, encoding: encoding, offset: start, stride: stride,

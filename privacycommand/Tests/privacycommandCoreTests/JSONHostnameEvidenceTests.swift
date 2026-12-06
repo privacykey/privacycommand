@@ -119,4 +119,131 @@ final class JSONHostnameEvidenceTests: XCTestCase {
         XCTAssertTrue(clipped.limits.contains("Incomplete JSON string"))
         XCTAssertTrue(try resource(Data(broken.utf8)).limits.contains("Malformed JSON document"))
     }
+
+    func testBoundedURLAuthorityMatchesFoundationAcrossUserinfoAndPayloadSpellings() throws {
+        let scalar = "\"profile.user.net\""
+        let fragments = [scalar, #"path\private.example.net"#, "two private.example.net words",
+                         "first\nhttps://private.example.net", "<private.example.net>", "東京／private.example.net",
+                         "redirect,https://private.example.net", #"%22private.example.net%22"#]
+        var values = [String]()
+        for fragment in fragments {
+            values.append("https://real.example.org/search/\(fragment)/end?token=private.example.net")
+            values.append("https://real.example.org/search?q=\(fragment)&token=private.example.net")
+            values.append("https://real.example.org/#\(fragment) https://inside.example.net")
+        }
+        for separator in ["\"", "'", " ", "\\", "&", ";", "|", "%2F", "東京"] {
+            values.append("https://name.example.net" + separator + "value:password.example.org@real.example.org/private.example.net")
+        }
+        for value in values {
+            let expected = try XCTUnwrap(URLComponents(string: value)?.url?.host(percentEncoded: false), value)
+            XCTAssertEqual(expected, "real.example.org", value)
+            let data = try JSONEncoder().encode([value])
+            var sample = HostnameSample()
+            sample.collect(String(decoding: data, as: UTF8.self), encoding: "Text", offset: 0, jsonResource: true)
+            XCTAssertEqual(Set(sample.hits.keys), [expected], value)
+            let hit = try XCTUnwrap(sample.hits[expected])
+            XCTAssertEqual(hit.inURL, true, value)
+            XCTAssertEqual(hit.count, 1, value)
+            XCTAssertEqual(hit.offset, 2, value)
+            XCTAssertEqual(hit.byteLength, data.count - 4, value)
+        }
+    }
+
+    func testBoundedResourcesAndBinaryStringsKeepPrivatePayloadInOneField() throws {
+        let value = #"https://real.example.org/search/"user.profile.net"/end?next=https://inside.example.net"#
+        let independent = "https://other.example.org/path"
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for (name, format) in [("binary.plist", PropertyListSerialization.PropertyListFormat.binary), ("text.plist", .xml)] {
+            let bytes = try PropertyListSerialization.data(fromPropertyList: [value, independent], format: format, options: 0)
+            try bytes.write(to: root.appendingPathComponent(name))
+        }
+        let markup = #"<a href="https://markup.example.org">documentation</a>"#
+        let prose = "See https://first.example.org/ and https://second.example.org/"
+        try JSONEncoder().encode([value, independent, markup, prose]).write(to: root.appendingPathComponent("resources.json"))
+        for file in EmbeddedResourceScanner.scan(root: root).evidence.files {
+            let parsed: Set<String> = file.path.hasSuffix(".json")
+                ? ["real.example.org", "other.example.org", "markup.example.org", "first.example.org", "second.example.org"]
+                : ["real.example.org", "other.example.org"]
+            XCTAssertEqual(Set(file.matches.filter { $0.metadataOnly != true }.map(\.host)), parsed, file.path)
+        }
+        let header = Data(([UInt32(0xfeedfacf), 0x0100000c, 0, 2, 0, 0, 0, 0]).flatMap {
+            withUnsafeBytes(of: $0.littleEndian) { Array($0) }
+        })
+        for endpoint in [value, "https://real.example.org/東京/\"user.profile.net\"\nhttps://inside.example.net"] {
+            let joined = [endpoint, independent, ""].joined(separator: "\0")
+            for encoding in [String.Encoding.utf8, .utf16LittleEndian] {
+                let sample = BinaryStringScanner.scan(data: header + (try XCTUnwrap(joined.data(using: encoding)))).sample
+                XCTAssertEqual(Set(sample.hits.keys), ["real.example.org", "other.example.org"])
+                XCTAssertEqual(sample.hits["real.example.org"]?.offset, header.count)
+                XCTAssertEqual(sample.hits["real.example.org"]?.byteLength, endpoint.data(using: encoding)?.count)
+            }
+        }
+    }
+
+    func testBoundedAuthorityListFormattingPreservesEachSourceSpan() throws {
+        for separator in [" ", "  \t", "\n", ",", ";", "|", " ,\t", "; ", " |  "] {
+            let one = "https://one.example.org", two = "https://two.example.net"
+            let value = "  " + one + separator + two + "  "
+            let json = String(decoding: try JSONEncoder().encode([value]), as: UTF8.self)
+            var sample = HostnameSample()
+            sample.collect(json, encoding: "Text", offset: 0, jsonResource: true)
+            XCTAssertEqual(Set(sample.hits.keys), ["one.example.org", "two.example.net"], separator)
+            for (host, uri) in [("one.example.org", one), ("two.example.net", two)] {
+                let expected = String(decoding: try JSONEncoder().encode(uri), as: UTF8.self).dropFirst().dropLast()
+                let bytes = Data(json.utf8), raw = Data(expected.utf8)
+                XCTAssertEqual(sample.hits[host]?.offset, bytes.range(of: raw)?.lowerBound)
+                XCTAssertEqual(sample.hits[host]?.byteLength, raw.count)
+            }
+        }
+        for (suffix, expected) in [(",https://two.example.net", ["one.example.org", "two.example.net"]),
+                                    ("%2Fpath%3Fvalue%3Dtext https://private.example.net", ["one.example.org"])] {
+            let uri = "https%3A%2F%2Fone.example.org" + suffix
+            let json = String(decoding: try JSONEncoder().encode([uri]), as: UTF8.self)
+            var sample = HostnameSample()
+            sample.collect(json, encoding: "Text", jsonResource: true)
+            XCTAssertEqual(Set(sample.hits.keys), Set(expected))
+        }
+    }
+
+    func testMongoDBSeedListsRetainOnlyValidatedAuthoritiesAndTheirSharedSpan() throws {
+        let uri = "mongodb://login.example.org%40account,tenant:password.example.net%2Ckey@db1.example.org:27017,db2.example.org:27018/private.example.net?authSource=query.example.org"
+        let bytes = try JSONEncoder().encode([uri])
+        let file = try resource(bytes)
+        XCTAssertEqual(file.limits, [])
+        XCTAssertEqual(Set(file.matches.map(\.host)), ["db1.example.org", "db2.example.org"])
+        let saved = try JSONDecoder().decode(HostnameEvidence.File.self, from: JSONEncoder().encode(file))
+        for hit in saved.matches {
+            XCTAssertEqual(hit.inURL, true)
+            XCTAssertEqual(hit.count, 1)
+            XCTAssertEqual(hit.offset, 2)
+            XCTAssertEqual(hit.byteLength, bytes.count - 4)
+            XCTAssertEqual(hit.mongoConnectionStringLocation, true)
+            XCTAssertTrue(hit.locationSummary.contains("MongoDB connection string"))
+        }
+        let credentials = "postgresql://user.example.net,ignored.example.net:secret%40pw@real.example.org/db1.example.net,db2.example.net"
+        let ordinary = try resource(JSONEncoder().encode([credentials, "mongodb+srv://cluster.example.org/db1.example.net,db2.example.net"]))
+        XCTAssertEqual(Set(ordinary.matches.map(\.host)), ["real.example.org", "cluster.example.org"])
+        XCTAssertTrue(ordinary.limits.isEmpty)
+    }
+
+    func testUnresolvedMultiHostFormsQualifyCoverage() throws {
+        let many = (0..<129).map { "db\($0).example.net" }.joined(separator: ",")
+        for (uri, reason) in [
+            ("mongodb://good.example.org:123,other.example.net:99999/app", "Unresolved MongoDB seed list"),
+            ("mongodb://good.example.org,,db2.example.net/app", "Unresolved MongoDB seed list"),
+            ("mongodb://good.example.org,[::1]:27017/app", "Unresolved MongoDB seed list"),
+            ("mongodb://user.example.org@private.example.net@db1.example.org/app", "Unresolved MongoDB seed list"),
+            ("mongodb://\(many)/app", "MongoDB seed list limit"),
+            ("mongodb+srv://db1.example.net,db2.example.net/app", "Unresolved MongoDB seed list"),
+            ("mongodb+srv://cluster.example.org:27017/app", "Unresolved MongoDB seed list"),
+            ("postgresql://db1.example.org:5432,db2.example.org:5432/app", "Unsupported multi-host URL authority")
+        ] {
+            let file = try resource(JSONEncoder().encode([uri]))
+            XCTAssertTrue(file.limits.contains(reason), uri)
+            XCTAssertFalse(file.complete, uri)
+            XCTAssertTrue(file.matches.isEmpty, uri)
+        }
+    }
 }
