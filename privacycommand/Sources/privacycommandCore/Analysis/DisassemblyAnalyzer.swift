@@ -65,6 +65,45 @@ public enum DisassemblyAnalyzer {
         }
     }
 
+    /// A disassembler annotation ties an instruction address to a literal in this slice.
+    /// Only the exact selected hostname is queried. Application strings are not retained here.
+    public struct HostnameReference: Hashable, Sendable {
+        public let address: UInt64
+        public let isObjectiveCString: Bool
+        public let inLongerText: Bool
+        public let isURLAuthority: Bool
+    }
+
+    public struct HostnameReferences: Hashable, Sendable {
+        public let shown: [HostnameReference]
+        public let total: Int
+    }
+
+    private static let referenceLine = try! NSRegularExpression(
+        pattern: #"^\s*([0-9A-Fa-f]{4,16})[:\s]\s*[A-Za-z][A-Za-z0-9.]*\s+(?:[^;#]|#(?!#))*(?:;|##)\s*(Objc cfstring ref|literal pool for):\s*@?"(.*)"\s*$"#)
+
+    public static func references(to hostname: String, in listing: String) -> HostnameReferences {
+        let host = hostname.lowercased()
+        guard DomainValidator.isRegisteredHostname(host) else { return .init(shown: [], total: 0) }
+        var shown: [HostnameReference] = []
+        var addresses = Set<UInt64>()
+        listing.enumerateLines { line, _ in
+            guard line.range(of: host, options: .caseInsensitive) != nil else { return }
+            let text = line as NSString
+            guard let row = referenceLine.firstMatch(in: line, range: NSRange(location: 0, length: text.length)),
+                  let address = UInt64(text.substring(with: row.range(at: 1)), radix: 16) else { return }
+            let literal = text.substring(with: row.range(at: 3))
+            var sample = HostnameSample()
+            sample.collect(literal, encoding: "Disassembly annotation", wholeBareLiteral: true)
+            guard let match = sample.hits[host], addresses.insert(address).inserted else { return }
+            if shown.count < 12 {
+                shown.append(.init(address: address, isObjectiveCString: text.substring(with: row.range(at: 2)) == "Objc cfstring ref",
+                                   inLongerText: literal.contains(where: { $0.isWhitespace }), isURLAuthority: match.inURL == true))
+            }
+        }
+        return .init(shown: shown, total: addresses.count)
+    }
+
     /// One function that contains networking-capable call sites, plus any
     /// host/URL-looking string literals that appear inside its body.
     ///
@@ -238,13 +277,13 @@ public enum DisassemblyAnalyzer {
             pattern: #"^[_A-Za-z][A-Za-z0-9_\.\$]*:\s*$"#,
             options: [])
         let archRE = try? NSRegularExpression(
-            pattern: #"(?:file format|architecture)\s+\(?([A-Za-z0-9_\-]+)"#,
+            pattern: #"(?:file format|architecture)\s+\(?([A-Za-z0-9_.\-]+)"#,
             options: [])
         // Match a disassembly line. Two shapes:
         //   objdump --no-show-raw-insn:  "<addr>:\t<mnemonic> …"
         //   with raw bytes / otool:      "<addr>: <hex bytes>\t<mnemonic> …"
         let instrRE = try? NSRegularExpression(
-            pattern: #"^\s*[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2} )*[a-z]"#,
+            pattern: #"^\s*[0-9a-fA-F]+:?\s+(?:[0-9a-fA-F]{2} )*[a-z]"#,
             options: [])
         // Leading address on an instruction line: objdump's "100003abc:" or
         // otool's "0000000100003abc" (then a colon, tab, or space).

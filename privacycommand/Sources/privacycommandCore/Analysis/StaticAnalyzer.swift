@@ -505,21 +505,31 @@ public struct StaticAnalyzer {
         }
         let names = disassemblyTargets(slices)
         let targets: [String?] = names.isEmpty ? [nil] : names.map(Optional.some)
-        let deadline = ProcessInfo.processInfo.systemUptime + 20
-        var remainingOutputBytes = 4 * 1024 * 1024
         var primary = [DisassemblyAnalyzer.NetworkCallSite]()
         var extra = [String: [DisassemblyAnalyzer.NetworkCallSite]]()
         var limits = [String](), complete = [String]()
+        if slices.isEmpty {
+            limits.append("No verified architecture for code comparison")
+        } else if names.count < slices.count {
+            limits.append("Unsupported, unread or ambiguous architecture slices excluded from code comparison")
+        }
+        // The primary map drives scoring and keeps its full 4 MiB / 20 s pass.
+        // Reserve a separate 2 MiB / 8 s of tool output and runtime for the
+        // alternates together. Each gets a share even if a previous pass hit its cap.
+        let alternateCount = max(1, targets.count - 1)
         for (index, architecture) in targets.enumerated() {
-            let timeLeft = deadline - ProcessInfo.processInfo.systemUptime
-            guard timeLeft > 0, remainingOutputBytes > 0 else {
-                limits.append("Additional architecture coverage exhausted"); break
-            }
+            let bytes = index == 0 ? 4 * 1024 * 1024 : 2 * 1024 * 1024 / alternateCount
+            let timeout: TimeInterval = index == 0 ? 20 : 8 / Double(alternateCount)
             let output = DisassemblyAnalyzer.scanDisassembly(executable: executable, architecture: architecture,
-                maxBytes: remainingOutputBytes, timeout: timeLeft)
-            remainingOutputBytes -= output.text?.utf8.count ?? 0
+                maxBytes: bytes, timeout: timeout)
             let summary = output.text.map { DisassemblyAnalyzer.analyse(disassembly: $0, truncated: output.limit != nil) }
-            if let reason = output.limit ?? (summary.map { $0.totalLines > 200_000 } == true ? "Disassembly line limit" : nil) {
+            var reason = output.limit
+            if reason == nil, let summary {
+                if summary.totalLines > 200_000 { reason = "Disassembly line limit" }
+                else if summary.totalInstructions == 0 { reason = "No instructions recognized in disassembly" }
+                else if summary.totalFunctions == 0 { reason = "No named functions recognized in disassembly" }
+            }
+            if let reason {
                 limits.append([architecture, reason].compactMap { $0 }.joined(separator: " · "))
             } else if let architecture, summary != nil {
                 complete.append(architecture)
@@ -531,27 +541,18 @@ public struct StaticAnalyzer {
             }
             if index == 0 { primary = sites }
             else if let architecture { extra[architecture] = sites }
-            if output.limit != nil, index + 1 < targets.count {
-                limits.append("Additional architecture coverage skipped after a partial pass")
-                break
-            }
         }
         return (primary, nil, limits.isEmpty ? nil : limits.joined(separator: ", "), extra, complete)
     }
 
     static func disassemblyTargets(_ slices: [HostnameEvidence.Slice]) -> [String] {
-        let names = slices.filter { $0.headerRead == true }.compactMap { slice -> String? in
-            switch (slice.architecture, slice.cpuSubtype & 0x00ff_ffff) {
-            case ("arm64", 0): return "arm64"
-            case ("arm64", 2): return "arm64e"
-            case ("x86_64", 3): return "x86_64"
-            case ("x86_64", 8): return "x86_64h"
-            case ("i386", 3): return "i386"
-            default: return nil
-            }
+        let groups = Dictionary(grouping: slices) {
+            MachOInspector.DisassemblyArchitecture(cpu: $0.cpuType, subtype: $0.cpuSubtype)
         }
-        return ["arm64", "arm64e", "x86_64", "x86_64h", "i386"].filter { target in
-            names.filter { $0 == target }.count == 1
+        return MachOInspector.DisassemblyArchitecture.allCases.compactMap { target in
+            guard let candidates = groups[target], candidates.count == 1,
+                  candidates[0].headerRead == true else { return nil }
+            return target.rawValue
         }
     }
 

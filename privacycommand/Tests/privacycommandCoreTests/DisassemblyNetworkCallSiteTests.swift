@@ -6,6 +6,23 @@ import XCTest
 /// static-capability map that backs the timeline's call-site disclosure.
 final class DisassemblyNetworkCallSiteTests: XCTestCase {
 
+    func testSelectedHostnameReferencesInStrippedComponent() {
+        let rows = """
+        10001a64d:  leaq 0x297fc(%rip), %rdx ## Objc cfstring ref: @"Please visit https://updates.example.org/help"
+        10001a64d:  leaq 0x297fc(%rip), %rdx ## Objc cfstring ref: @"Please visit https://updates.example.org/help"
+        10001a66c:  add x0, x0, #0x20 ; literal pool for: "UPDATES.EXAMPLE.ORG"
+        10001a670:  leaq 0x297fc(%rip), %rdx ## literal pool for: "https://other.example.org/?next=updates.example.org"
+        10001a674:  leaq 0x297fc(%rip), %rdx ## literal pool for: "https://sub.updates.example.org/"
+        updates.example.org:
+        """
+        let refs = DisassemblyAnalyzer.references(to: "updates.example.org", in: rows)
+        XCTAssertEqual(refs.shown.map(\.address), [0x10001a64d, 0x10001a66c])
+        XCTAssertEqual(refs.shown.map(\.isURLAuthority), [true, false])
+        XCTAssertEqual(refs.shown.map(\.inLongerText), [true, false])
+        XCTAssertEqual(refs.shown.map(\.isObjectiveCString), [true, false])
+        XCTAssertEqual(refs.total, 2)
+    }
+
     /// A function that calls `getaddrinfo` + `connect` and references a host
     /// literal should be reported, with both symbols and the host hint, while
     /// a purely-computational neighbour is excluded.

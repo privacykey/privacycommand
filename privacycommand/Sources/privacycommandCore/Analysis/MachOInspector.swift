@@ -131,7 +131,7 @@ public enum MachOInspector {
 
     /// Coordinates from the prefix already read by the string scanner.
     /// A fat entry needs a readable, matching thin header before attribution.
-    static func evidenceSlices(in data: Data, fileSize: Int) -> [EvidenceSlice] {
+    static func evidenceSlices(in data: Data, fileSize: Int, readSignature: Bool = true) -> [EvidenceSlice] {
         guard data.count >= 4, fileSize >= data.count else { return [] }
         return data.withUnsafeBytes { bytes in
             func word(_ offset: Int) -> UInt32 {
@@ -150,9 +150,11 @@ public enum MachOInspector {
                     return Int(swap ? value.byteSwapped : value)
                 }
                 let cpu = UInt32(u32(start + 4))
-                let slice = HostnameEvidence.Slice(architecture: archName(cputype: Int32(bitPattern: cpu)),
-                                                   cpuType: cpu, cpuSubtype: UInt32(u32(start + 8)),
+                let subtype = UInt32(u32(start + 8))
+                let slice = HostnameEvidence.Slice(architecture: archName(cpu, subtype),
+                                                   cpuType: cpu, cpuSubtype: subtype,
                                                    offset: start, length: size, headerRead: true)
+                guard readSignature else { return EvidenceSlice(slice: slice, signatureRange: nil) }
                 var cursor = start + headerSize
                 let commandsSize = u32(start + 20)
                 guard commandsSize <= min(size, data.count - start) - headerSize else {
@@ -225,13 +227,11 @@ public enum MachOInspector {
                       size >= 28, size <= UInt64(fileSize) - start else { return nil }
                 let cpu = u32(entry)
                 let subtype = u32(entry + 4)
-                if start + 28 <= UInt64(data.count) {
-                    guard let candidate = thin(Int(start), Int(size)),
-                          candidate.slice.cpuType == cpu,
-                          candidate.slice.cpuSubtype == subtype else { return nil }
+                if start + 28 <= UInt64(data.count), let candidate = thin(Int(start), Int(size)),
+                   candidate.slice.cpuType == cpu, candidate.slice.cpuSubtype == subtype {
                     return candidate
                 }
-                let declared = HostnameEvidence.Slice(architecture: archName(cputype: Int32(bitPattern: cpu)),
+                let declared = HostnameEvidence.Slice(architecture: archName(cpu, subtype),
                                                       cpuType: cpu, cpuSubtype: subtype, offset: Int(start),
                                                       length: Int(size), headerRead: false)
                 return EvidenceSlice(slice: declared, signatureRange: nil)
@@ -272,22 +272,7 @@ public enum MachOInspector {
 
     public static func architectures(of url: URL) throws -> [String] {
         let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-        guard data.count >= 4 else { return [] }
-        let magic = data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
-        // Multi-arch fat binaries
-        if magic == fatMagic || magic == fatMagicSwapped || magic == fat64Magic || magic == fat64MagicSwapped {
-            return try parseFat(data: data, swapped: (magic == fatMagicSwapped || magic == fat64MagicSwapped),
-                                is64: (magic == fat64Magic || magic == fat64MagicSwapped))
-        }
-        // Thin Mach-O
-        if let arch = thinArch(magic: magic) {
-            // Thin file — read cputype from offset 4 (32-bit) or 4 (64-bit) — same offset
-            let cputype = data.withUnsafeBytes {
-                $0.baseAddress!.advanced(by: 4).loadUnaligned(as: Int32.self)
-            }
-            return [archName(cputype: arch.cputypeOverride ?? cputype)]
-        }
-        return []
+        return evidenceSlices(in: data, fileSize: data.count, readSignature: false).map { $0.slice.architecture }
     }
 
     // MARK: - Internals
@@ -301,37 +286,6 @@ public enum MachOInspector {
     private static let mh_cigam:    UInt32 = 0xCEFAEDFE
     private static let mh_magic_64: UInt32 = 0xFEEDFACF
     private static let mh_cigam_64: UInt32 = 0xCFFAEDFE
-
-    private struct ThinArch { let cputypeOverride: Int32? }
-
-    private static func thinArch(magic: UInt32) -> ThinArch? {
-        switch magic {
-        case mh_magic, mh_magic_64, mh_cigam, mh_cigam_64: return ThinArch(cputypeOverride: nil)
-        default: return nil
-        }
-    }
-
-    private static func parseFat(data: Data, swapped: Bool, is64: Bool) throws -> [String] {
-        var nfat: UInt32 = 0
-        data.withUnsafeBytes { rawBuffer in
-            nfat = rawBuffer.baseAddress!.advanced(by: 4).loadUnaligned(as: UInt32.self)
-        }
-        if swapped { nfat = nfat.byteSwapped }
-
-        var archs: [String] = []
-        let archSize = is64 ? 32 : 20
-        for i in 0..<Int(nfat) {
-            let off = 8 + i * archSize
-            guard data.count >= off + archSize else { break }
-            var cputype: Int32 = 0
-            data.withUnsafeBytes {
-                cputype = $0.baseAddress!.advanced(by: off).loadUnaligned(as: Int32.self)
-            }
-            if swapped { cputype = Int32(bitPattern: UInt32(bitPattern: cputype).byteSwapped) }
-            archs.append(archName(cputype: cputype))
-        }
-        return archs
-    }
 
     // MARK: - Load command parsing
 
@@ -606,7 +560,35 @@ public enum MachOInspector {
         return String(bytes: bytes, encoding: .utf8) ?? ""
     }
 
-    private static func archName(cputype: Int32) -> String {
+    /// These names also select a specific slice in Apple's objdump/otool. The high
+    /// byte of cpusubtype holds capability bits. Keep it in the evidence identity,
+    /// but use the base subtype for the tool selector.
+    enum DisassemblyArchitecture: String, CaseIterable {
+        case arm64, arm64e
+        case arm64X1 = "arm64.x1", arm64eX1 = "arm64e.x1"
+        case x86_64, x86_64h, i386
+
+        init?(cpu: UInt32, subtype: UInt32) {
+            switch (cpu, subtype & 0x00ff_ffff) {
+            case (0x0100_000c, 0): self = .arm64
+            case (0x0100_000c, 2): self = .arm64e
+            case (0x0100_000c, 3): self = .arm64X1
+            case (0x0100_000c, 12): self = .arm64eX1
+            case (0x0100_0007, 3): self = .x86_64
+            case (0x0100_0007, 8): self = .x86_64h
+            case (7, 3): self = .i386
+            default: return nil
+            }
+        }
+    }
+
+    static func archName(_ cpu: UInt32, _ subtype: UInt32) -> String {
+        DisassemblyArchitecture(cpu: cpu, subtype: subtype)?.rawValue ?? legacyArchName(cpu)
+    }
+
+    /// Family-only labels written by older hostname evidence reports.
+    static func legacyArchName(_ cpu: UInt32) -> String {
+        let cputype = Int32(bitPattern: cpu)
         // Subset of <mach/machine.h>
         let CPU_ARCH_ABI64: Int32 = 0x01000000
         let CPU_ARCH_ABI64_32: Int32 = 0x02000000

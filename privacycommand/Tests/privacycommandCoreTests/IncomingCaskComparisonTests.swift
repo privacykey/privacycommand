@@ -135,15 +135,93 @@ extension IncomingCaskComparisonTests {
         XCTAssertTrue(changed.changedSections.first?.modified.first?.display.contains("recorded outside metadata") == true)
     }
 
-    func testDesktopHostnameSectionsShareOneTwelveRowBudgetAndExpand() {
-        let items = (1...10).map(String.init)
-        let section = ReportDiff.DiffSection(title: "Hostname sources", added: items, removed: items,
-                                             modified: [.init(before: "a", after: "b", display: "a → b")])
-        let collapsed = section.hostnamePreview(expanded: false)
-        XCTAssertEqual(collapsed.added, items)
-        XCTAssertEqual(collapsed.removed, ["1", "2"])
-        XCTAssertEqual(collapsed.totalChanges, 12)
-        XCTAssertEqual(section.hostnamePreview(expanded: true), section)
+    func testHostnamePreviewRanksExplicitChangesAndIncludesBothDirections() throws {
+        let additions = (1...16).map { "new\($0).example.org" }.joined(separator: " ")
+        let removals = (1...16).map { "https://old\($0).example.org/" }.joined(separator: " ")
+        let before = evidence(["Old": removals])
+        let after = evidence(["Helpers": additions + " cdn.example.net", "Main": "https://cdn.example.net/"])
+        let diff = compare(before, after)
+        let section = try XCTUnwrap(diff.changedSections.first { $0.title == "Hostname sources" })
+        let preview = try XCTUnwrap(diff.hostnamePreview(for: section))
+        XCTAssertEqual(section.totalChanges, 34)
+        XCTAssertEqual(preview.count, 12)
+        XCTAssertTrue(preview.allSatisfy { $0.change.explicitAuthority == true })
+        let addition = try XCTUnwrap(preview.first)
+        XCTAssertEqual(addition.change.path, "Main")
+        XCTAssertEqual(addition.fileCount, 2)
+        XCTAssertEqual(preview.last?.change.kind, .removed)
+
+        let manyAdditions = compare(evidence(["Gone": "old.example.net"]), evidence(["Main": removals]))
+        let mixedSection = try XCTUnwrap(manyAdditions.changedSections.first { $0.title == "Hostname sources" })
+        let balanced = try XCTUnwrap(manyAdditions.hostnamePreview(for: mixedSection))
+        XCTAssertEqual(balanced.count, 12)
+        XCTAssertEqual(balanced.filter { $0.change.kind == .removed }.map(\.change.host), ["old.example.net"])
+    }
+
+    func testSummarySeparatesAuthoritiesBareCandidatesAndMetadata() throws {
+        let root = Fix.bundle().url
+        var index = HostnameEvidence()
+        var sample = HostnameSample()
+        let declaration = "<!DOCTYPE root SYSTEM \"https://mixed.example.org/root.dtd\">"
+        sample.collect(declaration, encoding: "Text", offset: 0,
+                       documentType: NSRange(location: 0, length: declaration.utf16.count))
+        sample.collect("mixed.example.org", encoding: "Text", offset: 100)
+        sample.collect("https://cdn.example.org/ cdn.example.org applinks:accounts.example.org", encoding: "Text")
+        sample.collect("https://metadata.example.org/", encoding: "Text",
+                       documentType: NSRange(location: 0, length: 29))
+        index.record(root.appendingPathComponent("Settings.xml"), in: root, executable: false, sample: sample)
+        let counts = index.findingCounts
+        XCTAssertEqual(counts.files, 1)
+        XCTAssertEqual(counts.explicit, 2)
+        XCTAssertEqual(counts.bare, 1)
+        XCTAssertEqual(counts.metadata, 1)
+        XCTAssertEqual(counts.unclassified, 0)
+        XCTAssertEqual(index.rankedOccurrences.map(\.match.evidenceKind), [.explicit, .explicit, .bare, .metadata])
+
+        var mixed = try XCTUnwrap(sample.hits["mixed.example.org"])
+        XCTAssertEqual(mixed.explicitAuthority, false)
+        XCTAssertTrue(mixed.locationSummary.contains("URL authority in metadata only"))
+        XCTAssertTrue(mixed.locationSummary.contains("Recorded location · Text at byte"))
+        XCTAssertEqual(mixed.region, "XML document type")
+        mixed.nonMetadataAuthority = nil
+        XCTAssertEqual(mixed.evidenceKind, .unclassified)
+        XCTAssertNil(mixed.explicitAuthority)
+    }
+
+    func testFileRemovalReportsRetainedHostsAndLaterCoverage() throws {
+        let host = "updates.example.com"
+        let before = evidence(["Main": host, "Helper": host, "Notes": host])
+        let after = evidence(["Main": "", "Helper": host + " " + host, "Notes": host])
+        func lost(_ later: HostnameEvidence?) throws -> ReportDiff.HostnameChange {
+            try XCTUnwrap(compare(before, later).hostnameChanges.first { $0.path == "Main" })
+        }
+        let removal = try lost(after)
+        XCTAssertEqual(removal.kind, .removed)
+        XCTAssertEqual(removal.laterOtherFileCount, 2)
+        XCTAssertEqual(removal.laterScanComplete, true)
+        XCTAssertTrue(removal.display.contains("still recorded in 2 other files"))
+        let data = try JSONEncoder().encode(removal)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(json["laterOtherFileCount"] as? Int, 2)
+        XCTAssertEqual(json["laterScanComplete"] as? Bool, true)
+
+        let partial = try lost(evidence(["Main": "", "Helper": host], limit: "Resource count limit"))
+        XCTAssertEqual(partial.kind, .removed)
+        XCTAssertEqual(partial.laterOtherFileCount, 1)
+        XCTAssertEqual(partial.laterScanComplete, false)
+        XCTAssertTrue(partial.display.contains("still recorded in 1 other file in the partial later scan"))
+        let incompleteFile = try lost(evidence(["Helper": host], limit: "Executable count limit"))
+        XCTAssertEqual(incompleteFile.kind, .earlierOnly)
+        XCTAssertTrue(incompleteFile.display.contains("still recorded in 1 other file"))
+        XCTAssertFalse(incompleteFile.display.contains("removed"))
+
+        let emptyPartial = try lost(evidence(["Main": ""], limit: "Resource count limit"))
+        XCTAssertEqual(emptyPartial.laterOtherFileCount, 0)
+        XCTAssertTrue(emptyPartial.display.contains("no other match recorded in the partial later scan"))
+        XCTAssertTrue(try lost(evidence(["Main": ""])).display.contains("no match in other scanned files"))
+        let unavailable = try lost(nil)
+        XCTAssertNil(unavailable.laterOtherFileCount)
+        XCTAssertNil(unavailable.laterScanComplete)
     }
 
     func testCompletedEmptySliceCanGainOrLoseItsFirstNetworkingFunction() throws {
@@ -181,7 +259,8 @@ extension IncomingCaskComparisonTests {
 
     func testDisassemblyTargetsPreserveCPUSubtypeAndSkipAmbiguousSlices() {
         func slice(_ arch: String, _ subtype: UInt32) -> HostnameEvidence.Slice {
-            .init(architecture: arch, cpuType: 0, cpuSubtype: subtype, offset: 0, length: 1024, headerRead: true)
+            .init(architecture: arch, cpuType: arch == "x86_64" ? 0x01000007 : 0x0100000c,
+                  cpuSubtype: subtype, offset: 0, length: 1024, headerRead: true)
         }
         let arm = slice("arm64", 0), armE = slice("arm64", 0x80000002), intel = slice("x86_64", 8)
         XCTAssertEqual(StaticAnalyzer.disassemblyTargets([intel, armE, arm]), ["arm64", "arm64e", "x86_64h"])

@@ -36,6 +36,8 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
         public var associatedDomain: Bool? = nil
         public var inURL: Bool? = nil
         public var bare: Bool? = nil
+        /// Whether a URL authority or associated-domain entry occurred outside signing/document metadata.
+        public var nonMetadataAuthority: Bool? = nil
         var sliceIndex: Int? = nil
     }
 
@@ -83,7 +85,8 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
             guard let slice else { return snapshot }
             let bytes = try Data(contentsOf: snapshot.url, options: .mappedIfSafe)
             guard slice.headerRead == true,
-                  MachOInspector.evidenceSlices(in: bytes, fileSize: bytes.count).contains(where: { $0.slice == slice })
+                  MachOInspector.evidenceSlices(in: bytes, fileSize: bytes.count, readSignature: false)
+                      .contains(where: { $0.slice == slice })
             else { throw VerificationError.unverified }
             if slice.offset == 0 && slice.length == bytes.count { return snapshot }
             let thinBytes = bytes[slice.offset..<(slice.offset + slice.length)]
@@ -143,7 +146,7 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
 
     public static let currentVersion = 1
     /// Extraction and retention rules used to compare saved scans.
-    public internal(set) var scannerRevision: Int? = 5
+    public internal(set) var scannerRevision: Int? = 6
     public private(set) var resourceExtensions: [String]? = EmbeddedResourceScanner.supportedExtensions.sorted()
     public let version: Int
     public internal(set) var artifactSHA256: String? = nil
@@ -163,16 +166,42 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
         public var id: String { file.path + "\0" + match.host }
     }
 
+    /// Each retained hostname/file pair contributes once, using its strongest evidence outside metadata.
+    public struct FindingCounts: Sendable {
+        public fileprivate(set) var explicit = 0, bare = 0, metadata = 0, unclassified = 0, files = 0
+        public var total: Int { explicit + bare + metadata + unclassified }
+
+        public var breakdown: String {
+            let counts = "\(explicit) explicit URL or associated-domain matches · \(bare) bare candidates · \(metadata) signing/document metadata"
+            return unclassified == 0 ? counts : counts + " · \(unclassified) unclassified in saved report"
+        }
+    }
+
+    public var findingCounts: FindingCounts {
+        var counts = FindingCounts()
+        for file in files where !file.matches.isEmpty {
+            counts.files += 1
+            for match in file.matches {
+                switch match.evidenceKind {
+                case .explicit: counts.explicit += 1
+                case .bare: counts.bare += 1
+                case .metadata: counts.metadata += 1
+                case .unclassified: counts.unclassified += 1
+                }
+            }
+        }
+        return counts
+    }
+
     /// Use the same evidence ordering in the CLI and the desktop file browser.
     public var rankedOccurrences: [Occurrence] {
         var rows: [Occurrence] = []
         for file in files {
             rows.append(contentsOf: file.matches.map { Occurrence(file: file, match: $0) })
         }
-        func priority(_ row: Occurrence) -> (Int, Int, Int, String, String) {
-            let authority = row.match.inURL == true || row.match.associatedDomain == true
-            return (row.match.metadataOnly == true ? 1 : 0, authority ? 0 : 1,
-                    row.file.path == mainExecutablePath ? 0 : 1, row.match.host, row.file.path)
+        func priority(_ row: Occurrence) -> (Int, Int, String, String) {
+            (row.match.evidenceKind.rawValue, row.file.path == mainExecutablePath ? 0 : 1,
+             row.match.host, row.file.path)
         }
         return rows.sorted { priority($0) < priority($1) }
     }
@@ -261,6 +290,22 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
                           bytesRead: file.bytesRead, sha256: file.sha256, matches: matches,
                           limits: fileLimits, component: file.component, coverage: file.coverage,
                           slices: file.slices, fullSHA256: file.fullSHA256))
+    }
+}
+
+extension HostnameEvidence.Slice {
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let cpu = try fields.decode(UInt32.self, forKey: .cpuType)
+        let subtype = try fields.decode(UInt32.self, forKey: .cpuSubtype)
+        let label = try fields.decode(String.self, forKey: .architecture)
+        // Old scans used one family label for several subtypes. Upgrade only
+        // that label so snapshot verification still checks the entire identity.
+        let name = label == MachOInspector.legacyArchName(cpu) ? MachOInspector.archName(cpu, subtype) : label
+        self.init(architecture: name, cpuType: cpu, cpuSubtype: subtype,
+                  offset: try fields.decode(Int.self, forKey: .offset),
+                  length: try fields.decode(Int.self, forKey: .length),
+                  headerRead: try fields.decodeIfPresent(Bool.self, forKey: .headerRead))
     }
 }
 
@@ -498,6 +543,7 @@ struct HostnameSample: Hashable, Sendable {
                 else if association { existing.associatedDomain = true }
                 else { existing.bare = true }
                 existing.metadataOnly = existing.metadataOnly == true && metadata
+                if !metadata && (isURL || association) { existing.nonMetadataAuthority = true }
                 if let arch = slice?.architecture, existing.slice?.architecture != arch,
                    !(existing.otherArchitectures ?? []).contains(arch) {
                     existing.otherArchitectures = ((existing.otherArchitectures ?? []) + [arch]).sorted()
@@ -506,7 +552,8 @@ struct HostnameSample: Hashable, Sendable {
             } else {
                 hits[host] = .init(host: host, encoding: encoding, offset: location, plistKey: plistKey,
                                   count: 1, slice: slice, region: region, byteLength: location == nil ? nil : length,
-                                  metadataOnly: metadata, associatedDomain: association, inURL: isURL, bare: !isURL && !association)
+                                  metadataOnly: metadata, associatedDomain: association, inURL: isURL, bare: !isURL && !association,
+                                  nonMetadataAuthority: !metadata && (isURL || association))
             }
         }
     }
@@ -514,22 +561,61 @@ struct HostnameSample: Hashable, Sendable {
 
 /// Keep human-readable coordinates consistent in the desktop view, copied rows and exports.
 public extension HostnameEvidence.Match {
+    enum EvidenceKind: Int, Sendable {
+        case explicit, bare, unclassified, metadata
+
+        public var label: String {
+            switch self {
+            case .explicit: "Explicit URL or associated domain"
+            case .bare: "Bare hostname candidate"
+            case .unclassified: "Unclassified in saved report"
+            case .metadata: "Signing/document metadata"
+            }
+        }
+    }
+
+    var evidenceKind: EvidenceKind {
+        if metadataOnly == true { return .metadata }
+        if let nonMetadataAuthority {
+            if nonMetadataAuthority { return .explicit }
+            return bare == true ? .bare : .unclassified
+        }
+        // Older indexes merged the detection forms and metadata flags independently.
+        // Where both forms occur, the only URL might be in the signature or document type.
+        guard metadataOnly == false else { return .unclassified }
+        if inURL == true || associatedDomain == true { return bare == false ? .explicit : .unclassified }
+        return bare == true ? .bare : .unclassified
+    }
+
+    var explicitAuthority: Bool? {
+        switch evidenceKind {
+        case .explicit: true
+        case .bare: false
+        case .metadata: inURL.map { $0 || associatedDomain == true }
+        case .unclassified: nil
+        }
+    }
+
     var locationSummary: String {
-        var parts = [encoding]
-        if associatedDomain == true { parts.append("associated-domain entry") }
-        if inURL == true { parts.append("URL authority") }
+        var parts = [String]()
+        let metadataQualifier = nonMetadataAuthority == false && metadataOnly != true ? " in metadata only" : ""
+        if associatedDomain == true { parts.append("associated-domain entry" + metadataQualifier) }
+        if inURL == true { parts.append("URL authority" + metadataQualifier) }
         if bare == true { parts.append("bare hostname candidate") }
-        if let offset { parts.append("first at byte \(offset)") }
-        else if let plistKey { parts.append("key \(plistKey)") }
-        else { parts.append("original byte location unavailable") }
+        parts.append(count == 1 ? "1 occurrence" : "\(count) occurrences")
+        // Detection forms apply to the whole file. The coordinate and region describe one occurrence.
+        var location = "Recorded location · " + encoding
+        if let offset { location += " at byte \(offset)" }
+        else if let plistKey { location += " at key \(plistKey)" }
+        else { location += " · original byte location unavailable" }
+        parts.append(location)
         if let slice { parts.append(slice.architecture) }
-        if let otherArchitectures { parts.append("also found in " + otherArchitectures.joined(separator: ", ")) }
         if let region { parts.append(region) }
         if metadataOnly == false, region == "CMS signature" || region == "XML document type" {
             parts.append("also found outside metadata")
         }
+        if let otherArchitectures { parts.append("also found in " + otherArchitectures.joined(separator: ", ")) }
         if encoding.hasPrefix("Decoded") { parts.append("no direct literal reference") }
-        parts.append(count == 1 ? "1 occurrence" : "\(count) occurrences")
         return parts.joined(separator: " · ")
     }
 }

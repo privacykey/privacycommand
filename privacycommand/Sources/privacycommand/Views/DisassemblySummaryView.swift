@@ -47,7 +47,7 @@ struct DisassemblySummaryView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(minWidth: 820, minHeight: 600)
-        .task { await runner.run(on: executableURL) }
+        .task { await runner.run(on: executableURL, hostname: selectedHostname) }
         .task { ghidraAvailable = GhidraDecompiler.isAvailable() }
         .sheet(item: $decompileTarget) { target in
             GhidraDecompileSheet(binary: executableURL,
@@ -339,7 +339,7 @@ struct DisassemblySummaryView: View {
                         Text("Running objdump / otool in the background…")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                case .ready(let summary, let tool, let limits):
+                case .ready(let summary, let tool, let limits, let references):
                     HStack(spacing: 16) {
                         statBox(value: "\(summary.totalInstructions)", label: "instructions")
                         statBox(value: "\(summary.totalFunctions)", label: "functions")
@@ -348,6 +348,21 @@ struct DisassemblySummaryView: View {
                     }
                     Text(([tool] + limits).joined(separator: " · "))
                         .font(.caption2).foregroundStyle(.tertiary)
+                    if let references, let host = selectedHostname, references.total > 0 {
+                        Text("Instructions referencing a string containing \(host)").font(.subheadline.bold())
+                        ForEach(references.shown, id: \.address) { ref in
+                            let kind = ref.isObjectiveCString ? "Objective-C string" : "literal pool string"
+                            let form = ref.isURLAuthority ? "URL authority" : "hostname"
+                            Text("0x" + String(ref.address, radix: 16) + " · " + kind + " · " + form
+                                 + (ref.inLongerText ? " in longer text" : ""))
+                                .font(.caption.monospaced()).textSelection(.enabled)
+                        }
+                        if references.total > references.shown.count {
+                            Text("Showing \(references.shown.count) of \(references.total) annotated instructions.")
+                        }
+                        Text("These addresses refer to strings in the selected slice. Network use requires separate evidence.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     networkCallSitesCard(summary)
                     literalsCard(summary)
                 case .unavailable(let why):
@@ -489,7 +504,7 @@ final class ForensicSummaryRunner: ObservableObject {
     enum Disassembly: Equatable {
         case idle
         case running
-        case ready(DisassemblyAnalyzer.Summary, tool: String, limits: [String])
+        case ready(DisassemblyAnalyzer.Summary, tool: String, limits: [String], references: DisassemblyAnalyzer.HostnameReferences?)
         case unavailable(String)
     }
 
@@ -500,7 +515,7 @@ final class ForensicSummaryRunner: ObservableObject {
     /// not depend on this — only the optional enrichment does.
     private let maxOutputBytes = 4 * 1024 * 1024
 
-    func run(on executable: URL) async {
+    func run(on executable: URL, hostname: String? = nil) async {
         phase = .running
         // Primary: structured capability report. Off the main actor because
         // it mmaps + scans the whole binary.
@@ -517,11 +532,15 @@ final class ForensicSummaryRunner: ObservableObject {
         }
         do {
             let raw = try await Self.runDisassembler(tool: tool, target: executable, maxBytes: maxOutputBytes)
-            let summary = DisassemblyAnalyzer.analyse(disassembly: raw.text)
-            if summary.totalInstructions == 0 && summary.externalCalls.isEmpty {
+            let (summary, refs) = await Task.detached(priority: .userInitiated) {
+                let summary = DisassemblyAnalyzer.analyse(disassembly: raw.text, truncated: !raw.limits.isEmpty)
+                let refs = hostname.map { DisassemblyAnalyzer.references(to: $0, in: raw.text) }
+                return (summary, refs)
+            }.value
+            if summary.totalInstructions == 0 && summary.externalCalls.isEmpty && (refs?.total ?? 0) == 0 {
                 disassembly = .unavailable("The disassembler ran but produced no analysable instructions (the binary may be encrypted or in a format the tool doesn't decode). The capability summary above is derived from the import table and is unaffected.")
             } else {
-                disassembly = .ready(summary, tool: tool.label, limits: raw.limits)
+                disassembly = .ready(summary, tool: tool.label, limits: raw.limits, references: refs)
             }
         } catch {
             disassembly = .unavailable("Instruction-level disassembly is unavailable: \(error.localizedDescription) The capability summary above doesn't depend on it.")

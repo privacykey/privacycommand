@@ -677,6 +677,9 @@ struct HostnameEvidenceView: View {
         Text([report.bundle.bundleID ?? report.bundle.url.lastPathComponent,
               report.bundle.bundleVersion.map { "v\($0)" }, report.bundle.buildNumber.map { "build \($0)" }].compactMap { $0 }.joined(separator: " · "))
             .font(.caption).foregroundStyle(.secondary)
+        let counts = evidence.findingCounts
+        Text("\(counts.total) host/file matches in \(counts.files) files · " + counts.breakdown)
+            .font(.caption).foregroundStyle(.secondary)
         TextField("Find a hostname or file", text: $query)
             .textFieldStyle(.roundedBorder)
         if occurrences.isEmpty {
@@ -703,7 +706,7 @@ struct HostnameEvidenceView: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(match.host).font(.callout.monospaced().bold())
-                    Text("Found in file").font(.caption).foregroundStyle(.secondary)
+                    Text(match.evidenceKind.label).font(.caption).foregroundStyle(.secondary)
                 }
                 Text(file.sourceLabel).font(.caption.monospaced()).textSelection(.enabled)
                 Text(match.locationSummary).font(.caption).foregroundStyle(.secondary)
@@ -733,7 +736,7 @@ struct HostnameEvidenceView: View {
             }
             Button {
                 let scope = [report.bundle.bundleID, report.bundle.bundleVersion, report.bundle.buildNumber.map { "build \($0)" }].compactMap { $0 }.joined(separator: " ")
-                let row = ["Found in file", scope, match.host, file.sourceLabel, match.locationSummary,
+                let row = ["Found in file", scope, match.host, match.evidenceKind.label, file.sourceLabel, match.locationSummary,
                            file.coverageSummary, report.hostnameEvidence?.artifactSHA256.map { "Artifact SHA-256 \($0)" },
                            file.identitySummary]
                     .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")

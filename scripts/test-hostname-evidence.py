@@ -26,6 +26,8 @@ def make_app(parent, version, config):
 def check(binary, root):
     old = make_app(root / "before", 1, "https://stable.example.net, wss://socket.example.org/?to=old.example.net")
     new = make_app(root / "after", 2, "https://stable.example.net wss://socket.example.org/?to=new.example.net new-api.example.org")
+    for app in (old, new):
+        (app / "Contents/Resources/Retained.txt").write_text("arm.example.org")
     # The incoming Intel slice is byte-for-byte identical to the one in the installed universal app.
     source = root / "fixture.c"
     source.write_text('#include <netdb.h>\nint main(void) { struct addrinfo *a = 0; return getaddrinfo(HOST, "443", 0, &a); }')
@@ -39,7 +41,7 @@ def check(binary, root):
     brew.parent.mkdir()
     brew.write_text("""#!/bin/sh
 case "$1" in
-  outdated) echo '{"casks":[{"name":"fixture","installed_versions":["1"],"current_version":"2"}]}' ;;
+  outdated) echo "$FIXTURE_OUTDATED" ;;
   info) echo "$FIXTURE_CASK_INFO" ;;
   --cache) echo "$FIXTURE_ARCHIVE" ;;
   fetch) exit 0 ;;
@@ -49,7 +51,8 @@ esac
     brew.chmod(0o700)
     declared = hashlib.sha256(archive.read_bytes()).hexdigest()
     inventory = {"casks": [{"token": "fixture", "sha256": declared, "artifacts": [{"app": ["Example.app"], "target": str(old)}]}]}
-    env = dict(os.environ, HOMEBREW_PREFIX=str(root), FIXTURE_ARCHIVE=str(archive),
+    outdated = {"name": "fixture", "installed_versions": ["1"], "current_version": "2"}
+    env = dict(os.environ, HOMEBREW_PREFIX=str(root), FIXTURE_OUTDATED=json.dumps({"casks": [outdated]}), FIXTURE_ARCHIVE=str(archive),
                FIXTURE_CASK_INFO=json.dumps(inventory))
     def run(*args):
         return subprocess.check_output([binary, *args], env=env, text=True)
@@ -59,6 +62,25 @@ esac
     hints = {h["architecture"]: h["nearbyHostnames"] for h in installed["nearbyCodeHints"] if h["function"] == "_main"}
     assert hints == {"arm64": ["arm.example.org"], "x86_64": ["intel.example.org"]}, hints
     fetched = json.loads(run("preview", "--fetch", "--json"))[0]["fetched"]
+    # Compare real CLI batching against the same bytes submitted as a single upgrade.
+    # Each cask has its own installed bundle but shares the same immutable archive.
+    siblings = ["peer-a", "peer-b", "peer-c"]
+    batch = list(inventory["casks"])
+    for token in siblings:
+        copy = root / token / old.name
+        shutil.copytree(old, copy)
+        batch.append({"token": token, "sha256": declared, "artifacts": [{"app": [old.name], "target": str(copy)}]})
+    env["FIXTURE_OUTDATED"] = json.dumps({"casks": [outdated, *(dict(outdated, name=token) for token in siblings)]})
+    env["FIXTURE_CASK_INFO"] = json.dumps({"casks": batch})
+    together = json.loads(run("preview", "--fetch", "--json"))
+    assert {record["token"] for record in together} == {"fixture", *siblings}
+    for record in together:
+        other = record["fetched"]
+        assert other["status"] == "analyzed", other.get("reason")
+        for key in ("hostnameChanges", "installedHostnameEvidence", "incomingHostnameEvidence"):
+            assert fetched[key] == other[key], (record["token"], key)
+    env["FIXTURE_OUTDATED"] = json.dumps({"casks": [outdated]})
+    env["FIXTURE_CASK_INFO"] = json.dumps(inventory)
     assert fetched["status"] == "analyzed", fetched.get("reason")
     assert fetched["incomingArtifactSHA256"] == declared and fetched["matchesDeclaredSHA256"] is True
     assert fetched["installedMainExecutableSHA256"] == hashlib.sha256((old / "Contents/MacOS/Example").read_bytes()).hexdigest()
@@ -71,7 +93,9 @@ esac
     assert len(changes["added"]) == 1 and "new-api.example.org" in changes["added"][0], changes
     assert all("Contents/Resources/Settings.txt" not in row for row in changes["removed"] + changes["modified"]), changes
     records = fetched["hostnameChanges"]
-    assert any(r["kind"] == "removed" and r["host"] == "arm.example.org" and r["path"] == "Contents/MacOS/Example" for r in records), records
+    removal = next(r for r in records if r["kind"] == "removed" and r["host"] == "arm.example.org")
+    assert removal["path"] == "Contents/MacOS/Example" and removal["laterOtherFileCount"] == 1 and removal["laterScanComplete"]
+    assert "still recorded in 1 other file" in removal["display"]
     assert any(r["kind"] == "newHostname" and r["host"] == "new-api.example.org" and r["path"] == "Contents/Resources/Settings.txt" for r in records)
     assert "new.example.net" not in json.dumps(fetched["incomingHostnameEvidence"])
     human = run("preview", "--fetch", "--no-color")
@@ -93,9 +117,11 @@ esac
     human = run("preview", "--fetch", "--no-color")
     assert "no declared checksum" in human
     assert human.count("Hostname sources:") == 12 and "file changes" in human, human
+    assert "still recorded in 1 other file in the partial later scan" in human, human
     assert "ASAR archives outside scan scope" in human and "menu.video" not in human
     verbose = run("audit", new, "--verbose")
     assert "Hostnames" in verbose and "ASAR archives outside scan scope" in verbose
+    assert "explicit URL or associated-domain" in verbose and "bare candidates" in verbose and "signing/document metadata" in verbose
     assert verbose.count("  Found in file · ") == 40 and "Use --json for the full index" in verbose
     locations = [line for line in verbose.splitlines() if "Found in file ·" in line]
     assert all("URL authority" in line for line in locations), locations

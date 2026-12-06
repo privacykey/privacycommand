@@ -120,7 +120,7 @@ struct CompareView: View {
                         emptyState
                     } else {
                         ForEach(sections) { section in
-                            sectionView(section, rightName: diff.right.displayName)
+                            sectionView(section, diff: diff)
                         }
                     }
                 }
@@ -215,8 +215,8 @@ struct CompareView: View {
         }
     }
 
-    private func sectionView(_ s: ReportDiff.DiffSection, rightName: String) -> some View {
-        let preview = s.hostnamePreview(expanded: expandedSections.contains(s.title))
+    private func sectionView(_ s: ReportDiff.DiffSection, diff: ReportDiff) -> some View {
+        let rightName = diff.right.displayName
         return GroupBox(label: HStack(spacing: 8) {
             Text(s.title)
             Spacer()
@@ -236,13 +236,15 @@ struct CompareView: View {
             VStack(alignment: .leading, spacing: 6) {
                 if s.isEmpty {
                     Text("No changes").font(.callout).foregroundStyle(.secondary)
-                } else {
-                    diffList("Added in \(rightName)", items: preview.added, color: .green, symbol: "plus")
-                    diffList("Removed in \(rightName)", items: preview.removed, color: .red, symbol: "minus")
-                    modifiedList(s.modifiedLabel, changes: preview.modified)
-                    if preview.totalChanges < s.totalChanges {
+                } else if !expandedSections.contains(s.title), let rows = diff.hostnamePreview(for: s) {
+                    HostnameChangePreview(rows: rows)
+                    if rows.count < s.totalChanges {
                         Button("Show all \(s.totalChanges) changes") { expandedSections.insert(s.title) }
                     }
+                } else {
+                    diffList("Added in \(rightName)", items: s.added, color: .green, symbol: "plus")
+                    diffList("Removed in \(rightName)", items: s.removed, color: .red, symbol: "minus")
+                    modifiedList(s.modifiedLabel, changes: s.modified)
                 }
             }
             .padding(8)
@@ -364,5 +366,29 @@ struct CompareView: View {
         if d < -5 { return .green }
         if d < 0  { return .green.opacity(0.6) }
         return .secondary
+    }
+}
+
+/// Desktop previews and the CLI show the same representative file changes.
+struct HostnameChangePreview: View {
+    let rows: [ReportDiff.HostnamePreviewRow]
+
+    var body: some View {
+        ForEach(rows) { row in
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Group {
+                    switch row.change.kind {
+                    case .newHostname, .newInFile, .knownInNewFile:
+                        Image(systemName: "plus").foregroundStyle(.green)
+                    case .removed:
+                        Image(systemName: "minus").foregroundStyle(.red)
+                    default:
+                        Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.orange)
+                    }
+                }
+                .font(.caption2).accessibilityHidden(true)
+                Text(row.display).font(.callout).textSelection(.enabled)
+            }
+        }
     }
 }

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Hostname summaries distinguish explicit authorities, bare candidates and signing or document metadata. A removal shows how many other later files retain that host. In the desktop inspector, a selected hostname can reveal instruction references to its string even when no function names are available.
+- Upgrade previews scan the same hostname bytes when an app is checked alone or alongside other casks. The report lists files that exceed the scan budget.
+
 - CLI audits show how many files contain hostname strings. Use `audit --verbose` for locations or `audit --json` for the index. Upgrade previews show a short list of hostname changes. Their JSON includes both file indexes, the installed executable digest when available, and the digest of the incoming archive. Previews verify the archive against Homebrew’s checksum when the cask declares one.
 
 - Upgrade previews identify the executable or resource that introduced a hostname string, including a known hostname appearing in another file. Associated domains appear by name. The structured `hostnameChanges` rows distinguish removals, changes in how a hostname appears, and incomplete coverage. JavaScript and ASAR omissions are listed in scan coverage.

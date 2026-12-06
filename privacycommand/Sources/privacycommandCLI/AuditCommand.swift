@@ -29,7 +29,7 @@ enum AuditCommand {
       --warnings        only the findings section
       --json            machine-readable JSON
       --verbose         include info-level findings, their evidence, and the
-                        full component and hostname location lists
+                        component details and up to 40 hostname locations
 
     options:
       -x, --exact       exact app-name match (no substring search)
@@ -229,10 +229,10 @@ enum AuditCommand {
         }
 
         if let evidence = r.hostnameEvidence {
-            let sources = evidence.files.filter { !$0.matches.isEmpty }
-            let total = sources.reduce(0) { $0 + $1.matches.count }
-            field("Hostnames", "\(total) host/file matches in \(sources.count) files"
+            let counts = evidence.findingCounts
+            field("Hostnames", "\(counts.total) host/file matches in \(counts.files) files"
                   + (evidence.complete ? "" : " · partial scan") + (verbose ? "" : " · --verbose for locations"))
+            print("  " + counts.breakdown)
             if verbose {
                 print("  " + evidence.scopeSummary)
                 let reasons = Set(evidence.limits + evidence.files.flatMap(\.limits)).sorted()
@@ -240,13 +240,18 @@ enum AuditCommand {
                 let rows = evidence.rankedOccurrences
                 let locations = Dictionary(grouping: rows, by: { $0.match.host })
                 var shown = Set<String>()
+                var lastKind: HostnameEvidence.Match.EvidenceKind?
                 for row in rows where shown.count < 40 {
                     guard shown.insert(row.match.host).inserted else { continue }
+                    if row.match.evidenceKind != lastKind {
+                        lastKind = row.match.evidenceKind
+                        print("  " + ansi.paint(row.match.evidenceKind.label, .bold))
+                    }
                     let count = locations[row.match.host]?.count ?? 1
                     let others = count > 1 ? " · \(count) files" : ""
                     print("  Found in file · \(row.match.host) · \(row.file.sourceLabel) · \(row.match.locationSummary)" + others)
                 }
-                if total > shown.count { print("  \(total - shown.count) additional locations. Use --json for the full index.") }
+                if counts.total > shown.count { print("  \(counts.total - shown.count) additional locations. Use --json for the full index.") }
             }
         }
 

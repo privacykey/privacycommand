@@ -822,27 +822,10 @@ enum PreviewCommand {
                     }
                     if sec.title == "Hostname sources" {
                         let records = d.diff.hostnameChanges.filter { !$0.metadataOnly }
-                        let priority: [ReportDiff.HostnameChange.Kind] = [.newHostname, .newInFile, .authorityChanged, .regionChanged,
-                            .knownInNewFile, .removed, .possibleMove, .laterOnly, .earlierOnly]
-                        let ordered = records.sorted {
-                            func rank(_ row: ReportDiff.HostnameChange) -> (Int, Int, Int, String, String) {
-                                let partial = row.kind == .laterOnly || row.kind == .earlierOnly
-                                let group = partial ? 2 : (row.kind == .removed ? 1 : 0)
-                                return (group, row.explicitAuthority == true ? 0 : 1,
-                                        priority.firstIndex(of: row.kind) ?? priority.count, row.host, row.path)
-                            }
-                            return rank($0) < rank($1)
-                        }
-                        let grouped = Dictionary(grouping: ordered, by: { $0.kind.rawValue + ":" + $0.host })
-                        var seen = Set<String>()
-                        for row in ordered where seen.count < 12 {
-                            let key = row.kind.rawValue + ":" + row.host
-                            guard seen.insert(key).inserted else { continue }
-                            let count = grouped[key]?.count ?? 1
-                            print("      Hostname sources: " + row.display + (count > 1 ? " · \(count) files" : ""))
-                        }
-                        let partial = records.filter { $0.kind == .laterOnly || $0.kind == .earlierOnly }.count
-                        if records.count > seen.count || partial > 0 {
+                        let rows = d.diff.hostnamePreview(for: sec) ?? []
+                        for row in rows { print("      Hostname sources: " + row.display) }
+                        let partial = records.filter(\.inconclusive).count
+                        if records.count > rows.count || partial > 0 {
                             print("      \(records.count) file changes · \(partial) inconclusive. Use --json for every row and file location.")
                         }
                         continue

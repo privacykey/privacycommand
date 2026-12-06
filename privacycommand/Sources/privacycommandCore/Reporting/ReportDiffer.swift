@@ -20,7 +20,63 @@ public struct ReportDiff: Hashable, Sendable {
         public let kind: Kind
         public let metadataOnly: Bool
         public var explicitAuthority: Bool? = nil
+        /// Distinct later bundle paths retaining this hostname outside the earlier path.
+        /// Absent when the later index is unavailable or this row is not an earlier-file loss.
+        public var laterOtherFileCount: Int? = nil
+        /// A partial later scan makes laterOtherFileCount a lower bound.
+        public var laterScanComplete: Bool? = nil
         public let display: String
+
+        private var kindPriority: Int {
+            switch kind {
+            case .newHostname: 0
+            case .newInFile: 1
+            case .authorityChanged: 2
+            case .regionChanged: 3
+            case .knownInNewFile: 4
+            case .removed: 5
+            case .possibleMove: 6
+            case .laterOnly: 7
+            case .earlierOnly: 8
+            }
+        }
+        fileprivate var isAddition: Bool { kind == .newHostname || kind == .newInFile || kind == .knownInNewFile }
+        public var inconclusive: Bool { kind == .earlierOnly || kind == .laterOnly }
+        fileprivate var previewRank: (Int, Int, Int, String, String) {
+            (explicitAuthority == true || kind == .authorityChanged ? 0 : 1, inconclusive ? 1 : 0,
+             kindPriority, host, path)
+        }
+    }
+
+    public struct HostnamePreviewRow: Identifiable, Sendable {
+        public var id: String { change.kind.rawValue + ":" + change.host }
+        public let change: HostnameChange
+        public let fileCount: Int
+        public var display: String {
+            change.display + (fileCount > 1 ? " · same change in \(fileCount) files" : "")
+        }
+    }
+
+    /// One representative path per change kind and hostname. Prefer explicit authorities,
+    /// and keep a confirmed addition and removal visible whenever the comparison has both.
+    public func hostnamePreview(for section: DiffSection) -> [HostnamePreviewRow]? {
+        guard ["Hostname sources", "Signing and document metadata"].contains(section.title) else { return nil }
+        let metadata = section.title == "Signing and document metadata"
+        let changes = hostnameChanges.filter { $0.metadataOnly == metadata }
+        let groups = Dictionary(grouping: changes) { $0.kind.rawValue + ":" + $0.host }
+        let ordered = groups.values.compactMap { group -> HostnamePreviewRow? in
+            guard let first = group.min(by: { $0.previewRank < $1.previewRank }) else { return nil }
+            return HostnamePreviewRow(change: first, fileCount: Set(group.map(\.path)).count)
+        }.sorted { $0.change.previewRank < $1.change.previewRank }
+        let limit = 12
+        guard ordered.count > limit else { return ordered }
+        let addition = ordered.first { $0.change.isAddition }
+        let removal = ordered.first { $0.change.kind == .removed }
+        guard let addition, let removal else { return Array(ordered.prefix(limit)) }
+        let reserved = [addition.id, removal.id]
+        let others = ordered.lazy.filter { !reserved.contains($0.id) }.prefix(limit - reserved.count)
+        let selected = Set(reserved + others.map(\.id))
+        return ordered.filter { selected.contains($0.id) }
     }
 
     /// Sections that actually changed (non-empty added or removed).
@@ -61,15 +117,6 @@ public struct ReportDiff: Hashable, Sendable {
 
         public var isEmpty: Bool { added.isEmpty && removed.isEmpty && modified.isEmpty }
         public var totalChanges: Int { added.count + removed.count + modified.count }
-
-        /// The available preview budget spans all three buckets together.
-        public func hostnamePreview(expanded: Bool) -> DiffSection {
-            guard !expanded, totalChanges > 12, ["Hostname sources", "Signing and document metadata"].contains(title) else { return self }
-            let additions = Array(added.prefix(12))
-            let removals = Array(removed.prefix(12 - additions.count))
-            let changes = Array(modified.prefix(12 - additions.count - removals.count))
-            return DiffSection(title: title, added: additions, removed: removals, modified: changes)
-        }
 
         /// One item that changed in place: the same logical entry with a
         /// different volatile token. `display` is the normalised form (volatile
@@ -236,6 +283,14 @@ public struct ReportDiffer: Sendable {
         }
         let before = index(old), after = index(new)
         let oldHosts = Set(before.values.joined().flatMap { $0.matches.map(\.host) })
+        var laterPaths = [String: Set<String>]()
+        for (path, files) in after {
+            for file in files {
+                for match in file.matches { laterPaths[match.host, default: []].insert(path) }
+            }
+        }
+        let laterScanComplete = new.flatMap { $0.version == HostnameEvidence.currentVersion ? $0.complete : nil }
+
         var groups = [false: HostRows(), true: HostRows()]
         var records = [ReportDiff.HostnameChange]()
         let moves = componentMoves(left, right, before: before, after: after, records: &records)
@@ -265,9 +320,8 @@ public struct ReportDiffer: Sendable {
                 let previous = Dictionary(a[0].matches.map { ($0.host, $0) }, uniquingKeysWith: { first, _ in first })
                 for match in b[0].matches {
                     guard let earlier = previous[match.host] else { continue }
-                    if sameRules, let oldURL = earlier.inURL, let newURL = match.inURL {
-                        let wasAuthority = oldURL || earlier.associatedDomain == true
-                        let isAuthority = newURL || match.associatedDomain == true
+                    if sameRules, earlier.metadataOnly == match.metadataOnly,
+                       let wasAuthority = earlier.explicitAuthority, let isAuthority = match.explicitAuthority {
                         if wasAuthority != isAuthority {
                             let row = "Found in file · \(match.host) · \(b[0].sourceLabel)"
                             let from = wasAuthority ? "explicit authority recorded" : "bare candidate recorded"
@@ -286,37 +340,50 @@ public struct ReportDiffer: Sendable {
                     let to = isMetadata ? "only in recorded metadata" : "recorded outside metadata"
                     let display = row + " · " + from + " → " + to + (comparable ? "" : " · coverage incomplete")
                     groups[false]?.modified.append(.init(before: row + " · " + from, after: row + " · " + to, display: display))
-                    records.append(.init(host: match.host, path: path, kind: .regionChanged, metadataOnly: false, display: display))
+                    records.append(.init(host: match.host, path: path, kind: .regionChanged, metadataOnly: false,
+                                         explicitAuthority: match.explicitAuthority, display: display))
                 }
             }
             for host in prior.symmetricDifference(later).subtracting(moves.paired[path] ?? []).sorted() {
                 let incoming = later.contains(host)
-                guard let source = (incoming ? b : a).first else { continue }
-                guard let match = source.matches.first(where: { $0.host == host }) else { continue }
+                guard let source = (incoming ? b : a).first(where: { file in file.matches.contains { $0.host == host } }),
+                      let match = source.matches.first(where: { $0.host == host }) else { continue }
                 let metadata = match.metadataOnly == true
-                let row = "Found in file · \(host) · \(source.sourceLabel) · \(match.locationSummary)"
+                let row = "Found in file · \(host) · \(source.sourceLabel)"
+                let location = " · " + match.locationSummary
                 let kind: ReportDiff.HostnameChange.Kind
                 let display: String
+                let otherFiles = !incoming && laterScanComplete != nil ? laterPaths[host]?.count ?? 0 : nil
+                let retention: String
+                if let otherFiles, otherFiles > 0 {
+                    let files = otherFiles == 1 ? "file" : "files"
+                    retention = " · still recorded in \(otherFiles) other \(files)" + (laterScanComplete == false ? " in the partial later scan" : "")
+                } else if otherFiles == 0 {
+                    retention = laterScanComplete == true ? " · no match in other scanned files" : " · no other match recorded in the partial later scan"
+                } else {
+                    retention = ""
+                }
                 if !comparable {
                     kind = incoming ? .laterOnly : .earlierOnly
-                    display = "\(row) · \(incoming ? "later" : "earlier") scan only · coverage incomplete"
+                    display = "\(row) · \(incoming ? "later" : "earlier") scan only for this file · coverage incomplete" + retention + location
                     let missing = "File comparison inconclusive"
-                    groups[metadata]?.modified.append(.init(before: incoming ? missing : row, after: incoming ? row : missing, display: display))
+                    groups[metadata]?.modified.append(.init(before: incoming ? missing : row + location, after: incoming ? row + location : missing, display: display))
                 } else if !incoming {
-                    kind = .removed; display = row + " · removed from this file"
+                    kind = .removed; display = row + " · removed from this file" + retention + location
                     groups[metadata]?.removed.append(display)
                 } else if oldHosts.contains(host) {
-                    kind = .knownInNewFile; display = row + " · also recorded elsewhere in earlier build"
+                    kind = .knownInNewFile; display = row + " · also recorded elsewhere in earlier build" + location
                     groups[metadata]?.knownHosts.append(display)
                 } else if old?.complete == true {
-                    kind = .newHostname; display = row + " · new hostname in scanned files"
+                    kind = .newHostname; display = row + " · new hostname in scanned files" + location
                     groups[metadata]?.newHosts.append(display)
                 } else {
-                    kind = .newInFile; display = row + " · new in this file"
+                    kind = .newInFile; display = row + " · new in this file" + location
                     groups[metadata]?.newSources.append(display)
                 }
                 records.append(.init(host: host, path: path, kind: kind, metadataOnly: metadata,
-                                     explicitAuthority: match.inURL == true || match.associatedDomain == true, display: display))
+                                     explicitAuthority: match.explicitAuthority, laterOtherFileCount: otherFiles,
+                                     laterScanComplete: incoming ? nil : laterScanComplete, display: display))
             }
         }
         return (groups[false, default: HostRows()].section("Hostname sources"),
@@ -358,7 +425,8 @@ public struct ReportDiffer: Sendable {
                 let metadataOnly = a.matches.first(where: { $0.host == host })?.metadataOnly == true
                     && b.matches.first(where: { $0.host == host })?.metadataOnly == true
                 records.append(.init(host: host, path: to, previousPath: from, kind: .possibleMove,
-                                     metadataOnly: metadataOnly, display: change.display))
+                                     metadataOnly: metadataOnly, explicitAuthority: b.matches.first(where: { $0.host == host })?.explicitAuthority,
+                                     display: change.display))
                 if metadataOnly {
                     metadata.append(change)
                 } else { changes.append(change) }
@@ -426,6 +494,7 @@ public struct ReportDiffer: Sendable {
         let a = Set(before.compactMap(\.architecture)), b = Set(after.compactMap(\.architecture))
         let shared = a.union(left.staticReport.completeCodeSlices ?? []).intersection(b.union(right.staticReport.completeCodeSlices ?? []))
         let legacy = a.isEmpty && b.isEmpty
+            && left.staticReport.completeCodeSlices == nil && right.staticReport.completeCodeSlices == nil
         func keys(_ sites: [DisassemblyAnalyzer.NetworkCallSite]) -> Set<String> {
             Set(sites.compactMap { site in
                 guard legacy || site.architecture.map(shared.contains) == true else { return nil }

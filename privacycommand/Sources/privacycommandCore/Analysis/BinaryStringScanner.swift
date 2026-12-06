@@ -4,10 +4,8 @@ import Foundation
 /// suggest the use of privacy-sensitive frameworks, plus collects URLs,
 /// domains, and hard-coded paths.
 ///
-/// We deliberately use a streaming `String(decoding:as:)` over chunks rather
-/// than shelling out to `strings(1)` so that this works in a sandboxed test
-/// runner. We **do** also support shelling out to `strings(1)` as a fast path
-/// for very large binaries when the user is running outside a sandbox.
+/// The normal audit reads a fixed prefix of each file. The same bytes receive the
+/// same ASCII and UTF-16LE passes when apps are audited individually or in a batch.
 public enum BinaryStringScanner {
 
     public struct Result: Hashable, Sendable {
@@ -23,12 +21,12 @@ public enum BinaryStringScanner {
     /// its extraction prefixes for whole-file identification.
     private static let embeddedIdentityTailBudget = 512 * 1024 * 1024
 
-    /// Scan a single Mach-O on disk. Caps work at `maxBytes` and `timeoutSeconds`.
+    /// Callers may explicitly request a time-limited scan. Normal audits use only byte limits.
     public static func scan(
         executable url: URL,
         symbols: [String] = defaultPrivacySymbols,
         maxBytes: Int = defaultExecutableByteLimit,
-        timeoutSeconds: TimeInterval = 5,
+        timeoutSeconds: TimeInterval? = nil,
         captureFullIdentity: Bool = false
     ) -> Result {
         var budget = captureFullIdentity ? ExecutableIdentity.maxFileSize : 0
@@ -37,14 +35,14 @@ public enum BinaryStringScanner {
     }
 
     static func scan(executable url: URL, symbols: [String], maxBytes: Int,
-                     timeoutSeconds: TimeInterval, remainingIdentityBytes: inout Int, identifyWithoutHits: Bool = false) -> Result {
+                     timeoutSeconds: TimeInterval?, remainingIdentityBytes: inout Int, identifyWithoutHits: Bool = false) -> Result {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return unreadable() }
         defer { try? handle.close() }
         do {
             let identity = remainingIdentityBytes > 0 ? ExecutableIdentity(handle) : nil
             let size = try handle.seekToEnd()
             try handle.seek(toOffset: 0)
-            let data = try handle.read(upToCount: max(0, maxBytes)) ?? Data()
+            let data = maxBytes > 0 ? try handle.read(upToCount: maxBytes) ?? Data() : Data()
             let fileSize = Int(clamping: size)
             var result = scan(data: data, symbols: symbols, truncatedEnd: data.count < fileSize,
                               expired: expiration(after: timeoutSeconds),
@@ -75,72 +73,74 @@ public enum BinaryStringScanner {
     /// lightly-obfuscated endpoints still surface.
     public static func scan(data bytes: some DataProtocol,
                             symbols: [String] = defaultPrivacySymbols,
-                            timeoutSeconds: TimeInterval = 5) -> Result {
-        scan(data: bytes, symbols: symbols, truncatedEnd: false, expired: expiration(after: timeoutSeconds))
+                            timeoutSeconds: TimeInterval? = nil) -> Result {
+        let prefix = Data(bytes.prefix(defaultExecutableByteLimit))
+        let truncated = prefix.count < bytes.count
+        var result = scan(data: prefix, symbols: symbols, truncatedEnd: truncated, expired: expiration(after: timeoutSeconds))
+        if truncated { result.sample.limits.insert("Byte limit") }
+        return result
     }
 
-    private static func expiration(after seconds: TimeInterval) -> () -> Bool {
-        let start = ProcessInfo.processInfo.systemUptime
-        return { ProcessInfo.processInfo.systemUptime - start >= seconds }
+    private static func expiration(after seconds: TimeInterval?) -> (() -> Bool)? {
+        guard let seconds else { return nil }
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        return { ProcessInfo.processInfo.systemUptime >= deadline }
     }
 
-    static func scan(data bytes: some DataProtocol, symbols: [String] = defaultPrivacySymbols,
-                     truncatedEnd: Bool = false, expired: () -> Bool, slices: [MachOInspector.EvidenceSlice] = []) -> Result {
+    static func scan(data bytes: Data, symbols: [String] = defaultPrivacySymbols,
+                     truncatedEnd: Bool = false, expired: (() -> Bool)?, slices: [MachOInspector.EvidenceSlice] = []) -> Result {
         var result = Result()
         result.sample.binarySlices = slices
         result.sample.slices = slices.map(\.slice)
         let symbolSet = Set(symbols)
 
-        // Pass 1 -- ASCII printable runs.
-        var current = [UInt8]()
-        current.reserveCapacity(256)
-        var position = 0
-        for b in bytes {
-            if expired() { result.sample.limits.insert("Scan deadline"); break }
-            if b >= 0x20 && b < 0x7F {
-                current.append(b)
-            } else {
-                if current.count >= 4, let s = String(bytes: current, encoding: .ascii) {
-                    ingest(s, symbols: symbolSet, into: &result, encoding: "ASCII", offset: position - current.count)
+        bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let data = raw.bindMemory(to: UInt8.self)
+            var position = 0
+            var start = 0
+            while position < data.count {
+                if expired?() == true { result.sample.limits.insert("Scan deadline"); break }
+                let byte = data[position]
+                if byte < 0x20 || byte >= 0x7f {
+                    if position - start >= 4 {
+                        ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolSet,
+                               into: &result, encoding: "ASCII", offset: start)
+                    }
+                    start = position + 1
                 }
-                current.removeAll(keepingCapacity: true)
+                position += 1
             }
-            position += 1
-        }
-        if current.count >= 4, let s = String(bytes: current, encoding: .ascii) {
-            ingest(s, symbols: symbolSet, into: &result, encoding: "ASCII", offset: position - current.count,
-                   truncatedEnd: truncatedEnd || position < bytes.count)
-        }
-        result.sample.coverage.append(.init(mode: "ASCII", offset: 0, length: position))
+            if position - start >= 4 {
+                ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolSet,
+                       into: &result, encoding: "ASCII", offset: start, truncatedEnd: truncatedEnd || position < data.count)
+            }
+            result.sample.coverage.append(.init(mode: "ASCII", offset: 0, length: position))
 
-        // Pass 2 -- UTF-16LE wide runs: a printable ASCII byte followed by 0x00.
-        // (We only decode the ASCII subset -- sufficient for the endpoints,
-        // paths, and symbols we care about, which are all ASCII.)
-        var wide = [UInt8]()
-        wide.reserveCapacity(256)
-        var j = bytes.startIndex
-        let hi = bytes.endIndex
-        while j < hi {
-            if expired() { result.sample.limits.insert("Scan deadline"); break }
-            let next = bytes.index(after: j)
-            if next < hi, bytes[j] >= 0x20, bytes[j] < 0x7F, bytes[next] == 0 {
-                wide.append(bytes[j])
-                j = bytes.index(after: next)
-            } else {
-                if wide.count >= 4, let s = String(bytes: wide, encoding: .ascii) {
-                    ingest(s, symbols: symbolSet, into: &result, encoding: "UTF-16LE", offset: bytes.distance(from: bytes.startIndex, to: j) - 2 * wide.count)
+            // Scan for narrow ASCII values stored in UTF-16LE, including at odd offsets.
+            var wide = [UInt8]()
+            position = 0
+            while position < data.count {
+                if expired?() == true { result.sample.limits.insert("Scan deadline"); break }
+                let byte = data[position]
+                if position + 1 < data.count, byte >= 0x20, byte < 0x7f, data[position + 1] == 0 {
+                    wide.append(byte)
+                    position += 2
+                } else {
+                    if wide.count >= 4 {
+                        ingest(String(decoding: wide, as: UTF8.self), symbols: symbolSet, into: &result,
+                               encoding: "UTF-16LE", offset: position - 2 * wide.count)
+                    }
+                    wide.removeAll(keepingCapacity: true)
+                    position += 1
                 }
-                wide.removeAll(keepingCapacity: true)
-                j = next
             }
+            if wide.count >= 4 {
+                ingest(String(decoding: wide, as: UTF8.self), symbols: symbolSet, into: &result,
+                       encoding: "UTF-16LE", offset: position - 2 * wide.count,
+                       truncatedEnd: truncatedEnd || position < data.count)
+            }
+            result.sample.coverage.append(.init(mode: "UTF-16LE", offset: 0, length: position))
         }
-        if wide.count >= 4, let s = String(bytes: wide, encoding: .ascii) {
-            ingest(s, symbols: symbolSet, into: &result, encoding: "UTF-16LE",
-                   offset: bytes.distance(from: bytes.startIndex, to: j) - 2 * wide.count,
-                   truncatedEnd: truncatedEnd || j < hi)
-        }
-        result.sample.coverage.append(.init(mode: "UTF-16LE", offset: 0,
-                                            length: bytes.distance(from: bytes.startIndex, to: j)))
         return result
     }
 
@@ -153,14 +153,21 @@ public enum BinaryStringScanner {
     public static func scan(executables urls: [URL],
                             symbols: [String] = defaultPrivacySymbols,
                             maxBytesPerFile: Int = 16 * 1024 * 1024,
-                            timeoutSecondsPerFile: TimeInterval = 3,
+                            timeoutSecondsPerFile: TimeInterval? = nil,
                             maxFiles: Int = 600,
+                            maxTotalBytes: Int = 512 * 1024 * 1024,
                             onFile: ((URL, Result) -> Void)? = nil) -> Result {
         var merged = Result()
         var remainingIdentityBytes = onFile == nil ? 0 : embeddedIdentityTailBudget
-        for url in urls.prefix(maxFiles) {
-            let r = scan(executable: url, symbols: symbols, maxBytes: maxBytesPerFile,
+        var remainingScanBytes = max(0, maxTotalBytes)
+        for url in urls.prefix(max(0, maxFiles)) {
+            let fileBudget = min(max(0, maxBytesPerFile), remainingScanBytes)
+            var r = scan(executable: url, symbols: symbols, maxBytes: fileBudget,
                          timeoutSeconds: timeoutSecondsPerFile, remainingIdentityBytes: &remainingIdentityBytes)
+            if fileBudget < maxBytesPerFile, r.sample.bytesRead < (r.sample.size ?? 0) {
+                r.sample.limits.insert("Embedded executable byte budget")
+            }
+            remainingScanBytes -= r.sample.bytesRead
             onFile?(url, r)
             merged.foundFrameworkSymbols.formUnion(r.foundFrameworkSymbols)
             merged.urls.formUnion(r.urls)
@@ -204,13 +211,13 @@ public enum BinaryStringScanner {
             r.foundFrameworkSymbols.insert(sym)
         }
         // URLs (very simple: starts with http(s):// or file:// up to whitespace)
-        if let m = s.range(of: #"https?://[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+"#, options: .regularExpression) {
+        if s.contains("http"), let m = s.range(of: #"https?://[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+"#, options: .regularExpression) {
             r.urls.insert(String(s[m]))
         }
         // Bare domains. `DomainValidator` rejects the look-alikes that used to
         // leak in here — reverse-DNS bundle IDs, cert fields, file names — by
         // requiring a real IANA TLD and a non-reverse-DNS first label.
-        if !s.contains("/") && !s.contains(" "), DomainValidator.isLikelyDomain(s) {
+        if s.utf8.contains(46), !s.contains("/") && !s.contains(" "), DomainValidator.isLikelyDomain(s) {
             r.domains.insert(s.lowercased())
         }
         // Hard-coded paths

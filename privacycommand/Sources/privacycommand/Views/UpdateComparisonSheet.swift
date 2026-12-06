@@ -217,7 +217,7 @@ struct UpdateComparisonSheet: View {
                     .frame(maxWidth: .infinity)
                 } else {
                     ForEach(diff.changedSections) { section in
-                        sectionView(section)
+                        sectionView(section, diff: diff)
                     }
                 }
             }
@@ -316,26 +316,22 @@ struct UpdateComparisonSheet: View {
         }
     }
 
-    private func sectionView(_ s: ReportDiff.DiffSection) -> some View {
-        let preview = s.hostnamePreview(expanded: expandedSections.contains(s.title))
-        let (added, removed, modified) = (preview.added, preview.removed, preview.modified)
-        return GroupBox(label: HStack {
+    private func sectionView(_ s: ReportDiff.DiffSection, diff: ReportDiff) -> some View {
+        GroupBox(label: HStack {
             Text(s.title)
             Text("\(s.totalChanges) change\(s.totalChanges == 1 ? "" : "s")")
                 .font(.caption).foregroundStyle(.secondary)
         }) {
             VStack(alignment: .leading, spacing: 4) {
-                if !added.isEmpty {
-                    diffList("Added", items: added, color: .green, symbol: "plus")
-                }
-                if !removed.isEmpty {
-                    diffList("Removed", items: removed, color: .red, symbol: "minus")
-                }
-                if !modified.isEmpty {
-                    modifiedList(s.modifiedLabel, changes: modified)
-                }
-                if preview.totalChanges < s.totalChanges {
-                    Button("Show all \(s.totalChanges) changes") { expandedSections.insert(s.title) }
+                if !expandedSections.contains(s.title), let rows = diff.hostnamePreview(for: s) {
+                    HostnameChangePreview(rows: rows)
+                    if rows.count < s.totalChanges {
+                        Button("Show all \(s.totalChanges) changes") { expandedSections.insert(s.title) }
+                    }
+                } else {
+                    if !s.added.isEmpty { diffList("Added", items: s.added, color: .green, symbol: "plus") }
+                    if !s.removed.isEmpty { diffList("Removed", items: s.removed, color: .red, symbol: "minus") }
+                    if !s.modified.isEmpty { modifiedList(s.modifiedLabel, changes: s.modified) }
                 }
             }
             .padding(8)
