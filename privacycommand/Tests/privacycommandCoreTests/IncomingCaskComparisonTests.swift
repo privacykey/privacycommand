@@ -48,11 +48,11 @@ final class IncomingCaskComparisonTests: XCTestCase {
 }
 
 extension IncomingCaskComparisonTests {
-    private func evidence(_ files: [String: String], limit: String? = nil, version: Int = 1) -> HostnameEvidence {
+    private func evidence(_ files: [String: String], limit: String? = nil, version: Int = 1, matchLimit: Int = 256) -> HostnameEvidence {
         let root = Fix.bundle().url
         var index = HostnameEvidence(version: version)
         for (path, text) in files {
-            var sample = HostnameSample()
+            var sample = HostnameSample(matchLimit: matchLimit)
             sample.collect(text, encoding: "ASCII", offset: 0)
             sample.finish(data: Data(text.utf8), fileSize: text.utf8.count)
             index.record(root.appendingPathComponent(path), in: root, executable: true, sample: sample)
@@ -71,6 +71,63 @@ extension IncomingCaskComparisonTests {
         sample.collect("/tmp/pkg.build/target.build/main.o ops@company.example.com updates.example.com",
                        encoding: "ASCII")
         XCTAssertEqual(Set(sample.hits.keys), ["updates.example.com"])
+    }
+
+    func testTemplateAndSchemeNotesPreserveComparableLiteralHostnames() throws {
+        let scoped = "%@.assets.example.org custom://unused.example.org/path"
+        let before = evidence(["Main": scoped + " https://removed.example.org/"])
+        let after = evidence(["Main": scoped])
+        XCTAssertTrue(after.complete)
+        let result = compare(before, after)
+        let removal = try XCTUnwrap(result.hostnameChanges.first)
+        XCTAssertEqual(removal.host, "removed.example.org")
+        XCTAssertEqual(removal.kind, .removed)
+        XCTAssertEqual(removal.laterScanComplete, true)
+        XCTAssertTrue(result.coverageNotes.contains { $0.contains("Unsupported URL scheme") })
+        XCTAssertTrue(result.coverageNotes.contains { $0.contains("Templated hostname outside scan scope") })
+        XCTAssertFalse(result.coverageNotes.contains { $0.contains("incomplete") })
+        XCTAssertEqual(compare(after, before).hostnameChanges.map(\.kind), [.newHostname])
+
+        let capped = evidence(["Main": scoped + " https://unrecorded.example.org/"], matchLimit: 0)
+        let qualified = compare(before, capped)
+        XCTAssertFalse(capped.complete)
+        XCTAssertEqual(qualified.hostnameChanges.map(\.kind), [.earlierOnly])
+        XCTAssertTrue(qualified.coverageNotes.contains { $0.contains("incomplete (Occurrence limit)") })
+        XCTAssertTrue(qualified.coverageNotes.contains { $0.contains("Unsupported URL scheme") })
+    }
+
+    func testTemplateNotesRequirePlausibleHostnameSuffix() {
+        for prefix in ["", "https://"] {
+            for suffix in ["width", "bundle", "example.invalid"] {
+                var sample = HostnameSample()
+                sample.collect(prefix + "%@." + suffix, encoding: "Text")
+                XCTAssertTrue(sample.limits.isEmpty, prefix + suffix)
+                XCTAssertTrue(sample.hits.isEmpty, prefix + suffix)
+            }
+            var sample = HostnameSample()
+            sample.collect(prefix + "%@.cdn.example.org", encoding: "Text")
+            XCTAssertEqual(sample.limits, ["Templated hostname outside scan scope"])
+            XCTAssertTrue(sample.hits.isEmpty)
+        }
+    }
+
+    func testComparisonNamesFilesWhoseCoverageNotesChanged() {
+        let scheme = "custom://service.example.org/"
+        let template = "${region}.cdn.example.org"
+        let stable = "Contents/Resources/Stable.txt"
+        let changed = "Contents/Resources/Changed.txt"
+        let before = evidence([stable: scheme + " " + template, changed: scheme])
+        let after = evidence([stable: scheme + " " + template, changed: template])
+        let notes = compare(before, after).coverageNotes
+        XCTAssertTrue(notes.contains {
+            $0.contains(changed) && $0.contains("newly recorded · Templated hostname") && $0.contains("no longer recorded · Unsupported URL scheme")
+        })
+        XCTAssertFalse(notes.contains { $0.contains(stable) })
+
+        let many = evidence(Dictionary(uniqueKeysWithValues: (0..<15).map { ("file-\($0)", scheme) }))
+        let bounded = compare(evidence([:]), many).coverageNotes
+        XCTAssertEqual(bounded.filter { $0.contains("file-") }.count, 12)
+        XCTAssertTrue(bounded.contains { $0.contains("3 more files") })
     }
 
     func testCompletePathsRemainComparableAfterUnrelatedInventoryCap() throws {

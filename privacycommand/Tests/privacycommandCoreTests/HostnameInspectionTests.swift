@@ -2,6 +2,55 @@ import XCTest
 @testable import privacycommandCore
 
 final class HostnameInspectionTests: XCTestCase {
+    func testResourceReopensFromMatchingArchiveAfterOriginalAppIsGone() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let app = root.appendingPathComponent("Probe.app")
+        try fm.createDirectory(at: app, withIntermediateDirectories: true)
+        let plist = ["CFBundleIdentifier": "org.example.probe", "CFBundleExecutable": "Probe"]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: app.appendingPathComponent("Info.plist"))
+        try Data([0]).write(to: app.appendingPathComponent("Probe"))
+        let resource = app.appendingPathComponent("policy.txt")
+        let bytes = Data("Policy at https://api.example.org/v1".utf8)
+        try bytes.write(to: resource)
+        let archive = root.appendingPathComponent("Probe.zip")
+        let zip = try Process.run(URL(fileURLWithPath: "/usr/bin/ditto"),
+                                  arguments: ["-c", "-k", "--keepParent", app.path, archive.path])
+        zip.waitUntilExit()
+        XCTAssertEqual(zip.terminationStatus, 0)
+        let digest = try ProvenanceReader.sha256(of: archive)
+        func target() throws -> HostnameEvidence.ResourceTarget {
+            var index = EmbeddedResourceScanner.scan(root: app).evidence
+            index.artifactSHA256 = digest
+            let build = HostnameEvidence.InspectionBuild(Fix.report(bundle: try AppBundle.resolve(bundleURL: app), hostnameEvidence: index))
+            let row = ReportDiff.HostnameChange(host: "api.example.org", path: "policy.txt", kind: .newInFile, metadataOnly: false, display: "")
+            return try XCTUnwrap(build.resource(for: row, side: .later))
+        }
+        let saved = try target()
+        // Simulate an inconsistent report: right archive, stale same-sized resource bytes.
+        try Data("Policy at https://api.example.org/v2".utf8).write(to: resource)
+        let stale = try target()
+        try fm.removeItem(at: app)
+        do {
+            _ = try await stale.verifiedSnapshot(fromArchive: archive)
+            XCTFail("Resource mismatch should prevent reopening")
+        } catch HostnameEvidence.VerificationError.resourceUnverified {}
+        var snapshot: HostnameEvidence.VerifiedSnapshot? = try await saved.verifiedSnapshot(fromArchive: archive)
+        let copy = try XCTUnwrap(snapshot?.url)
+        XCTAssertEqual(copy.lastPathComponent, resource.lastPathComponent)
+        XCTAssertEqual(snapshot?.digest, saved.occurrence.file.verifiedDigest)
+        try Data("different archive".utf8).write(to: archive)
+        do {
+            _ = try await saved.verifiedSnapshot(fromArchive: archive)
+            XCTFail("Archive mismatch should prevent extraction")
+        } catch CaskArtifactFetcher.FetchError.archiveMismatch {}
+        XCTAssertEqual(try Data(contentsOf: copy), bytes)
+        snapshot = nil
+        XCTAssertFalse(fm.fileExists(atPath: copy.path))
+    }
+
     func testChangedRowSelectsBuildPathAndSliceThenPinsVerifiedBytes() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

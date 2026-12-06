@@ -379,7 +379,7 @@ public enum DisassemblyAnalyzer {
             for hint in fnHostHints[fn] ?? [] { hostSample.collect(hint, encoding: "Code hint") }
             var site = NetworkCallSite(function: fn, address: fnAddress[fn], calls: fnCalls,
                                        hostHints: hostSample.hits.keys.sorted(), ambiguousSymbol: repeatedFunctions.contains(fn) ? true : nil)
-            if !hostSample.limits.isEmpty || ((truncated || lines.count > maxLines) && fn == currentFunction) {
+            if !hostSample.limits.allSatisfy(HostnameEvidence.isTokenScopeNote) || ((truncated || lines.count > maxLines) && fn == currentFunction) {
                 site.incompleteBody = true
             }
             return site

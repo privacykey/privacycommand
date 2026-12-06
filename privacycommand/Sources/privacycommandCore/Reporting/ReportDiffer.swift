@@ -278,14 +278,18 @@ public struct ReportDiffer: Sendable {
             return (diffStringSet(Set(left.hardcodedDomains), Set(right.hardcodedDomains), title: "Hard-coded domains"),
                     HostRows().section(metadataTitle), ["Hostname sources unavailable in both reports. Only the saved aggregate lists can be compared."], [])
         }
-        func coverage(_ evidence: HostnameEvidence?, side: String) -> String? {
-            guard let evidence else { return "\(side) hostname sources unavailable in this report." }
-            guard evidence.version == HostnameEvidence.currentVersion else { return "\(side) hostname scanner version \(evidence.version) is unsupported." }
-            guard !evidence.complete else { return nil }
-            let reasons = Set(evidence.limits + evidence.files.flatMap(\.limits)).sorted().joined(separator: ", ")
-            return "\(side) hostname scan incomplete (\(reasons))."
+        func coverage(_ evidence: HostnameEvidence?, side: String) -> [String] {
+            guard let evidence else { return ["\(side) hostname sources unavailable in this report."] }
+            guard evidence.version == HostnameEvidence.currentVersion else { return ["\(side) hostname scanner version \(evidence.version) is unsupported."] }
+            let reasons = Set(evidence.limits + evidence.files.flatMap(\.limits))
+            let incomplete = reasons.filter { !HostnameEvidence.isTokenScopeNote($0) }.sorted()
+            let excluded = reasons.filter(HostnameEvidence.isTokenScopeNote).sorted()
+            var notes = [String]()
+            if !incomplete.isEmpty { notes.append("\(side) hostname scan incomplete (\(incomplete.joined(separator: ", "))).") }
+            if !excluded.isEmpty { notes.append("\(side) hostname scan scope (\(excluded.joined(separator: ", "))).") }
+            return notes
         }
-        var notes = [coverage(old, side: "Earlier"), coverage(new, side: "Later")].compactMap { $0 }
+        var notes = coverage(old, side: "Earlier") + coverage(new, side: "Later")
         let sameRules = old?.scannerRevision == new?.scannerRevision
         if old != nil, new != nil, !sameRules {
             notes.append("Hostname extraction rules differ between scans.")
@@ -295,6 +299,26 @@ public struct ReportDiffer: Sendable {
             return Dictionary(grouping: value.files, by: \.path)
         }
         let before = index(old), after = index(new)
+        let paths = Set(before.keys).union(after.keys).sorted()
+        if old?.version == HostnameEvidence.currentVersion, new?.version == HostnameEvidence.currentVersion {
+            var changedFiles = 0
+            let fileLimit = 12
+            for path in paths {
+                let was = Set((before[path] ?? []).flatMap(\.limits))
+                let now = Set((after[path] ?? []).flatMap(\.limits))
+                guard was != now else { continue }
+                changedFiles += 1
+                guard changedFiles <= fileLimit else { continue }
+                var detail = [String]()
+                let added = now.subtracting(was), cleared = was.subtracting(now)
+                if !added.isEmpty { detail.append("newly recorded · " + added.sorted().joined(separator: ", ")) }
+                if !cleared.isEmpty { detail.append("no longer recorded · " + cleared.sorted().joined(separator: ", ")) }
+                notes.append("Hostname scan coverage · " + path + " · " + detail.joined(separator: " · "))
+            }
+            if changedFiles > fileLimit {
+                notes.append("Coverage notes changed in \(changedFiles - fileLimit) more files. See the saved file indexes for all paths.")
+            }
+        }
         let oldHosts = Set(before.values.joined().flatMap { $0.matches.map(\.host) })
         var laterPaths = [String: Set<String>]()
         for (path, files) in after {
@@ -309,7 +333,7 @@ public struct ReportDiffer: Sendable {
         let moves = componentMoves(left, right, before: before, after: after, records: &records)
         groups[false]?.modified = moves.changes
         groups[true]?.modified = moves.metadata
-        for path in Set(before.keys).union(after.keys).sorted() {
+        for path in paths {
             let a = before[path] ?? [], b = after[path] ?? []
             // A time or retention limit can produce different samples of identical bytes.
             if a.count == 1, b.count == 1, let digest = a[0].verifiedDigest, digest == b[0].verifiedDigest {
@@ -326,7 +350,7 @@ public struct ReportDiffer: Sendable {
                 guard let file = files.first else { return evidence.inventoryCovers(executable: kind) }
                 // Older indexes marked report-level truncation only once, without naming affected files.
                 if evidence.scannerRevision == nil, evidence.limits.contains("Report occurrence limit") { return false }
-                return file.limits.isEmpty
+                return file.complete
             }
             let comparable = covered(a, in: old) && covered(b, in: new)
             if a.count == 1, b.count == 1 {
@@ -442,7 +466,7 @@ public struct ReportDiffer: Sendable {
             inventoryComplete = slices.count == inventory.count && (thin || file.bytesRead == size)
             let rangeLimits: Set<String> = ["Byte limit", "Embedded executable byte budget", "Scan deadline"]
             let modes = file.coverage ?? []
-            let hasOnlyRangeLimits = Set(file.limits).isSubset(of: rangeLimits)
+            let hasOnlyRangeLimits = file.limits.allSatisfy { rangeLimits.contains($0) || HostnameEvidence.isTokenScopeNote($0) }
             searched = Set(slices.values.compactMap { slice in
                 guard hasOnlyRangeLimits else { return nil }
                 let end = slice.offset + slice.length
@@ -485,6 +509,11 @@ public struct ReportDiffer: Sendable {
     private func sliceChanges(_ earlier: HostnameEvidence.Match, _ later: HostnameEvidence.Match,
                               old: SliceCoverage, new: SliceCoverage)
         -> [(record: ReportDiff.HostnameChange, row: ReportDiff.DiffSection.Change)] {
+        func explicitAuthority(_ observations: [HostnameEvidence.SliceOccurrence]) -> Bool? {
+            guard !observations.isEmpty else { return nil }
+            let allMetadata = observations.allSatisfy(\.metadata)
+            return observations.contains { $0.form != .bare && (!$0.metadata || allMetadata) }
+        }
         let before = old.observed(earlier), after = new.observed(later)
         let label = "Found in file · " + later.host + " · " + new.file.sourceLabel
         let from = "earlier slice matches · " + (before.isEmpty ? "none attributed" : before.sorted().joined(separator: ", "))
@@ -507,17 +536,23 @@ public struct ReportDiffer: Sendable {
                 detail = gain ? "later slice match only · coverage or attribution incomplete"
                               : "earlier slice match only · coverage or attribution incomplete"
             }
+            let selected = (gain ? later : earlier).sliceOccurrences?.filter { $0.architecture == arch }
+            let explicit = selected.flatMap(explicitAuthority)
+            let metadata = selected.flatMap { $0.isEmpty ? nil : $0.allSatisfy(\.metadata) }
+                ?? (earlier.metadataOnly == true && later.metadataOnly == true)
             let display = label + " · " + arch + " · " + detail + " · " + from + " → " + to
             let record = ReportDiff.HostnameChange(architecture: arch, sliceChange: kind, host: later.host,
-                path: new.file.path, kind: .sliceChanged, metadataOnly: earlier.metadataOnly == true && later.metadataOnly == true,
+                path: new.file.path, kind: .sliceChanged, metadataOnly: metadata, explicitAuthority: explicit,
                 display: display)
             return (record, .init(before: label + " · " + arch + " · " + from,
                                   after: label + " · " + arch + " · " + to, display: display))
         }
         guard let oldForms = earlier.sliceOccurrences, let newForms = later.sliceOccurrences else { return rows }
         for arch in before.intersection(after).sorted() {
-            let was = Set(oldForms.filter { $0.architecture == arch }.map(\.label)).sorted()
-            let now = Set(newForms.filter { $0.architecture == arch }.map(\.label)).sorted()
+            let oldSlice = oldForms.filter { $0.architecture == arch }
+            let newSlice = newForms.filter { $0.architecture == arch }
+            let was = Set(oldSlice.map(\.label)).sorted()
+            let now = Set(newSlice.map(\.label)).sorted()
             guard !was.isEmpty, !now.isEmpty, was != now else { continue }
             let complete = old.searched.contains(arch) && new.searched.contains(arch)
                 && old.accountsForEveryOccurrence(earlier, observed: before) && new.accountsForEveryOccurrence(later, observed: after)
@@ -525,7 +560,8 @@ public struct ReportDiffer: Sendable {
             let display = label + " · " + arch + " · " + oldLabel + " → " + newLabel + (complete ? "" : " · observed forms only, coverage incomplete")
             let record = ReportDiff.HostnameChange(architecture: arch, sliceChange: .formsChanged, earlierSliceForms: was,
                 laterSliceForms: now, completeSliceForms: complete, host: later.host, path: new.file.path, kind: .sliceChanged,
-                metadataOnly: earlier.metadataOnly == true && later.metadataOnly == true, explicitAuthority: later.explicitAuthority, display: display)
+                metadataOnly: oldSlice.allSatisfy(\.metadata) && newSlice.allSatisfy(\.metadata),
+                explicitAuthority: explicitAuthority(newSlice), display: display)
             let source = label + " · " + arch + " · "
             rows.append((record, .init(before: source + oldLabel, after: source + newLabel, display: display)))
         }

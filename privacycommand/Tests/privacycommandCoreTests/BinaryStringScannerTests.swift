@@ -81,6 +81,37 @@ final class BinaryStringScannerTests: XCTestCase {
         XCTAssertEqual(Set(binary.sample.hits.keys), wanted)
     }
 
+    func testEscapesInsideURLPayloadKeepPrivateValuesOutOfTheIndex() throws {
+        let values = [
+            #"{"url":"https://real.example.org/search?q=caf\u00e9&token=hidden.example.net","next":"https://next.example.org"}"#,
+            #"{"url":"https://real.example.org/search?q=café&token=hidden.example.net","next":"https://next.example.org"}"#,
+            #"{"url":"https://real.example.org/search?q=\"a\"&token=hidden.example.net","next":"https://next.example.org"}"#,
+            #"{"url":"https://real.example.org/a\u00e9/b?q=hidden.example.net","next":"https://next.example.org"}"#,
+            #"{"url":"https://real.example.org/search#item=a\\b&token=hidden.example.net","next":"https://next.example.org"}"#
+        ]
+        for text in values {
+            var sample = HostnameSample()
+            sample.collect(text, encoding: "Text", offset: 0)
+            XCTAssertEqual(Set(sample.hits.keys), ["real.example.org", "next.example.org"], text)
+            let offset = try XCTUnwrap(sample.hits["next.example.org"]?.offset)
+            XCTAssertTrue(text.utf8.dropFirst(offset).starts(with: "https://next.example.org".utf8))
+        }
+    }
+
+    func testHostPortInContextAndEncodedAuthorities() {
+        let inputs = ["INFO connect to svc.example.org:4317 failed", "endpoint=kv.example.org:443",
+                      "broker.example.org:5671,cache.example.org:6380", "api.example.org:8443/path?token=private.example.net",
+                      "handler.py:42", "README.md:3", "render.cc:1234", "com.example.service.app:2",
+                      "https%253A%252F%252Fdouble.example.org%252Fpath%253Fkey%253Dhidden.example.org",
+                      "https%3a//mixed.example.org/path", "redis://db.example.org:6380", "socks5://proxy.example.org"]
+        let result = BinaryStringScanner.scan(data: Data(inputs.joined(separator: "\0").utf8)).sample
+        let explicit = result.hits.values.filter { $0.evidenceKind == .explicit }
+        XCTAssertEqual(Set(explicit.map(\.host)), ["svc.example.org", "kv.example.org", "broker.example.org", "cache.example.org",
+                                                  "api.example.org", "double.example.org", "mixed.example.org", "db.example.org", "proxy.example.org"])
+        XCTAssertNil(result.hits["private.example.net"])
+        XCTAssertNil(result.hits["hidden.example.org"])
+    }
+
     func testNetworkProtocolsPortsAndTemplatesInMachineStrings() throws {
         let strings = ["mqtts://broker.newvendor.org:8883", "telemetry.newvendor.org:443",
                        "ftp://files.newvendor.org/private.example.net?q=private.example.net",

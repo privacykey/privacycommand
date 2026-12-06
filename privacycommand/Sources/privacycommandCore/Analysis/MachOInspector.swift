@@ -122,6 +122,13 @@ public enum MachOInspector {
         return out
     }
 
+    /// Go's 64-bit string headers pair an unslid virtual address with a byte count.
+    struct GoStringTable: Hashable, Sendable {
+        let literals: Range<Int>
+        let address: UInt64
+        let headerSections: [Range<Int>]
+    }
+
     struct EvidenceSlice: Hashable, Sendable {
         let slice: HostnameEvidence.Slice
         let signatureRange: Range<Int>?
@@ -129,6 +136,8 @@ public enum MachOInspector {
         var entitlementRanges: [Range<Int>] = []
         /// Nil for inputs without a usable section table. A known empty list contains no static string data.
         var bareStringRanges: [Range<Int>]? = nil
+        var isGo = false
+        var goStrings: GoStringTable? = nil
     }
 
     /// Coordinates from the prefix already read by the string scanner.
@@ -165,6 +174,9 @@ public enum MachOInspector {
                 let end = cursor + commandsSize
                 var signature: Range<Int>?
                 var stringRanges: [Range<Int>]? = nil
+                var isGo = false
+                var goLiterals: [(range: Range<Int>, address: UInt64)] = []
+                var goHeaders: [Range<Int>] = []
                 func width(_ offset: Int, wide: Bool) -> UInt64 {
                     if !wide { return UInt64(u32(offset)) }
                     let value = bytes.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
@@ -204,10 +216,22 @@ public enum MachOInspector {
                                     let type = flags & 0xff
                                     let stringStorage = type == 2 || ["__const", "__data", "__rodata", "__ustring", "__swift5_reflstr"].contains(sectionName)
                                         || (type == 0 && (segment == "__DATA" || segment == "__DATA_CONST"))
-                                    guard stringStorage, name(at: section + 16) == segment, flags & 0x80000400 == 0,
+                                    guard name(at: section + 16) == segment, flags & 0x80000400 == 0,
                                           offset >= fileOffset, offset <= fileOffset + fileLength,
                                           span > 0, span <= fileOffset + fileLength - offset else { continue }
-                                    stringRanges?.append((start + Int(offset))..<(start + Int(offset + span)))
+                                    let range = (start + Int(offset))..<(start + Int(offset + span))
+                                    if stringStorage { stringRanges?.append(range) }
+                                    if sectionName == "__gopclntab" || sectionName == "__go_buildinfo" { isGo = true }
+                                    guard is64, !swap, type == 0 else { continue }
+                                    if segment == "__TEXT", sectionName == "__rodata" {
+                                        let address = width(section + 32, wide: true)
+                                        let segmentAddress = width(cursor + 24, wide: true)
+                                        guard address >= segmentAddress, address - segmentAddress == offset - fileOffset else { continue }
+                                        goLiterals.append((range, address))
+                                    } else if (segment == "__DATA_CONST" && sectionName == "__rodata")
+                                                || (segment == "__DATA" && ["__data", "__noptrdata"].contains(sectionName)) {
+                                        goHeaders.append(range)
+                                    }
                                 }
                             }
                         }
@@ -216,6 +240,10 @@ public enum MachOInspector {
                 }
                 var result = EvidenceSlice(slice: slice, signatureRange: signature)
                 result.bareStringRanges = stringRanges
+                result.isGo = isGo
+                if isGo, goLiterals.count == 1, let pool = goLiterals.first {
+                    result.goStrings = GoStringTable(literals: pool.range, address: pool.address, headerSections: goHeaders)
+                }
                 // Embedded-signature superblob indices and subblob lengths are big-endian.
                 // Entitlements share the signature command but are application configuration.
                 if let range = signature, range.count >= 12, range.upperBound <= data.count {

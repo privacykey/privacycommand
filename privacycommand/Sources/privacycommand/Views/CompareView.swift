@@ -462,40 +462,78 @@ struct HostnameChangePreview: View {
 
 private struct ResourceChangeDetails: View {
     let target: HostnameEvidence.ResourceTarget
-    @State private var needsApp = false
-    @State private var verifying = false
+    private enum Source: Equatable {
+        case app(URL), archive(URL)
+
+        var url: URL {
+            switch self { case .app(let url), .archive(let url): return url }
+        }
+    }
+
+    @State private var request: Source?
+    @State private var snapshot: HostnameEvidence.VerifiedSnapshot?
+    @State private var notice: String?
 
     var body: some View {
         DisclosureGroup("\(target.side.rawValue.capitalized) resource evidence") {
             VStack(alignment: .leading, spacing: 4) {
+                Text(target.occurrence.file.path).font(.caption.monospaced())
                 Text(target.occurrence.match.locationSummary)
                 Text(target.occurrence.file.coverageSummary)
                 Text(target.occurrence.file.identitySummary)
+                if let digest = target.archiveDigest { Text("Saved archive SHA-256 · \(digest)") }
                 if target.occurrence.file.verifiedDigest != nil {
-                    if needsApp { Text("Choose the matching build to verify this resource.") }
-                    Button(needsApp ? "Choose matching app…" : "Reveal verified resource in Finder") {
-                        let app: URL
-                        if needsApp {
-                            let panel = NSOpenPanel()
-                            panel.allowedContentTypes = [.application]
-                            guard panel.runModal() == .OK, let url = panel.url else { return }
-                            app = url
-                        } else { app = target.bundle.url }
-                        verifying = true
-                        Task {
-                            defer { verifying = false }
-                            let scoped = app.startAccessingSecurityScopedResource()
-                            defer { if scoped { app.stopAccessingSecurityScopedResource() } }
-                            do {
-                                let file = try await Task.detached { [target] in try target.verifiedURL(in: app) }.value
-                                NSWorkspace.shared.activateFileViewerSelecting([file])
-                                needsApp = false
-                            } catch { needsApp = true }
+                    HStack {
+                        Button("Reveal verified copy in Finder") {
+                            if let snapshot { NSWorkspace.shared.activateFileViewerSelecting([snapshot.url]) }
+                            else { request = .app(target.bundle.url) }
                         }
-                    }.disabled(verifying)
+                        Button("Choose matching app…") { choose(archive: false) }
+                        if target.archiveDigest != nil {
+                            Button("Choose matching archive…") { choose(archive: true) }
+                        }
+                    }.disabled(request != nil)
+                    if request != nil { ProgressView("Verifying resource…").controlSize(.small) }
+                    else if let notice { Text(notice).foregroundStyle(.secondary) }
                 }
             }.textSelection(.enabled)
         }.font(.caption)
+        .task(id: request) {
+            guard let source = request else { return }
+            notice = nil
+            snapshot = nil
+            do {
+                let copy = try await Task.detached(priority: .userInitiated) { [target] in
+                    let scoped = source.url.startAccessingSecurityScopedResource()
+                    defer { if scoped { source.url.stopAccessingSecurityScopedResource() } }
+                    switch source {
+                    case .archive(let url): return try await target.verifiedSnapshot(fromArchive: url)
+                    case .app(let url): return try target.verifiedSnapshot(in: url)
+                    }
+                }.value
+                try Task.checkCancellation()
+                snapshot = copy
+                switch source {
+                case .app: notice = "Resource verified in the app. The Finder copy is available while these details are open."
+                case .archive: notice = "Archive and resource verified. The Finder copy is available while these details are open."
+                }
+                NSWorkspace.shared.activateFileViewerSelecting([copy.url])
+            } catch {
+                guard !Task.isCancelled else { return }
+                notice = error.localizedDescription
+            }
+            request = nil
+        }
+    }
+
+    private func choose(archive: Bool) {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = archive
+            ? ["dmg", "zip", "pkg", "mpkg"].compactMap { UTType(filenameExtension: $0) }
+            : [.application]
+        panel.message = "Choose the \(target.side.rawValue) \(archive ? "archive" : "app") containing \(target.occurrence.file.path)."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        request = archive ? .archive(url) : .app(url)
     }
 }
 

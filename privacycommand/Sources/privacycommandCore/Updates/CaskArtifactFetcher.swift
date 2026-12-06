@@ -48,6 +48,7 @@ public enum CaskArtifactFetcher {
         case noAppInside
         case attachFailed(String)
         case pkgExpandFailed(String)
+        case archiveMismatch
 
         public var errorDescription: String? {
             switch self {
@@ -60,6 +61,7 @@ public enum CaskArtifactFetcher {
             case .noAppInside:             return "No .app bundle was found inside the download."
             case .attachFailed(let m):     return "Couldn't mount the disk image: \(m)"
             case .pkgExpandFailed(let m):  return "Couldn't expand the installer package: \(m)"
+            case .archiveMismatch:         return "The selected archive's SHA-256 differs from the saved scan."
             }
         }
 
@@ -172,15 +174,35 @@ public enum CaskArtifactFetcher {
         //    cleanup. `defer` can't `await` (DMGMounter.detach is async), so the
         //    do/catch invokes cleanup explicitly on both paths.
         progress?(.unpacking)
-        let snapshot = try ArtifactSnapshot(copying: cacheURL)
+        return try await withArchivedApp(at: cacheURL, format: format, preferredAppName: preferredAppName,
+                                         pkgPath: pkgPath, verify: { digest in
+            if let expectedSHA256, !["no_check", ":no_check"].contains(expectedSHA256),
+               digest != expectedSHA256.lowercased() {
+                throw FetchError.fetchFailed("Downloaded artifact differs from the SHA-256 declared by Homebrew.")
+            }
+        }, body)
+    }
+
+    /// Reopen an explicitly selected local archive only when the private copy matches the saved scan.
+    static func withMatchingArchive<T>(at url: URL, expectedSHA256: String, preferredAppName: String,
+                                       _ body: (URL) throws -> T) async throws -> T {
+        let format = detectFormat(cacheExtension: url.pathExtension)
+        guard url.isFileURL, format.isSupported else { throw FetchError.unsupportedFormat(format) }
+        return try await withArchivedApp(at: url, format: format, preferredAppName: preferredAppName,
+                                         pkgPath: nil, verify: { digest in
+            guard digest == expectedSHA256.lowercased() else { throw FetchError.archiveMismatch }
+        }) { app, _ in try body(app) }
+    }
+
+    private static func withArchivedApp<T>(at url: URL, format: Format, preferredAppName: String?,
+                                           pkgPath: String?, verify: (String) throws -> Void,
+                                           _ body: (URL, String) throws -> T) async throws -> T {
+        let snapshot = try ArtifactSnapshot(copying: url)
         // Keep the archive alive across asynchronous mount/teardown even after the URL is copied.
         defer { withExtendedLifetime(snapshot) {} }
         let artifact = snapshot.url
         let digest = try ProvenanceReader.sha256(of: artifact)
-        if let expectedSHA256, !["no_check", ":no_check"].contains(expectedSHA256),
-           digest != expectedSHA256.lowercased() {
-            throw FetchError.fetchFailed("Downloaded artifact differs from the SHA-256 declared by Homebrew.")
-        }
+        try verify(digest)
         func analyze(_ app: URL) throws -> T { try body(app, digest) }
         switch format {
         case .dmg:
@@ -249,8 +271,14 @@ public enum CaskArtifactFetcher {
     private static func withApp<T>(in roots: [URL], preferredAppName: String?, pkgPath: String?,
                                    _ body: (URL) throws -> T) throws -> T {
         let fm = FileManager.default
+        func enclosedPackage(_ path: URL, in root: URL) -> URL? {
+            let resolved = path.standardizedFileURL.resolvingSymlinksInPath()
+            guard resolved.path.hasPrefix(root.standardizedFileURL.resolvingSymlinksInPath().path + "/"),
+                  fm.fileExists(atPath: resolved.path) else { return nil }
+            return resolved
+        }
         if let pkgPath,
-           let pkg = roots.map({ $0.appendingPathComponent(pkgPath) }).first(where: { fm.fileExists(atPath: $0.path) }) {
+           let pkg = roots.compactMap({ enclosedPackage($0.appendingPathComponent(pkgPath), in: $0) }).first {
             return try withExpandedPkg(pkg, preferredAppName: preferredAppName, body)
         }
         if let app = pickApp(roots.flatMap { appBundles(in: $0) }, preferredName: preferredAppName) {
@@ -260,6 +288,7 @@ public enum CaskArtifactFetcher {
             ((try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil,
                                           options: [.skipsHiddenFiles])) ?? [])
                 .filter { ["pkg", "mpkg"].contains($0.pathExtension.lowercased()) }
+                .compactMap { enclosedPackage($0, in: root) }
         }
         guard let pkg = pkgs.first else { throw FetchError.noAppInside }
         return try withExpandedPkg(pkg, preferredAppName: preferredAppName, body)

@@ -74,6 +74,8 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
         /// When the scan read a prefix, this separate digest can identify the entire executable.
         public var fullSHA256: String? = nil
 
+        var complete: Bool { limits.allSatisfy(HostnameEvidence.isTokenScopeNote) }
+
         public var verifiedDigest: String? {
             guard let size, (1...ExecutableIdentity.maxFileSize).contains(size),
                   (1...size).contains(bytesRead),
@@ -94,17 +96,14 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
         }
 
         public func verifiedResource(in bundle: URL) throws -> URL {
-            guard !executable else { throw VerificationError.unverified }
-            return try checkedFile(in: bundle, copyingTo: nil)
+            guard !executable else { throw VerificationError.resourceUnverified }
+            do { return try checkedFile(in: bundle, copyingTo: nil) }
+            catch { throw VerificationError.resourceUnverified }
         }
 
         public func verifiedSnapshot(in bundle: URL, slice: Slice? = nil) throws -> VerifiedSnapshot {
-            guard executable, let digest = verifiedDigest else { throw VerificationError.unverified }
-            let snapshot = try VerifiedSnapshot(digest: digest)
-            let output = try FileHandle(forWritingTo: snapshot.url)
-            defer { try? output.close() }
-            _ = try checkedFile(in: bundle, copyingTo: output)
-            try output.synchronize()
+            guard executable else { throw VerificationError.unverified }
+            let snapshot = try copySnapshot(in: bundle, filename: "component")
             guard let slice else { return snapshot }
             let bytes = try Data(contentsOf: snapshot.url, options: .mappedIfSafe)
             guard slice.headerRead == true,
@@ -117,6 +116,21 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
             let thin = try VerifiedSnapshot(digest: thinDigest)
             try thinBytes.write(to: thin.url)
             return thin
+        }
+
+        fileprivate func resourceSnapshot(in bundle: URL) throws -> VerifiedSnapshot {
+            guard !executable, let name = path.split(separator: "/").last else { throw VerificationError.resourceUnverified }
+            return try copySnapshot(in: bundle, filename: String(name))
+        }
+
+        private func copySnapshot(in bundle: URL, filename: String) throws -> VerifiedSnapshot {
+            guard let digest = verifiedDigest else { throw VerificationError.unverified }
+            let snapshot = try VerifiedSnapshot(digest: digest, filename: filename)
+            let output = try FileHandle(forWritingTo: snapshot.url)
+            defer { try? output.close() }
+            _ = try checkedFile(in: bundle, copyingTo: output)
+            try output.synchronize()
+            return snapshot
         }
 
         private func checkedFile(in bundle: URL, copyingTo output: FileHandle?) throws -> URL {
@@ -146,13 +160,15 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
         public let digest: String
         private let directory: URL
 
-        fileprivate init(digest: String) throws {
+        fileprivate init(digest: String, filename: String = "component") throws {
+            guard !filename.isEmpty, filename != ".", filename != "..", !filename.contains("/"),
+                  !filename.utf8.contains(0) else { throw VerificationError.unverified }
             self.digest = digest
             let fm = FileManager.default
             directory = fm.temporaryDirectory.appendingPathComponent("pc-inspect-" + UUID().uuidString)
             try fm.createDirectory(at: directory, withIntermediateDirectories: false,
                                    attributes: [.posixPermissions: 0o700])
-            url = directory.appendingPathComponent("component")
+            url = directory.appendingPathComponent(filename)
             guard fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
                 try? fm.removeItem(at: directory)
                 throw VerificationError.unverified
@@ -163,13 +179,18 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
     }
 
     public enum VerificationError: LocalizedError {
-        case unverified
-        public var errorDescription: String? { "The exact executable could not be verified. Reopen the app and scan this build again." }
+        case unverified, resourceUnverified
+        public var errorDescription: String? {
+            switch self {
+            case .unverified: "The exact executable could not be verified. Reopen the app and scan this build again."
+            case .resourceUnverified: "The exact resource could not be verified. Reopen the app and scan this build again."
+            }
+        }
     }
 
     public static let currentVersion = 1
     /// Extraction and retention rules used to compare saved scans.
-    public internal(set) var scannerRevision: Int? = 8
+    public internal(set) var scannerRevision: Int? = 9
     public private(set) var resourceExtensions: [String]? = EmbeddedResourceScanner.supportedExtensions.sorted()
     public let version: Int
     public internal(set) var artifactSHA256: String? = nil
@@ -181,7 +202,19 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
     }
     public private(set) var files: [File] = []
     public private(set) var limits: [String] = []
-    public var complete: Bool { limits.isEmpty && files.allSatisfy { $0.limits.isEmpty } }
+    static let templateNote = "Templated hostname outside scan scope"
+    static let schemeNote = "Unsupported URL scheme"
+    static let encodingNote = "Unsupported URL encoding"
+    /// These forms are intentionally excluded even when every byte and literal was examined.
+    static func isTokenScopeNote(_ reason: String) -> Bool {
+        switch reason {
+        case templateNote, schemeNote, encodingNote, BinaryStringScanner.packedGoScopeNote: true
+        default: false
+        }
+    }
+    public var complete: Bool {
+        limits.allSatisfy(Self.isTokenScopeNote) && files.allSatisfy(\.complete)
+    }
 
     public struct Occurrence: Identifiable, Sendable {
         public let file: File
@@ -249,7 +282,7 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
 
         public func resource(for change: ReportDiff.HostnameChange, side: ComparisonSide) -> ResourceTarget? {
             guard let row = occurrence(for: change, side: side), !row.file.executable else { return nil }
-            return ResourceTarget(bundle: bundle, occurrence: row, side: side, main: main)
+            return ResourceTarget(bundle: bundle, occurrence: row, side: side, archiveDigest: archiveDigest, main: main)
         }
     }
 
@@ -257,11 +290,28 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
         public let bundle: AppBundle
         public let occurrence: Occurrence
         public let side: ComparisonSide
+        public let archiveDigest: String?
         fileprivate let main: File?
 
         public func verifiedURL(in app: URL) throws -> URL {
             let selected = try HostnameEvidence.matchingBundle(app, saved: bundle, main: main, file: occurrence.file)
             return try occurrence.file.verifiedResource(in: selected)
+        }
+
+        public func verifiedSnapshot(in app: URL) throws -> VerifiedSnapshot {
+            do {
+                let selected = try HostnameEvidence.matchingBundle(app, saved: bundle, main: main, file: occurrence.file)
+                return try occurrence.file.resourceSnapshot(in: selected)
+            } catch { throw VerificationError.resourceUnverified }
+        }
+
+        /// Copy the verified resource before the extractor removes or unmounts the source app.
+        public func verifiedSnapshot(fromArchive archive: URL) async throws -> VerifiedSnapshot {
+            guard let archiveDigest else { throw CaskArtifactFetcher.FetchError.archiveMismatch }
+            return try await CaskArtifactFetcher.withMatchingArchive(at: archive, expectedSHA256: archiveDigest,
+                                                                      preferredAppName: bundle.url.lastPathComponent) { app in
+                try verifiedSnapshot(in: app)
+            }
         }
     }
 
@@ -352,6 +402,7 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
     /// A missing file can be compared only if its own inventory finished.
     func inventoryCovers(executable: Bool) -> Bool {
         limits.allSatisfy { reason in
+            if Self.isTokenScopeNote(reason) { return true }
             switch reason {
             case "Resource count limit", "Incomplete resource inventory", "Resource inventory unavailable",
                  "Resource unavailable", "Resource outside selected bundle": return executable
@@ -594,17 +645,55 @@ struct HostnameSample: Hashable, Sendable {
     private static func isPortSuffix(_ character: unichar) -> Bool {
         (65...90).contains(character) || (97...122).contains(character) || character == 95
     }
-    private static let hostnamePlaceholder = try! NSRegularExpression(pattern: #"(?i)(?:%[@s]|\$?\{[a-z0-9_]+\})\."#)
+    private static let hostnamePlaceholder = try! NSRegularExpression(pattern: #"(?i)(?:%[@svd]|\$?\{[a-z0-9_]+\})\."#)
+    /// Mask placeholders before splitting userinfo: the at sign in "%@" belongs to the placeholder.
+    private mutating func recordHostnameTemplate(in authority: String) -> Bool {
+        let masked = Self.hostnamePlaceholder.stringByReplacingMatches(in: authority,
+            range: NSRange(authority.startIndex..., in: authority), withTemplate: "~.")
+        guard masked != authority, let hostPort = masked.split(separator: "@", omittingEmptySubsequences: false).last,
+              let host = hostPort.split(separator: ":", maxSplits: 1).first, host.contains("~.") else { return false }
+        let example = host.replacingOccurrences(of: "~.", with: "x.")
+        if DomainValidator.isRegisteredHostname(example.hasSuffix(".") ? String(example.dropLast()) : example) {
+            limits.insert(HostnameEvidence.templateNote)
+        }
+        return true
+    }
     private static let networkSchemes: Set<String> = [
         "http", "https", "ws", "wss", "mqtt", "mqtts", "ftp", "ftps", "sftp", "ssh", "tcp", "tls",
-        "imap", "imaps", "smtp", "smtps", "ldap", "ldaps", "amqp", "amqps", "grpc", "grpcs"
+        "imap", "imaps", "smtp", "smtps", "ldap", "ldaps", "amqp", "amqps", "grpc", "grpcs",
+        "redis", "rediss", "postgres", "postgresql", "mysql", "mongodb", "mongodb+srv",
+        "socks", "socks4", "socks5", "socks5h", "rtmp", "rtmps", "rtsp", "rtsps", "git", "git+ssh"
     ]
-    private static let tokens = try! NSRegularExpression(
-        pattern: #"(?i)((?:(?:[a-z][a-z0-9+.-]*:)?(?:\\?/){2}|(?:[a-z][a-z0-9+.-]*%3a)?(?:%2f){2})(?:\\\/|[^\s"'<>\\])*)|((?:applinks|webcredentials|activitycontinuation|appclips):[^\s"'<>\\]+)|\\[nrt]|(?:mailto:|[/?#])[^\s"'<>]*|((?:%[@s]|\$?\{[a-z0-9_]+\})\.[a-z0-9][a-z0-9.-]*)|([a-z0-9][a-z0-9_.-]*)(?::([0-9]+))?"#)
+    // Capture groups are URL, associated domain, template, host, and numeric port.
+    private static let urlPrefix = #"(?:[a-z][a-z0-9+.-]*(?::|%(?:25)*3a))?(?:\\?/|%(?:25)*2f){2}"#
+    private static let urlTail = #"(?:\\\/|\\(?:u[0-9a-f]{4}|["\\])(?=[^\s"'<>])|[^\s"'<>\\?#])*(?:[?#](?:\\[^\r\n]|[^\s"'<>\\])*)?"#
+    private static let tokenPatterns = [
+        "(" + urlPrefix + urlTail + ")",
+        #"((?:applinks|webcredentials|activitycontinuation|appclips):[^\s"'<>\\]+)"#,
+        #"\\[nrt]|(?:mailto:|[/?#])[^\s"'<>]*"#,
+        #"((?:%[@svd]|\$?\{[a-z0-9_]+\})\.[a-z0-9][a-z0-9.-]*)"#,
+        #"([a-z0-9][a-z0-9_.-]*)(?::([0-9]+)(?:[/?#](?:\\[^\r\n]|[^\s"'<>\\])*)?)?"#
+    ]
+    private static let tokens = try! NSRegularExpression(pattern: tokenPatterns.joined(separator: "|"), options: .caseInsensitive)
+    private static let plainURLStart = try! NSRegularExpression(pattern: #"^(?:[a-z][a-z0-9+.-]*:)?//"#, options: .caseInsensitive)
+    // An unqualified filename and source line can be identical to a two-label domain and port.
+    private static let sourceSuffixes: Set<Substring> = ["sh", "md", "py", "cc", "rs", "so", "app", "pl", "js", "ts", "go", "cs", "c", "h", "m", "swift"]
+
+    private static func normalizedURL(_ token: String) -> String? {
+        var value = token.replacingOccurrences(of: #"\/"#, with: "/")
+        for depth in 0...2 {
+            let prefix = String(value.prefix(260))
+            if plainURLStart.firstMatch(in: prefix, range: NSRange(prefix.startIndex..., in: prefix)) != nil { return value }
+            guard depth < 2, let decoded = value.removingPercentEncoding, decoded != value else { return nil }
+            value = decoded
+        }
+        return nil
+    }
 
     mutating func collect(_ text: String, encoding: String, offset: Int? = nil,
                           stride: Int = 1, plistKey: String? = nil, bareHosts: Bool = true,
-                          wholeBareLiteral: Bool = false, truncatedEnd: Bool = false, documentType: NSRange? = nil) {
+                          wholeBareLiteral: Bool = false, truncatedEnd: Bool = false, documentType: NSRange? = nil,
+                          nonHostFields: [NSRange] = []) {
         guard text.utf8.contains(46) else { return }
         let ns = text as NSString
         Self.tokens.enumerateMatches(in: text, range: NSRange(location: 0, length: ns.length)) { match, _, stop in
@@ -613,19 +702,24 @@ struct HostnameSample: Hashable, Sendable {
             let rawHost: String
             let isURL = match.range(at: 1).location != NSNotFound
             let association = match.range(at: 2).location != NSNotFound
-            let hostPort = match.range(at: 5).location != NSNotFound
+            let numericSuffix = match.range(at: 5).location != NSNotFound
+            let numericHost = numericSuffix ? ns.substring(with: match.range(at: 4)).lowercased().split(separator: ".") : []
+            let ambiguousLine = numericHost.last.map { Self.sourceSuffixes.contains($0) } == true
+                && (numericHost.count == 2 || numericHost.first.map { DomainValidator.reverseDNSRoots.contains(String($0)) } == true)
+            let hostPort = numericSuffix && !ambiguousLine
             let explicit = isURL || association || hostPort
+            if !explicit, nonHostFields.contains(where: { NSLocationInRange(match.range.location, $0) }) { return }
             if match.range(at: 3).location != NSNotFound {
-                limits.insert("Templated hostname outside scan scope")
+                _ = recordHostnameTemplate(in: token)
                 return
             }
             if isURL {
                 // JSON may escape solidi. Keep match.range in source coordinates.
-                let lower = token.lowercased()
-                let encoded = lower.hasPrefix("%2f%2f") || lower.range(of: #"^[a-z][a-z0-9+.-]*%3a%2f%2f"#, options: .regularExpression) != nil
-                guard let decoded = encoded ? token.removingPercentEncoding : token else { return }
-                let url = decoded.replacingOccurrences(of: #"\/"#, with: "/")
-                    .trimmingCharacters(in: Self.urlTerminators)
+                guard let decoded = Self.normalizedURL(token) else {
+                    limits.insert(HostnameEvidence.encodingNote)
+                    return
+                }
+                let url = decoded.trimmingCharacters(in: Self.urlTerminators)
                 if url.hasPrefix("//"), match.range.location > 0 {
                     let before = ns.character(at: match.range.location - 1)
                     guard let scalar = UnicodeScalar(before),
@@ -634,17 +728,17 @@ struct HostnameSample: Hashable, Sendable {
                 // Look only inside the authority for a template. A placeholder in a query is unrelated.
                 if url.contains("%") || url.contains("{"), let start = url.range(of: "//")?.upperBound {
                     let authority = String(url[start...].prefix { $0 != "/" && $0 != "?" && $0 != "#" })
-                    let masked = Self.hostnamePlaceholder.stringByReplacingMatches(in: authority,
-                        range: NSRange(authority.startIndex..., in: authority), withTemplate: "~.")
-                    if masked != authority, masked.split(separator: "@").last?.contains("~.") == true {
-                        limits.insert("Templated hostname outside scan scope")
-                        return
-                    }
+                    if recordHostnameTemplate(in: authority) { return }
                 }
-                guard let parts = URLComponents(string: url), let name = parts.encodedHost else { return }
+                // Parse only the authority. Escaped payloads still belong to the URL token
+                // even when their spelling would be rejected by URLComponents.
+                guard let start = url.range(of: "//")?.upperBound else { return }
+                let end = url[start...].firstIndex { "/?#\\".contains($0) } ?? url.endIndex
+                let address = String(url[..<end]).trimmingCharacters(in: Self.urlTerminators)
+                guard let parts = URLComponents(string: address), let name = parts.encodedHost else { return }
                 if !url.hasPrefix("//"), !Self.networkSchemes.contains(parts.scheme?.lowercased() ?? "") {
                     if parts.scheme?.lowercased() != "file", DomainValidator.isRegisteredHostname(name.lowercased()) {
-                        limits.insert("Unsupported URL scheme")
+                        limits.insert(HostnameEvidence.schemeNote)
                     }
                     return
                 }
@@ -655,13 +749,13 @@ struct HostnameSample: Hashable, Sendable {
                 rawHost = (authority.hasPrefix("*.") ? authority.dropFirst(2) : authority).lowercased()
             } else {
                 // Ignore relative paths, fragments, queries and mailto payloads as a unit.
-                guard match.range(at: 4).location != NSNotFound, hostPort || bareHosts, !wholeBareLiteral || match.range == NSRange(location: 0, length: ns.length) else { return }
+                guard match.range(at: 4).location != NSNotFound, hostPort || bareHosts, hostPort || !wholeBareLiteral || match.range == NSRange(location: 0, length: ns.length) else { return }
                 // A path component can be a valid DNS name (for example an
                 // Xcode target ending in .build). It is not a bare hostname.
                 let start = match.range.location, end = NSMaxRange(match.range)
                 if start > 0, Self.pathOrEmailDelimiters.contains(ns.character(at: start - 1)) { return }
                 if end < ns.length, Self.pathOrEmailDelimiters.contains(ns.character(at: end)) { return }
-                if hostPort {
+                if numericSuffix {
                     let port = ns.substring(with: match.range(at: 5))
                     guard let number = UInt16(port), number > 0,
                           end == ns.length || !Self.isPortSuffix(ns.character(at: end)) else { return }
@@ -687,7 +781,7 @@ struct HostnameSample: Hashable, Sendable {
                 }
                 if candidates.count == 1, let one = candidates.first {
                     slice = one.slice
-                    if !explicit, let ranges = one.bareStringRanges,
+                    if !explicit || hostPort, let ranges = one.bareStringRanges,
                        !ranges.contains(where: { $0.contains(location) && $0.contains(location + length - 1) }) {
                         return
                     }

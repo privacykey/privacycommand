@@ -106,6 +106,21 @@ final class ExtractionReachTests: XCTestCase {
                       "binary-plist string should be walked, got \(r.urls)")
     }
 
+    func testDocumentTypeFieldsDoNotTurnUniformTypeIdentifiersIntoHostnames() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let info: [String: Any] = ["UTExportedTypeDeclarations": [["UTTypeConformsTo": ["public.data", "type.example.org"]]],
+                                   "Hostname": "type.example.org", "URL": "https://docs.example.org/"]
+        for format in [PropertyListSerialization.PropertyListFormat.xml, .binary] {
+            try PropertyListSerialization.data(fromPropertyList: info, format: format, options: 0)
+                .write(to: root.appendingPathComponent("Info.plist"))
+            let matches = EmbeddedResourceScanner.scan(root: root).evidence.files.flatMap(\.matches)
+            XCTAssertEqual(Set(matches.filter { $0.metadataOnly != true }.map(\.host)), ["type.example.org", "docs.example.org"])
+            XCTAssertEqual(matches.first { $0.host == "type.example.org" }?.count, 1)
+        }
+    }
+
     func testResourceScanner_ignoresNonConfigExtensions() throws {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("pcres-\(UUID().uuidString)")

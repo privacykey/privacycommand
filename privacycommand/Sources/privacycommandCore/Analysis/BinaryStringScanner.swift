@@ -16,6 +16,7 @@ public enum BinaryStringScanner {
         var sample = HostnameSample()
     }
 
+    static let packedGoScopeNote = "Packed Go strings without a supported in-prefix string header may be missed"
     public static let defaultExecutableByteLimit = 64 * 1024 * 1024
     /// A bundle's embedded-executable pass can read at most 512 MiB beyond
     /// its extraction prefixes for whole-file identification.
@@ -76,7 +77,8 @@ public enum BinaryStringScanner {
                             timeoutSeconds: TimeInterval? = nil) -> Result {
         let prefix = Data(bytes.prefix(defaultExecutableByteLimit))
         let truncated = prefix.count < bytes.count
-        var result = scan(data: prefix, symbols: symbols, truncatedEnd: truncated, expired: expiration(after: timeoutSeconds))
+        var result = scan(data: prefix, symbols: symbols, truncatedEnd: truncated, expired: expiration(after: timeoutSeconds),
+                          slices: MachOInspector.evidenceSlices(in: prefix, fileSize: bytes.count))
         if truncated { result.sample.limits.insert("Byte limit") }
         return result
     }
@@ -96,10 +98,25 @@ public enum BinaryStringScanner {
 
         bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             let data = raw.bindMemory(to: UInt8.self)
+            let packedURLs = goURLRanges(in: raw, slices: slices, expired: expired, limits: &result.sample.limits)
+            var next = packedURLs.makeIterator()
+            var packed = next.next()
             var position = 0
             var start = 0
             while position < data.count {
                 if expired?() == true { result.sample.limits.insert("Scan deadline"); break }
+                if let literal = packed, position == literal.lowerBound {
+                    if position - start >= 4 {
+                        ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolSet,
+                               into: &result, encoding: "ASCII", offset: start)
+                    }
+                    ingest(String(decoding: data[literal], as: UTF8.self), symbols: symbolSet,
+                           into: &result, encoding: "ASCII", offset: position)
+                    position = literal.upperBound
+                    start = position
+                    packed = next.next()
+                    continue
+                }
                 let byte = data[position]
                 if byte < 0x20 || byte >= 0x7f {
                     if position - start >= 4 {
@@ -142,6 +159,79 @@ public enum BinaryStringScanner {
             result.sample.coverage.append(.init(mode: "UTF-16LE", offset: 0, length: position))
         }
         return result
+    }
+
+    /// Recover physical HTTP(S) literal boundaries from Go headers in the bytes already read.
+    /// Sorting by file location makes repeated references count once and gives an outer URL
+    /// precedence over any reference to a substring of its path, query or fragment.
+    private static func goURLRanges(in data: UnsafeRawBufferPointer, slices: [MachOInspector.EvidenceSlice],
+                                    expired: (() -> Bool)?, limits: inout Set<String>) -> [Range<Int>] {
+        guard slices.contains(where: \.isGo) else { return [] }
+        limits.insert(packedGoScopeNote)
+        var candidates = Set<Range<Int>>()
+        var budget = data.count
+        for slice in slices {
+            guard let table = slice.goStrings, table.literals.lowerBound < data.count else { continue }
+            let poolEnd = min(table.literals.upperBound, data.count)
+            for section in table.headerSections {
+                // Pointer alignment is relative to the slice, including for fat files.
+                let padding = (8 - (section.lowerBound - slice.slice.offset) % 8) % 8
+                let end = min(data.count, section.upperBound)
+                guard end - section.lowerBound >= 16 + padding else { continue }
+                for pos in stride(from: section.lowerBound + padding, through: end - 16, by: 8) {
+                    if (pos - section.lowerBound - padding) % 4096 == 0, expired?() == true {
+                        limits.insert("Scan deadline")
+                        return []
+                    }
+                    // Also bound repeated ranges in a malformed Mach-O section table.
+                    guard budget >= 8, candidates.count < 4096 else {
+                        limits.insert("Go string-header scan limit")
+                        break
+                    }
+                    budget -= 8
+                    let address = data.loadUnaligned(fromByteOffset: pos, as: UInt64.self)
+                    guard address >= table.address, address - table.address < UInt64(poolEnd - table.literals.lowerBound) else { continue }
+                    let start = table.literals.lowerBound + Int(address - table.address)
+                    let count = data.loadUnaligned(fromByteOffset: pos + 8, as: UInt64.self)
+                    guard (10...8192).contains(count), count <= UInt64(poolEnd - start), data[start] == 104 else { continue }
+                    let literal = start..<(start + Int(count))
+                    if data[literal].starts(with: "https://".utf8) || data[literal].starts(with: "http://".utf8) {
+                        candidates.insert(literal)
+                    }
+                }
+            }
+        }
+        let ordered = candidates.sorted {
+            $0.lowerBound == $1.lowerBound ? $0.upperBound > $1.upperBound : $0.lowerBound < $1.lowerBound
+        }
+        var accepted: [Range<Int>] = []
+        for literal in ordered {
+            if expired?() == true { limits.insert("Scan deadline"); break }
+            let previousEnd = accepted.last?.upperBound ?? 0
+            guard literal.lowerBound >= previousEnd,
+                  independentGoURL(at: literal.lowerBound, since: previousEnd, in: data),
+                  data[literal].allSatisfy({ (0x21...0x7e).contains($0) && $0 != 34 && $0 != 39 && $0 != 60 && $0 != 62 && $0 != 92 })
+            else { continue }
+            accepted.append(literal)
+        }
+        return accepted
+    }
+
+    /// An inner URL may have its own string header. If the outer URL has no header,
+    /// keep the ordinary tokenizer's ownership of the path/query instead of splitting it.
+    private static func independentGoURL(at start: Int, since previousEnd: Int, in data: UnsafeRawBufferPointer) -> Bool {
+        let lower = max(previousEnd, start - 1024)
+        var i = start
+        while i > lower {
+            i -= 1
+            switch data[i] {
+            case 0...0x20, 0x7f...0xff, 34, 39, 60, 62:
+                if i == previousEnd || data[i - 1] != 92 { return true }
+            case 35, 37, 47, 58, 63, 64, 92: return false // # % / : ? @ and backslash
+            default: continue
+            }
+        }
+        return lower == previousEnd
     }
 
     /// Scan many Mach-Os and merge their results. Used to cover EMBEDDED code —

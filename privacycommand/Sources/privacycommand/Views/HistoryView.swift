@@ -26,14 +26,18 @@ struct RecentRunsList: View {
         } else {
             VStack(spacing: 0) {
                 ForEach(rows) { meta in
-                    RecentRow(meta: meta)
-                        .contextMenu {
-                            Button("Reveal in Finder") { reveal(meta) }
-                            Button("Delete", role: .destructive) {
-                                coordinator.deleteRun(id: meta.id)
-                            }
+                    Button {
+                        coordinator.loadFromStore(id: meta.id)
+                    } label: {
+                        RecentRow(meta: meta)
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button("Reveal in Finder") { reveal(meta) }
+                        Button("Delete", role: .destructive) {
+                            coordinator.deleteRun(id: meta.id)
                         }
-                        .onTapGesture { coordinator.loadFromStore(id: meta.id) }
+                    }
                     Divider()
                 }
             }

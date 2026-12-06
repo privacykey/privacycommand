@@ -62,6 +62,7 @@ final class HostnameSliceComparisonTests: XCTestCase {
             XCTAssertEqual(row.kind, .sliceChanged)
             XCTAssertEqual(row.architecture, "arm64")
             XCTAssertEqual(row.sliceChange, kind)
+            XCTAssertEqual(row.explicitAuthority, true)
             XCTAssertEqual(row.path, path)
             XCTAssertEqual(row.host, host)
             XCTAssertFalse(row.inconclusive)
@@ -84,6 +85,8 @@ final class HostnameSliceComparisonTests: XCTestCase {
         XCTAssertEqual(rows.count, 2)
         let changed = try XCTUnwrap(rows.first { $0.architecture == "arm64" })
         XCTAssertEqual(changed.sliceChange, .formsChanged)
+        XCTAssertEqual(changed.explicitAuthority, false)
+        XCTAssertEqual(rows.first { $0.architecture == "x86_64" }?.explicitAuthority, true)
         XCTAssertEqual(changed.earlierSliceForms, ["URL authority"])
         XCTAssertEqual(changed.laterSliceForms, ["bare candidate"])
         XCTAssertEqual(changed.completeSliceForms, true)
@@ -128,6 +131,9 @@ final class HostnameSliceComparisonTests: XCTestCase {
         XCTAssertEqual(diff(both, unlocated).hostnameChanges.map(\.sliceChange), [.earlierOnly])
         let capped = try mutatingFile(x86Hit) { $0["limits"] = ["Occurrence limit"] }
         XCTAssertEqual(diff(both, capped).hostnameChanges.map(\.sliceChange), [.earlierOnly])
+        let scoped = try mutatingFile(x86Hit) { $0["limits"] = ["Unsupported URL scheme", "Templated hostname outside scan scope"] }
+        XCTAssertEqual(diff(both, scoped).hostnameChanges.map(\.sliceChange), [.occurrenceRemoved])
+        XCTAssertEqual(diff(scoped, both).hostnameChanges.map(\.sliceChange), [.occurrenceAdded])
 
         // A byte cap in a third slice leaves the two fully searched slices comparable.
         let three = try evidence([(intel, true), (arm, true), (7, false)])

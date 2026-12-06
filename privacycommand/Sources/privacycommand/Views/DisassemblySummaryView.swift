@@ -366,36 +366,7 @@ struct DisassemblySummaryView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 case .ready(let summary, let tool, let limits, let references):
-                    if selectedHostname == nil {
-                        HStack(spacing: 16) {
-                            statBox(value: "\(summary.totalInstructions)", label: "instructions")
-                            statBox(value: "\(summary.totalFunctions)", label: "functions")
-                            statBox(value: "\(summary.externalCalls.count)", label: "call symbols")
-                            statBox(value: "\(summary.networkCallSites.count)", label: "network sites")
-                        }
-                    }
-                    Text(([tool] + limits).joined(separator: " · "))
-                        .font(.caption2).foregroundStyle(.tertiary)
-                    if let references, let host = selectedHostname, references.total > 0 {
-                        Text("Instructions referencing a string containing \(host)").font(.subheadline.bold())
-                        ForEach(references.shown, id: \.address) { ref in
-                            let kind = ref.isObjectiveCString ? "Objective-C string" : "literal pool string"
-                            let form = ref.isURLAuthority ? "URL authority" : "hostname"
-                            Text("0x" + String(ref.address, radix: 16) + " · " + kind + " · " + form
-                                 + (ref.inLongerText ? " in longer text" : ""))
-                                .font(.caption.monospaced()).textSelection(.enabled)
-                        }
-                        if references.total > references.shown.count {
-                            Text("Showing \(references.shown.count) of \(references.total) annotated instructions.")
-                        }
-                        Text("These addresses refer to strings in the selected slice. Network use requires separate evidence.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else if let host = selectedHostname {
-                        Text("No direct instruction annotation for \(host) was found in the disassembly examined. Indirect references through data such as global pointers can remain unresolved.")
-                            .font(.callout)
-                    }
-                    networkCallSitesCard(summary)
-                    if selectedHostname == nil { literalsCard(summary) }
+                    completedDisassembly(summary, tool: tool, limits: limits, references: references)
                 case .unavailable(let why):
                     Text(why)
                         .font(.caption).foregroundStyle(.secondary)
@@ -406,6 +377,51 @@ struct DisassemblySummaryView: View {
             }
             .padding(8)
         }
+    }
+
+    @ViewBuilder
+    private func completedDisassembly(_ summary: DisassemblyAnalyzer.Summary, tool: String, limits: [String],
+                                      references: DisassemblyAnalyzer.HostnameReferences?) -> some View {
+        if selectedHostname == nil {
+            HStack(spacing: 16) {
+                statBox(value: "\(summary.totalInstructions)", label: "instructions")
+                statBox(value: "\(summary.totalFunctions)", label: "functions")
+                statBox(value: "\(summary.externalCalls.count)", label: "call symbols")
+                statBox(value: "\(summary.networkCallSites.count)", label: "network sites")
+            }
+        }
+        Text(([tool] + limits).joined(separator: " · "))
+            .font(.caption2).foregroundStyle(.tertiary)
+        hostnameReferences(references)
+        networkCallSitesCard(summary)
+        if selectedHostname == nil { literalsCard(summary) }
+    }
+
+    @ViewBuilder
+    private func hostnameReferences(_ references: DisassemblyAnalyzer.HostnameReferences?) -> some View {
+        if let references, let host = selectedHostname, references.total > 0 {
+            Text("Instructions referencing a string containing \(host)").font(.subheadline.bold())
+            ForEach(references.shown, id: \.address) { ref in
+                Text(referenceDescription(ref))
+                    .font(.caption.monospaced()).textSelection(.enabled)
+            }
+            if references.total > references.shown.count {
+                Text("Showing \(references.shown.count) of \(references.total) annotated instructions.")
+            }
+            Text("These addresses refer to strings in the selected slice. Network use requires separate evidence.")
+                .font(.caption).foregroundStyle(.secondary)
+        } else if let host = selectedHostname {
+            Text("No direct instruction annotation for \(host) was found in the disassembly examined. Indirect references through data such as global pointers can remain unresolved.")
+                .font(.callout)
+        }
+    }
+
+    private func referenceDescription(_ reference: DisassemblyAnalyzer.HostnameReference) -> String {
+        let address = String(reference.address, radix: 16)
+        let kind = reference.isObjectiveCString ? "Objective-C string" : "literal pool string"
+        let form = reference.isURLAuthority ? "URL authority" : "hostname"
+        let context = reference.inLongerText ? " in longer text" : ""
+        return "0x\(address) · \(kind) · \(form)\(context)"
     }
 
     /// Per-function networking call sites, each with a Ghidra "Decompile"

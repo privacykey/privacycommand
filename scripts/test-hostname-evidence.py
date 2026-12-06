@@ -33,6 +33,10 @@ def check(binary, root):
             r"https:\/\/escaped.example.org\/path.example.org?q=escapedquery.example.org "
             r'<a href=\"https://nightly.iina.io\"> https://newline.example.org\n '
             r'https%3A%2F%2Fpct.example.org%2Fpath%3Fq%3Dprivate.example.com lib//README.md')
+        payload = {"endpoint": 'https://real.example.org/search?q=café&token=private.example.net',
+                   "backup": 'https://fallback.example.org/search?q="a"&token=secret.example.org'}
+        for name, escape in (("Literal", False), ("Escaped", True)):
+            (app / f"Contents/Resources/{name}.json").write_text(json.dumps(payload, ensure_ascii=escape))
     # The incoming Intel slice is byte-for-byte identical to the one in the installed universal app.
     source = root / "fixture.c"
     source.write_text('#include <netdb.h>\n__attribute__((used)) static const char shared[] = "shared.example.net";\nint main(void) { struct addrinfo *a = 0; return getaddrinfo(HOST, "443", 0, &a); }')
@@ -121,6 +125,11 @@ esac
         urls = next(f for f in evidence["files"] if f["path"] == "Contents/Resources/URLs.txt")
         assert {m["host"] for m in urls["matches"]} == {"real.example.org", "escaped.example.org", "nightly.iina.io", "newline.example.org", "pct.example.org"}
         assert all(m["inURL"] for m in urls["matches"])
+        for name in ("Escaped", "Literal"):
+            doc = next(f for f in evidence["files"] if f["path"] == f"Contents/Resources/{name}.json")
+            assert {m["host"] for m in doc["matches"]} == {"real.example.org", "fallback.example.org"}, doc
+            data = (new / doc["path"]).read_bytes()
+            assert all(data[m["offset"]:].startswith(("https://" + m["host"]).encode()) for m in doc["matches"])
     changes = next(s for s in fetched["changedSections"] if s["title"] == "Hostname sources")
     assert all(s["title"] != "Main executable code hints" for s in fetched["changedSections"])
     assert len(changes["added"]) == 1 and "new-api.example.org" in changes["added"][0], changes

@@ -26,6 +26,11 @@ public enum EmbeddedResourceScanner {
         "yaml", "yml", "txt", "config", "ini", "env"
     ]
 
+    // Values in these Info.plist fields identify document types, even when their spelling is a valid domain.
+    private static let fileTypeKeys = ["LSItemContentTypes", "UTTypeIdentifier", "UTTypeConformsTo"]
+    private static let xmlTypeValues = try! NSRegularExpression(pattern:
+        #"<key>\s*(?:"# + fileTypeKeys.joined(separator: "|") + #")\s*</key>\s*(?:<string>[^<&]*</string>|<array>\s*(?:<string>[^<&]*</string>\s*)*</array>)"#)
+
     public static func scan(bundle: AppBundle,
                             maxFiles: Int = 400,
                             maxBytesPerFile: Int = 4 * 1024 * 1024) -> Result {
@@ -85,7 +90,7 @@ public enum EmbeddedResourceScanner {
                 let size = try handle.seekToEnd()
                 try handle.seek(toOffset: 0)
                 let data = try handle.read(upToCount: maxBytesPerFile) ?? Data()
-                ingest(data: data, ext: ext, truncated: UInt64(data.count) < size, into: &result, sample: &sample)
+                ingest(data: data, ext: ext, manifest: url.lastPathComponent == "Info.plist", truncated: UInt64(data.count) < size, into: &result, sample: &sample)
                 sample.finish(data: data, fileSize: Int(clamping: size))
             } catch { sample.limits.insert("Unreadable resource") }
             result.evidence.record(url, in: root, executable: false, sample: sample)
@@ -94,12 +99,12 @@ public enum EmbeddedResourceScanner {
         return result
     }
 
-    private static func ingest(data bytes: Data, ext: String, truncated: Bool, into r: inout Result, sample: inout HostnameSample) {
+    private static func ingest(data bytes: Data, ext: String, manifest: Bool, truncated: Bool, into r: inout Result, sample: inout HostnameSample) {
         let isPlist = ext == "plist" || ext == "strings"
         let binaryPlist = isPlist && bytes.starts(with: "bplist".utf8)
         let wideText = bytes.starts(with: [0xff, 0xfe]) || bytes.starts(with: [0xfe, 0xff])
         if isPlist, let obj = try? PropertyListSerialization.propertyList(from: bytes, options: [], format: nil) {
-            walkPlist(obj, into: &r, sample: &sample, collect: binaryPlist, bareHosts: ext != "strings", path: nil)
+            walkPlist(obj, into: &r, sample: &sample, manifest: manifest, collect: binaryPlist, bareHosts: ext != "strings", path: nil)
         } else if binaryPlist {
             sample.limits.insert("Unreadable binary plist")
         }
@@ -119,18 +124,19 @@ public enum EmbeddedResourceScanner {
         let mode = (wideText ? "UTF-16" : "UTF-8") + (bareHosts ? " hostnames and URLs" : " URLs")
         sample.coverage = [.init(mode: mode, offset: 0, length: bytes.count)]
         let declaration = (isPlist || ext == "xml") ? text.range(of: #"(?s)^\s*(?:<\?xml[^?]*\?>\s*)?<!DOCTYPE\s+[\w.-]+\s+(?:SYSTEM\s+|PUBLIC\s+["'][^"'<>]*["']\s+)["'][^"'<>\[\]]+["']\s*>"#, options: .regularExpression) : nil
+        let typeValues = manifest ? xmlTypeValues.matches(in: text, range: NSRange(text.startIndex..., in: text)).map(\.range) : []
         sample.collect(text, encoding: wideText ? "UTF-16 text" : "Text", offset: wideText ? nil : 0,
-                       bareHosts: bareHosts, truncatedEnd: truncated, documentType: declaration.map { NSRange($0, in: text) })
+                       bareHosts: bareHosts, truncatedEnd: truncated, documentType: declaration.map { NSRange($0, in: text) }, nonHostFields: typeValues)
     }
 
     private static func walkPlist(_ obj: Any, into r: inout Result, sample: inout HostnameSample,
-                                  collect: Bool, bareHosts: Bool, path: String?) {
+                                  manifest: Bool, collect: Bool, bareHosts: Bool, path: String?) {
         switch obj {
         case let s as String:
             extractText(s, into: &r)
             if collect { sample.collect(s, encoding: "Binary plist", plistKey: path, bareHosts: bareHosts) }
         case let arr as [Any]:
-            for (i, v) in arr.enumerated() { walkPlist(v, into: &r, sample: &sample, collect: collect, bareHosts: bareHosts, path: (path ?? "") + "[\(i)]") }
+            for (i, v) in arr.enumerated() { walkPlist(v, into: &r, sample: &sample, manifest: manifest, collect: collect, bareHosts: bareHosts, path: (path ?? "") + "[\(i)]") }
         case let dict as [String: Any]:
             for k in dict.keys.sorted() {
                 extractText(k, into: &r)
@@ -140,7 +146,7 @@ public enum EmbeddedResourceScanner {
                 if let v = dict[k] {
                     // Localisation identifiers such as "window.photos" can be syntactically valid DNS names.
                     let stringKey = ["localization", "localizationkey", "localizedstringkey"].contains(k.lowercased())
-                    walkPlist(v, into: &r, sample: &sample, collect: collect, bareHosts: bareHosts && !stringKey, path: child)
+                    walkPlist(v, into: &r, sample: &sample, manifest: manifest, collect: collect, bareHosts: bareHosts && !stringKey && !(manifest && fileTypeKeys.contains(k)), path: child)
                 }
             }
         default: break
