@@ -192,7 +192,7 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
 
     public static let currentVersion = 1
     /// Extraction and retention rules used to compare saved scans.
-    static let currentScannerRevision = 15
+    static let currentScannerRevision = 16
     public internal(set) var scannerRevision: Int? = Self.currentScannerRevision
     public private(set) var resourceExtensions: [String]? = EmbeddedResourceScanner.supportedExtensions.sorted()
     public let version: Int
@@ -701,19 +701,21 @@ struct HostnameSample: Hashable, Sendable {
     // when HTML whitespace separates the name, equals sign and opening quote.
     private static let markupSpace = #"[ \t\n\f\r]"#
     private static let markupName = #"[^ \t\n\f\r\x00"'<>/=]++"#
-    private static let markupValue = #""[^"]*+"|'[^']*+'|[^ \t\n\f\r"'=<>`]++"#
+    // An equals sign inside an unquoted URL (for example, a query parameter)
+    // is part of the HTML attribute value until whitespace or the closing bracket.
+    private static let markupValue = #""[^"]*+"|'[^']*+'|[^ \t\n\f\r"'<>`]++"#
     private static let markupEquals = markupSpace + "*+=" + markupSpace + "*+"
     private static let markupTag = "<[a-z][a-z0-9:._-]*+(?:" + markupSpace + "++" + markupName
         + "(?:" + markupEquals + "(?:" + markupValue + "))?)*+" + markupSpace + "*+/?+>"
     private static let markupAttributes = try! NSRegularExpression(
-        pattern: markupSpace + "++" + markupName + markupEquals + #"(?:"([^"]*+)"|'([^']*+)'|([^ \t\n\f\r"'=<>`]++))"#, options: .caseInsensitive)
+        pattern: markupSpace + "++" + markupName + markupEquals + #"(?:"([^"]*+)"|'([^']*+)'|([^ \t\n\f\r"'<>`]++))"#, options: .caseInsensitive)
     private static let structuredPattern = (["(" + urlPrefix + structuredAuthority + "(?:" + fieldPayloadStart + structuredPayload + ")?)"] + tokenPatterns.dropFirst()).joined(separator: "|")
     private static let structuredValueTokens = try! NSRegularExpression(pattern: structuredPattern, options: .caseInsensitive)
     private static let structuredTokens = try! NSRegularExpression(pattern: structuredPattern + "|(" + markupTag + ")", options: .caseInsensitive)
-    // In ordinary text an angle-enclosed hostname is also a valid tag name. Require
-    // a quote in the start tag, whose full grammar then establishes an attribute value.
+    // Require an attribute assignment and a complete start tag in prose and binary
+    // strings. This also leaves angle-enclosed hostnames available as bare text.
     private static let textTokensWithMarkup = try! NSRegularExpression(
-        pattern: tokenPatterns.joined(separator: "|") + #"|((?=<[^<>"']*+["'])"# + markupTag + ")", options: .caseInsensitive)
+        pattern: tokenPatterns.joined(separator: "|") + #"|((?=<[^<>"'=]*+=)"# + markupTag + ")", options: .caseInsensitive)
     private static let possibleAuthorityEntity = try! NSRegularExpression(
         pattern: #"^(?:[a-z][a-z0-9+.-]*:)?//[^/?#\s]*?&(?:#[xX]?[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);"#, options: .caseInsensitive)
 
@@ -842,7 +844,7 @@ struct HostnameSample: Hashable, Sendable {
                           stride: Int = 1, plistKey: String? = nil, bareHosts: Bool = true,
                           wholeBareLiteral: Bool = false, truncatedEnd: Bool = false, documentType: NSRange? = nil,
                           nonHostFields: [NSRange] = [], jsonResource: Bool = false, boundedURL: Bool = false,
-                          markupResource: Bool = false) {
+                          textMarkup: Bool = false) {
         let json = jsonResource ? JSONInput.resource : (wholeBareLiteral || encoding == "Text"
             ? Self.embeddedJSON(text, truncated: truncatedEnd) : nil)
         if let json {
@@ -852,7 +854,8 @@ struct HostnameSample: Hashable, Sendable {
         }
         collectTokens(text, encoding: encoding, offset: offset, stride: stride, plistKey: plistKey, bareHosts: bareHosts,
                       wholeBareLiteral: wholeBareLiteral, truncatedEnd: truncatedEnd, documentType: documentType,
-                      nonHostFields: nonHostFields, jsonString: encoding == "Binary plist", boundedURL: boundedURL, markupResource: markupResource)
+                      nonHostFields: nonHostFields, jsonString: encoding == "Binary plist", boundedURL: boundedURL,
+                      textMarkup: textMarkup || wholeBareLiteral)
     }
 
     enum JSONInput { case resource, container, clipped, ambiguousEscapes }
@@ -1047,15 +1050,15 @@ struct HostnameSample: Hashable, Sendable {
                                         bareHosts: Bool, wholeBareLiteral: Bool, truncatedEnd: Bool = false,
                                         documentType: NSRange? = nil, nonHostFields: [NSRange] = [],
                                         jsonString: Bool = false, sourceBytes: [Int]? = nil,
-                                        boundedURL: Bool = false, embeddedMarkup: Bool = true, markupResource: Bool = false) {
+                                        boundedURL: Bool = false, embeddedMarkup: Bool = true, textMarkup: Bool = false) {
         // A percent-encoded hostname can lack a literal dot in the entire input.
         guard text.utf8.contains(46) || (text.utf8.contains(37) && text.range(of: "2e", options: .caseInsensitive) != nil)
-                || ((jsonString || markupResource) && embeddedMarkup && text.utf8.contains(60) && text.utf8.contains(38))
+                || ((jsonString || textMarkup) && embeddedMarkup && text.utf8.contains(60) && text.utf8.contains(38))
                 || (text.utf8.contains(58) && text.range(of: "mongodb", options: .caseInsensitive) != nil) else { return }
         let ns = text as NSString
         var tokens = Self.tokens
         if jsonString { tokens = embeddedMarkup ? Self.structuredTokens : Self.structuredValueTokens }
-        else if markupResource, text.utf8.contains(60) { tokens = Self.textTokensWithMarkup }
+        else if textMarkup, text.utf8.contains(60) { tokens = Self.textTokensWithMarkup }
         var standalone = false
         if jsonString || boundedURL, text.utf8.contains(47) || text.utf8.contains(37),
            let prefix = Self.fieldPrefix.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) {
@@ -1143,7 +1146,7 @@ struct HostnameSample: Hashable, Sendable {
                     limits.insert(HostnameEvidence.encodingNote)
                     return
                 }
-                if markupResource {
+                if textMarkup {
                     let end = NSMaxRange(match.range)
                     if end < ns.length, ns.character(at: end) == 60, let host = decoded.range(of: "//")?.upperBound,
                        decoded[host...].contains(where: { "/?#".contains($0) }) {

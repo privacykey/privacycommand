@@ -523,6 +523,9 @@ public enum DisassemblyAnalyzer {
     static func isHostLike(_ raw: String) -> Bool {
         let s = raw.trimmingCharacters(in: .whitespaces)
         if s.contains("://") || HostnameSample.startsWithURL(s) { return true }
+        // Entity-encoded links may have no literal URL prefix or dot. The shared
+        // hostname parser validates the tag and extracts only its authority.
+        if s.utf8.contains(60), s.utf8.contains(38), s.utf8.contains(61) { return true }
         if s.first == "{" || s.first == "[", HostnameSample.embeddedJSON(s, truncated: false) != nil { return true }
         // Bare domain — share the scanner's validator so a real IANA TLD and a
         // non-reverse-DNS first label are required here too (no bundle IDs /

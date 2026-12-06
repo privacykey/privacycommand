@@ -98,6 +98,32 @@ final class JSONHostnameEvidenceTests: XCTestCase {
         }
     }
 
+    func testUnquotedHTMLAttributesRetainOnlyTheAuthorityAndOriginalBytes() throws {
+        let uris = ["https://one&#46;example.org/feed",
+                    "https://one&#46;example.org/feed?token=private.example.net",
+                    "https&colon;&sol;&sol;one&period;example&period;org&sol;feed&quest;t&equals;private.example.net"]
+        for uri in uris {
+            let tag = "<a disabled href = " + uri + ">Read</a>"
+            for quote in ["", "'"] {
+                let text = "📖 " + tag.replacingOccurrences(of: uri, with: quote + uri + quote)
+                for (encoding, bom) in [(String.Encoding.utf8, [UInt8]()), (.utf16LittleEndian, [0xff, 0xfe])] {
+                    let bytes = Data(bom) + (try XCTUnwrap(text.data(using: encoding)))
+                    let file = try resource(bytes, name: "links.txt")
+                    let expected = try XCTUnwrap(uri.data(using: encoding))
+                    XCTAssertEqual(file.matches.map(\.host), ["one.example.org"])
+                    XCTAssertEqual(file.matches.first?.inURL, true)
+                    XCTAssertEqual(file.matches.first?.offset, bytes.range(of: expected)?.lowerBound)
+                    XCTAssertEqual(file.matches.first?.byteLength, expected.count)
+                    XCTAssertTrue(file.complete)
+                }
+            }
+        }
+        let unknown = "<a href=https://one&custom;example.org/feed>"
+        let partial = try resource(Data(unknown.utf8), name: "links.txt")
+        XCTAssertTrue(partial.matches.isEmpty)
+        XCTAssertEqual(partial.limits, ["Unresolved HTML entity"])
+    }
+
     func testPlainTextEntityDecodingRequiresACompleteStartTag() throws {
         for quote in ["'", "\""] {
             let url = "https://user.example.net&#64;one&#46;example.org/a?x=private.example.net"

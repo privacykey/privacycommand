@@ -67,6 +67,9 @@ def check(binary, root):
         article = json.dumps({"html": "<a href='https://zzlinks.example.org/a?next=https://private.example.net/'>more</a>"})
         handle.write("\n__attribute__((used, noinline)) int embedded_link(void) { struct addrinfo *a = 0; "
                      f"return getaddrinfo({json.dumps(article)}, \"443\", 0, &a); }}\n")
+        direct_link = "<a href=https&colon;&sol;&sol;zzdirect&period;example&period;org&quest;t&equals;private.example.net>"
+        handle.write("\n__attribute__((used, noinline)) int direct_link(void) { struct addrinfo *a = 0; "
+                     f"return getaddrinfo({json.dumps(direct_link)}, \"443\", 0, &a); }}\n")
         handle.write("\n#if defined(__arm64__)\n")
         for i, value in enumerate(demo_paths):
             handle.write(f'__attribute__((used)) static const char path{i}[] = "{value}";\n')
@@ -150,6 +153,13 @@ esac
     article_hints = [h for h in installed["nearbyCodeHints"] if h["function"] == "_embedded_link"]
     assert {h["architecture"] for h in article_hints} == {"arm64", "x86_64"}
     assert all(h["nearbyHostnames"] == ["zzlinks.example.org"] for h in article_hints), article_hints
+    for arch in ("arm64", "x86_64"):
+        direct = json.loads(run("inspect", saved, "fixture", "installed", "zzdirect.example.org", component,
+                                "--arch", arch, "--app", old, "--json"))
+        assert direct["instructionReferences"]["total"] >= 1 and direct["nearbyFunctions"] == ["_direct_link"], direct
+    direct_hints = [h for h in installed["nearbyCodeHints"] if h["function"] == "_direct_link"]
+    assert {h["architecture"] for h in direct_hints} == {"arm64", "x86_64"}
+    assert all(h["nearbyHostnames"] == ["zzdirect.example.org"] for h in direct_hints), direct_hints
     resource = json.loads(run("inspect", saved, "fixture", "incoming", "new-api.example.org",
                               "Contents/Resources/Settings.txt", "--json"))
     assert resource["source"] == "resource" and resource["match"]["offset"] >= 0 and resource["verifiedArchiveSHA256"] == declared
@@ -259,7 +269,7 @@ esac
     reformatted = markup.replace("href=", "href = ").replace("manual.", "manual&#46;").replace("help.", "help&#x2e;")
     (new / links).write_text(json.dumps({"html": reformatted}))
     (old / text_links).write_text(markup)
-    (new / text_links).write_text(reformatted)
+    (new / text_links).write_text(reformatted.replace('"', ""))
     # Exercise the different incoming authority forms through a saved upgrade.
     endpoint = new / "Contents/Resources/Protocols.txt"
     endpoint.write_text("mqtts://user:secret@broker.newvendor.org:8883/?token=secret.example.org "
