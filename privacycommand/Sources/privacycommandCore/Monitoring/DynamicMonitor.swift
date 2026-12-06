@@ -133,17 +133,7 @@ public actor DynamicMonitor {
         let networkEvents = events.compactMap { e -> NetworkEvent? in
             if case .network(let n) = e { return n } else { return nil }
         }
-        let topHosts = Dictionary(grouping: networkEvents, by: { $0.remoteHostname ?? $0.remoteEndpoint.address })
-            .map { (host, evs) in
-                HostFrequency(
-                    host: host,
-                    bytesSent: evs.reduce(0) { $0 + $1.bytesSent },
-                    bytesReceived: evs.reduce(0) { $0 + $1.bytesReceived },
-                    connectionCount: evs.count
-                )
-            }
-            .sorted { $0.connectionCount > $1.connectionCount }
-            .prefix(20)
+        let topHosts = HostFrequency.summarize(networkEvents).prefix(20)
 
         let topCats = Dictionary(grouping: fileEvents, by: { $0.category })
             .map { PathCategoryCount(category: $0.key, count: $0.value.count) }

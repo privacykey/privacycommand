@@ -73,12 +73,11 @@ public enum ArchClass: String, Codable, Hashable, Sendable, CaseIterable, Identi
         }
     }
 
-    /// Classify from the raw arch strings `MachOInspector` emits
-    /// (`"arm64"` — which also covers arm64e — `"x86_64"`, `"i386"`, `"ppc"`).
+    /// Classify the slice names emitted by MachOInspector, including CPU subtypes.
     public static func classify(_ archs: [String]) -> ArchClass {
         let set = Set(archs)
-        let hasArm = set.contains("arm64") || set.contains("arm64e")
-        let hasIntel = set.contains("x86_64")
+        let hasArm = !set.isDisjoint(with: ["arm64", "arm64e", "arm64.x1", "arm64e.x1"])
+        let hasIntel = !set.isDisjoint(with: ["x86_64", "x86_64h"])
         if hasArm && hasIntel { return .universal }
         if hasArm { return .appleSilicon }
         if hasIntel { return .intel }

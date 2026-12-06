@@ -79,6 +79,35 @@ eval "$(privacycommand completion zsh)"
 
 `preview` inspects Homebrew casks *before* you update them. It runs read-only `brew` queries but never `brew upgrade`, never blocks an update, and exits 0 whenever it completes. `upgrade --max-risk <limit>` turns that into a gate: it downloads each incoming build, and a cask whose build scores at or below the limit (`low`, `medium`, `high`, `critical`, or a score 0–100) is upgraded through `brew`, while anything riskier is held for you to review — on a terminal it asks about each held app, and the exit status says whether something is still held. Many people keep it behind an alias, `alias update='privacycommand upgrade --max-risk medium'`, so a routine update only stops for the apps worth a look. To build the CLI from source instead, see [CONTRIBUTING.md](CONTRIBUTING.md#the-privacycommand-cli).
 
+### Investigate a hostname change
+
+The fetched upgrade preview names the executable or resource where a hostname changed. To inspect an executable, use the hostname and path from its change row. For example, a Maccy upgrade introduced a reference to `sparkle-project.org` in Sparkle’s updater.
+
+```sh
+privacycommand preview --fetch --json maccy > maccy-review.json
+privacycommand inspect maccy-review.json maccy incoming sparkle-project.org Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate
+```
+
+The command verifies the incoming archive against the saved digest, then inspects a private copy of the recorded executable slice. Use `--app /path/to/App.app` to verify a local component instead. For an earlier build, select `installed` and supply its app with `--app`. The output reports annotated instruction addresses, nearby named networking functions and disassembly coverage. Add `--json` for structured output.
+
+In the desktop Static tab, inspecting a hostname in an executable shows any instructions annotated with a reference to a matching literal in the verified slice. This can identify a reference even in a stripped executable. Choose another recorded architecture to compare slices. In the upgrade comparison, a changed resource can show its saved location and reveal its verified file in Finder. Network use and caller names require separate evidence.
+
+In the desktop Network tab, a connection with a TLS server name can show files containing that exact hostname in the selected static scan. The lookup identifies where the string occurred. It leaves the connection’s caller and build identity open.
+
+### Hostname evidence and scan limits
+
+For a single app, `privacycommand audit <app> --json` includes the file index in `hostnameEvidence` and per-function `nearbyCodeHints`. A bare hostname candidate is weaker evidence than a URL authority. Neither establishes that the app connected.
+
+Hostname extraction scans fixed prefixes of up to 64 MiB for the main executable and 16 MiB for each embedded executable, with a 512 MiB total prefix budget for embedded files. ASCII and UTF-16LE scans cover the same prefix. For executables with a readable section table, bare candidates come from string and constant data sections. Explicit network URL authorities can also appear elsewhere in the file. The index includes hostnames with a numeric port in text and stored executable strings, and URLs using protocols such as MQTT, FTP, SSH, Redis and PostgreSQL. A MongoDB connection string with multiple seeds yields each valid hostname at the shared connection-string location. A spelling like `render.cc:1234` can identify a source line and stays a bare candidate unless a URL supplies the scheme. Info.plist document-type identifiers are excluded from bare-hostname evidence in their declared fields.
+
+For Go binaries, the scanner can recover packed HTTP(S) strings with readable pointer-and-length records. Coverage notes identify unsupported URL schemes, unresolved hostname templates and packed strings whose boundaries were unavailable. JSON hostname evidence uses decoded string values. XML resources recognize numeric character references and the five predefined XML entities. Both retain locations in the original file bytes.
+
+For URLs in structured text, the path, query and fragment can contain private text. If one field could be a URL with a path or a list of endpoints, the scan reports “Ambiguous URL list in a structured field” and records the first confirmed authority. Separate array items keep their own hostnames and locations. In free-form text, whitespace can separate a URL from a bare hostname candidate. A bare candidate is a string found in that file. The index records byte limits and omitted content.
+
+For an upgrade, `privacycommand preview --fetch --json <cask>` includes `fetched.hostnameChanges`. Each row has a hostname, bundle-relative path, change kind, metadata flag and display text. For an earlier-file loss, `laterOtherFileCount` gives the number of other later paths retaining the hostname. Treat it as a lower bound when `laterScanComplete` is false. A `sliceChanged` row identifies the affected architecture and whether a slice, a hostname occurrence or the form of a hostname changed. Each recorded slice and form has its own count and representative byte coordinate in `sliceOccurrences`. An `authorityChanged` row marks a change between a bare candidate and an explicit URL authority or associated-domain entry in the same file. `earlierOnly` and `laterOnly` indicate incomplete coverage. `installedHostnameEvidence` and `incomingHostnameEvidence` carry the locations and file coverage for both sides. `installedMainExecutableSHA256` identifies the installed main executable when hashing succeeds. `incomingArtifactSHA256` identifies the archive used for extraction. If Homebrew declares a checksum, privacycommand verifies the archive before opening it and records the result in `matchesDeclaredSHA256`. A mismatch stops the comparison.
+
+To check a scanner change against saved public upgrades, run `python3 scripts/check-hostname-replay.py previous.json current.json` on two fetched previews of the same builds. It verifies the build digests, compares explicit authorities by cask, side, file and recorded architecture-specific form, and reports missing evidence. It also flags conclusive changes that became inconclusive and build-wide additions that weakened to a file-only finding. With two `audit --json` reports, the same command compares the main executable after checking its full SHA-256.
+
 ## Docs
 
 There is no docs site yet. What exists lives in the repo:

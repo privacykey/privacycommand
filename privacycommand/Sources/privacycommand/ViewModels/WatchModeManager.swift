@@ -111,7 +111,7 @@ final class WatchModeManager: ObservableObject {
 
         // 1. New hosts.
         for case .network(let n) in coordinator.events {
-            let host = n.remoteHostname ?? n.tlsSNI ?? n.remoteEndpoint.address
+            let host = n.connectionHostname ?? n.remoteEndpoint.address
             guard !host.isEmpty, !seenHosts.contains(host) else { continue }
             seenHosts.insert(host)
             if !seedingOnly {
@@ -273,7 +273,7 @@ struct WatchModeChange: Identifiable, Hashable {
         case .surprisingFile(let f):
             return "Surprising file event: \((f.path as NSString).lastPathComponent)"
         case .surprisingNetwork(let n):
-            return "Surprising connection: \(n.remoteHostname ?? n.remoteEndpoint.address)"
+            return "Surprising connection · \(n.observedEndpointLabel)"
         case .liveProbe(let p):
             return p.kind.rawValue
         case .resourceSpike(let s):

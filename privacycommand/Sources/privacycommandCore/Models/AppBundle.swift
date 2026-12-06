@@ -30,6 +30,7 @@ public struct AppBundle: Codable, Hashable, Sendable {
     public let bundleID: String?
     public let bundleName: String?
     public let bundleVersion: String?
+    public let buildNumber: String?
     public let executableURL: URL
     public let architectures: [String]   // e.g. ["arm64", "x86_64"]
     public let minimumSystemVersion: String?
@@ -45,12 +46,14 @@ public struct AppBundle: Codable, Hashable, Sendable {
         architectures: [String],
         minimumSystemVersion: String?,
         layout: Layout = .standard,
-        platform: Platform = .macOS
+        platform: Platform = .macOS,
+        buildNumber: String? = nil
     ) {
         self.url = url
         self.bundleID = bundleID
         self.bundleName = bundleName
         self.bundleVersion = bundleVersion
+        self.buildNumber = buildNumber
         self.executableURL = executableURL
         self.architectures = architectures
         self.minimumSystemVersion = minimumSystemVersion
@@ -97,7 +100,7 @@ public struct AppBundle: Codable, Hashable, Sendable {
     // MARK: - Codable (backward compatible)
 
     private enum CodingKeys: String, CodingKey {
-        case url, bundleID, bundleName, bundleVersion, executableURL
+        case url, bundleID, bundleName, bundleVersion, buildNumber, executableURL
         case architectures, minimumSystemVersion, layout, platform
     }
 
@@ -106,6 +109,7 @@ public struct AppBundle: Codable, Hashable, Sendable {
         url = try c.decode(URL.self, forKey: .url)
         bundleID = try c.decodeIfPresent(String.self, forKey: .bundleID)
         bundleName = try c.decodeIfPresent(String.self, forKey: .bundleName)
+        buildNumber = try c.decodeIfPresent(String.self, forKey: .buildNumber)
         bundleVersion = try c.decodeIfPresent(String.self, forKey: .bundleVersion)
         executableURL = try c.decode(URL.self, forKey: .executableURL)
         architectures = try c.decodeIfPresent([String].self, forKey: .architectures) ?? []
@@ -166,12 +170,16 @@ public struct AppBundle: Codable, Hashable, Sendable {
     /// wrapped bundle. Prefers the `WrappedBundle` symlink Apple writes, then
     /// falls back to the first `.app` inside `Wrapper/`.
     private static func wrappedInnerBundle(of outer: URL, fm: FileManager) -> URL? {
+        let prefix = outer.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+        func insideOuter(_ child: URL) -> Bool {
+            child.standardizedFileURL.resolvingSymlinksInPath().path.hasPrefix(prefix)
+        }
         let link = outer.appendingPathComponent("WrappedBundle")
         if let dest = try? fm.destinationOfSymbolicLink(atPath: link.path) {
             let resolved = dest.hasPrefix("/")
                 ? URL(fileURLWithPath: dest)
                 : outer.appendingPathComponent(dest).standardizedFileURL
-            if resolved.pathExtension == "app",
+            if insideOuter(resolved), resolved.pathExtension == "app",
                fm.fileExists(atPath: resolved.appendingPathComponent("Info.plist").path) {
                 return resolved
             }
@@ -182,7 +190,7 @@ public struct AppBundle: Codable, Hashable, Sendable {
             return nil
         }
         let entries = (try? fm.contentsOfDirectory(at: wrapperDir, includingPropertiesForKeys: nil)) ?? []
-        return entries.first { $0.pathExtension == "app" }
+        return entries.first { $0.pathExtension == "app" && insideOuter($0) }
     }
 
     /// Resolve a standard `Contents/`-layout macOS bundle.
@@ -250,16 +258,18 @@ public struct AppBundle: Codable, Hashable, Sendable {
         fm: FileManager,
         excludingNames excluded: Set<String> = []
     ) throws -> URL {
-        let candidate = dir.appendingPathComponent(name)
-        if fm.fileExists(atPath: candidate.path) {
-            return candidate
+        let root = bundle.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+        func regularBundleFile(_ url: URL) -> Bool {
+            let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
+            return resolved.path.hasPrefix(root)
+                && (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
         }
+        let candidate = dir.appendingPathComponent(name)
+        if !name.contains("/"), regularBundleFile(candidate) { return candidate }
         let contents = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isRegularFileKey])) ?? []
         let fallback = contents.first { entry in
             guard !excluded.contains(entry.lastPathComponent) else { return false }
-            if excluded.isEmpty { return true }  // Contents/MacOS: anything goes
-            let vals = try? entry.resourceValues(forKeys: [.isRegularFileKey])
-            return vals?.isRegularFile ?? false
+            return regularBundleFile(entry)
         }
         guard let executableURL = fallback else {
             throw AppBundleError.executableMissing(bundle)
@@ -287,7 +297,8 @@ public struct AppBundle: Codable, Hashable, Sendable {
             architectures: archs,
             minimumSystemVersion: minimumSystemVersion,
             layout: layout,
-            platform: platform
+            platform: platform,
+            buildNumber: plist["CFBundleVersion"] as? String
         )
     }
 }

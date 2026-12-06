@@ -80,6 +80,7 @@ public actor GhidraDecompiler {
     public func decompile(binary: URL,
                           function: String,
                           address: String? = nil,
+                          verifiedSHA256: String? = nil,
                           timeout: TimeInterval = 600) async throws -> Decompilation {
         guard let headless = Self.locateAnalyzeHeadless() else {
             throw DecompileError.ghidraNotInstalled
@@ -90,9 +91,27 @@ public actor GhidraDecompiler {
         let scriptsDir  = try Self.cacheSubdir("ghidra-scripts", fm: fm)
         let outDir      = try Self.cacheSubdir("ghidra-out", fm: fm)
 
-        // One project per binary *content* → analysis cost is paid once, and
-        // replacing the binary at a path invalidates its stale project.
-        let projectName  = "pc_\(Self.projectKey(for: binary, fm: fm))"
+        // For an evidence-bearing inspection the project must correspond to
+        // the selected bytes even if size, path and timestamp were reused.
+        var input = binary
+        var snapshotDir: URL?
+        defer { if let snapshotDir { try? fm.removeItem(at: snapshotDir) } }
+        let key: String
+        if let verifiedSHA256 {
+            let dir = fm.temporaryDirectory.appendingPathComponent("pc-component-" + UUID().uuidString)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            snapshotDir = dir
+            input = dir.appendingPathComponent(binary.lastPathComponent)
+            try fm.copyItem(at: binary, to: input)
+            let properties = try input.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard properties.isRegularFile == true, properties.isSymbolicLink != true,
+                  try ProvenanceReader.sha256(of: input) == verifiedSHA256
+            else { throw HostnameEvidence.VerificationError.unverified }
+            key = verifiedSHA256 + "_" + Self.stableHash(binary.lastPathComponent)
+        } else {
+            key = Self.projectKey(for: binary, fm: fm)
+        }
+        let projectName = "pc_\(key)"
         let projectFile  = projectsDir.appendingPathComponent("\(projectName).gpr")
         let alreadyImported = fm.fileExists(atPath: projectFile.path)
 
@@ -103,15 +122,15 @@ public actor GhidraDecompiler {
         // The script writes the C (or a marker line) into this file; we read
         // it rather than scraping analyzeHeadless's noisy stdout.
         let outFile = outDir.appendingPathComponent(
-            "\(projectName)_\(Self.stableHash(function)).c")
-        try? fm.removeItem(at: outFile)
+            "\(projectName)_\(UUID().uuidString).c")
+        defer { try? fm.removeItem(at: outFile) }
 
         var args = [projectsDir.path, projectName]
         if alreadyImported {
             // Reopen the analysed program without re-analysing it.
             args += ["-process", binary.lastPathComponent, "-noanalysis"]
         } else {
-            args += ["-import", binary.path]
+            args += ["-import", input.path]
         }
         args += ["-scriptPath", scriptsDir.path,
                  "-postScript", Self.postScriptName, function, outFile.path, address ?? ""]

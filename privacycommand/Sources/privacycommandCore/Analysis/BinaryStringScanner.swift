@@ -4,10 +4,8 @@ import Foundation
 /// suggest the use of privacy-sensitive frameworks, plus collects URLs,
 /// domains, and hard-coded paths.
 ///
-/// We deliberately use a streaming `String(decoding:as:)` over chunks rather
-/// than shelling out to `strings(1)` so that this works in a sandboxed test
-/// runner. We **do** also support shelling out to `strings(1)` as a fast path
-/// for very large binaries when the user is running outside a sandbox.
+/// The normal audit reads a fixed prefix of each file. The same bytes receive the
+/// same ASCII and UTF-16LE passes when apps are audited individually or in a batch.
 public enum BinaryStringScanner {
 
     public struct Result: Hashable, Sendable {
@@ -15,17 +13,59 @@ public enum BinaryStringScanner {
         public var urls: Set<String> = []
         public var domains: Set<String> = []
         public var paths: Set<String> = []
+        var sample = HostnameSample()
     }
 
-    /// Scan a single Mach-O on disk. Caps work at `maxBytes` and `timeoutSeconds`.
+    static let packedGoScopeNote = "Packed Go strings without a supported in-prefix string header may be missed"
+    static let chainedGoScopeNote = "Packed Go string pointers may be missed because chained fixups extend beyond the scanned prefix"
+    public static let defaultExecutableByteLimit = 64 * 1024 * 1024
+    /// A bundle's embedded-executable pass can read at most 512 MiB beyond
+    /// its extraction prefixes for whole-file identification.
+    private static let embeddedIdentityTailBudget = 512 * 1024 * 1024
+
+    /// Callers may explicitly request a time-limited scan. Normal audits use only byte limits.
     public static func scan(
         executable url: URL,
         symbols: [String] = defaultPrivacySymbols,
-        maxBytes: Int = 64 * 1024 * 1024,
-        timeoutSeconds: TimeInterval = 5
+        maxBytes: Int = defaultExecutableByteLimit,
+        timeoutSeconds: TimeInterval? = nil,
+        captureFullIdentity: Bool = false
     ) -> Result {
-        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { return Result() }
-        return scan(data: data.prefix(maxBytes), symbols: symbols, timeoutSeconds: timeoutSeconds)
+        var budget = captureFullIdentity ? ExecutableIdentity.maxFileSize : 0
+        return scan(executable: url, symbols: symbols, maxBytes: maxBytes,
+                    timeoutSeconds: timeoutSeconds, remainingIdentityBytes: &budget, identifyWithoutHits: captureFullIdentity)
+    }
+
+    static func scan(executable url: URL, symbols: [String], maxBytes: Int,
+                     timeoutSeconds: TimeInterval?, remainingIdentityBytes: inout Int, identifyWithoutHits: Bool = false) -> Result {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return unreadable() }
+        defer { try? handle.close() }
+        do {
+            let identity = remainingIdentityBytes > 0 ? ExecutableIdentity(handle) : nil
+            let size = try handle.seekToEnd()
+            try handle.seek(toOffset: 0)
+            let data = maxBytes > 0 ? try handle.read(upToCount: maxBytes) ?? Data() : Data()
+            let fileSize = Int(clamping: size)
+            var result = scan(data: data, symbols: symbols, truncatedEnd: data.count < fileSize,
+                              expired: expiration(after: timeoutSeconds),
+                              slices: MachOInspector.evidenceSlices(in: data, fileSize: fileSize))
+            result.sample.finish(data: data, fileSize: fileSize, identifyWithoutHits: identifyWithoutHits)
+            let tailLength = fileSize - data.count
+            if result.sample.sha256 != nil, let identity, identity.size == fileSize,
+               tailLength > 0, tailLength <= remainingIdentityBytes {
+                remainingIdentityBytes -= tailLength
+                if let full = try? identity.digest(on: handle, prefix: data), identity.stillNames(url) {
+                    result.sample.fullSHA256 = full
+                }
+            }
+            return result
+        } catch { return unreadable() }
+    }
+
+    private static func unreadable() -> Result {
+        var result = Result()
+        result.sample.limits.insert("Unreadable executable")
+        return result
     }
 
     /// Core scan over an arbitrary byte buffer. Extracts ASCII strings (a la
@@ -35,54 +75,297 @@ public enum BinaryStringScanner {
     /// lightly-obfuscated endpoints still surface.
     public static func scan(data bytes: some DataProtocol,
                             symbols: [String] = defaultPrivacySymbols,
-                            timeoutSeconds: TimeInterval = 5) -> Result {
+                            timeoutSeconds: TimeInterval? = nil) -> Result {
+        let prefix = Data(bytes.prefix(defaultExecutableByteLimit))
+        let truncated = prefix.count < bytes.count
+        var result = scan(data: prefix, symbols: symbols, truncatedEnd: truncated, expired: expiration(after: timeoutSeconds),
+                          slices: MachOInspector.evidenceSlices(in: prefix, fileSize: bytes.count))
+        if truncated { result.sample.limits.insert("Byte limit") }
+        return result
+    }
+
+    private static func expiration(after seconds: TimeInterval?) -> (() -> Bool)? {
+        guard let seconds else { return nil }
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        return { ProcessInfo.processInfo.systemUptime >= deadline }
+    }
+
+    static func scan(data bytes: Data, symbols: [String] = defaultPrivacySymbols,
+                     truncatedEnd: Bool = false, expired: (() -> Bool)?, slices: [MachOInspector.EvidenceSlice] = []) -> Result {
         var result = Result()
+        result.sample.binarySlices = slices
+        result.sample.slices = slices.map(\.slice)
         let symbolSet = Set(symbols)
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
 
-        // Pass 1 -- ASCII printable runs.
-        var current = [UInt8]()
-        current.reserveCapacity(256)
-        for b in bytes {
-            if Date() > deadline { break }
-            if b >= 0x20 && b < 0x7F {
-                current.append(b)
-            } else {
-                if current.count >= 4, let s = String(bytes: current, encoding: .ascii) {
-                    ingest(s, symbols: symbolSet, into: &result)
-                }
-                current.removeAll(keepingCapacity: true)
+        bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let data = raw.bindMemory(to: UInt8.self)
+            let packedURLs = goURLRanges(in: raw, slices: slices, expired: expired, limits: &result.sample.limits)
+            var next = packedURLs.makeIterator()
+            var packed = next.next()
+            var position = 0
+            var start = 0
+            var utf8End = 0, checkedThrough = 0
+            let machO = slices.contains { $0.slice.headerRead == true }
+            let goPools = slices.compactMap { $0.goStrings?.literals }
+            func boundedString(_ begin: Int, _ end: Int, stride: Int = 1) -> Bool {
+                guard machO else { return false }
+                let begins = begin == 0 || (begin >= stride && data[begin - 1] == 0 && data[begin - stride] == 0)
+                let ends = (end == data.count && !truncatedEnd) ||
+                    (end <= data.count - stride && data[end] == 0 && data[end + stride - 1] == 0)
+                return begins && ends
             }
-        }
-        if current.count >= 4, let s = String(bytes: current, encoding: .ascii) {
-            ingest(s, symbols: symbolSet, into: &result)
-        }
+            var pendingUTF8: (start: Int, text: String, json: HostnameSample.JSONInput?)?
+            func finishUTF8() {
+                if let pendingUTF8, position == utf8End {
+                    if let input = pendingUTF8.json {
+                        result.sample.collectJSON(pendingUTF8.text, encoding: "UTF-8", offset: pendingUTF8.start, stride: 1,
+                                                  plistKey: nil, bareHosts: true, wholeBareLiteral: true,
+                                                  truncated: truncatedEnd && utf8End == data.count, input: input)
+                    } else {
+                        result.sample.collect(pendingUTF8.text, encoding: "UTF-8", offset: pendingUTF8.start,
+                                              wholeBareLiteral: true, boundedURL: true)
+                    }
+                }
+                pendingUTF8 = nil
+            }
+            while position < data.count {
+                if expired?() == true { result.sample.limits.insert("Scan deadline"); break }
+                if pendingUTF8 != nil, position == utf8End { finishUTF8() }
+                if let literal = packed, position == literal.lowerBound {
+                    if position - start >= 4 {
+                        ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolSet,
+                               into: &result, encoding: "ASCII", offset: start, collectEvidence: start >= utf8End)
+                    }
+                    ingest(String(decoding: data[literal], as: UTF8.self), symbols: symbolSet,
+                           into: &result, encoding: "ASCII", offset: position, boundedURL: true)
+                    position = literal.upperBound
+                    start = position
+                    packed = next.next()
+                    continue
+                }
+                let byte = data[position]
+                if byte < 0x20 || byte >= 0x7f {
+                    // A JSON document or NUL-delimited URL can contain UTF-8 or whitespace.
+                    // Keep its full bounds for evidence, and its ASCII runs for the other scanners.
+                    if start >= checkedThrough, position > start, position - start < HostnameSample.maxJSONBytes,
+                       byte >= 0x80 || byte == 9 || byte == 10 || byte == 13 {
+                        let opensContainer = data[start] == 123 || data[start] == 91
+                        let goPool = opensContainer ? goPools.first { $0.contains(start) } : nil
+                        let bound = min(start + HostnameSample.maxJSONBytes, packed?.lowerBound ?? data.count,
+                                        goPool?.upperBound ?? data.count, data.count)
+                        let isJSON = opensContainer && (goPool == nil || Self.startsJSONContainer(data[start..<bound]))
+                        let prefix = data[start..<min(position, start + 260)]
+                        let isURL = !isJSON && machO && (start == 0 || data[start - 1] == 0) &&
+                            (prefix.contains(47) || prefix.contains(37)) &&
+                            HostnameSample.startsWithURL(String(decoding: prefix, as: UTF8.self))
+                        if (isJSON || isURL) && position < bound {
+                            let remaining = data[position..<bound]
+                            let jsonEnd = isJSON && goPool != nil ? Self.goJSONLineEnd(data[start..<bound]) : nil
+                            let end = jsonEnd ?? (isURL ? remaining.firstIndex(of: 0) :
+                                remaining.firstIndex { $0 < 32 && $0 != 9 && $0 != 10 && $0 != 13 }) ?? bound
+                            checkedThrough = end
+                            if end > position, end < bound || end == data.count || end == packed?.lowerBound || end == goPool?.upperBound,
+                               let text = String(bytes: data[start..<end], encoding: .utf8) {
+                                let input = isJSON ? HostnameSample.embeddedJSON(text, truncated: truncatedEnd && end == data.count) : nil
+                                if input != nil || (isURL && boundedString(start, end)) {
+                                    pendingUTF8 = (start, text, input)
+                                    utf8End = end
+                                }
+                            }
+                        }
+                    }
+                    if position - start >= 4 {
+                        ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolSet,
+                               into: &result, encoding: "ASCII", offset: start, collectEvidence: start >= utf8End,
+                               boundedURL: boundedString(start, position))
+                    }
+                    start = position + 1
+                }
+                position += 1
+            }
+            if pendingUTF8 != nil { finishUTF8() }
+            if position - start >= 4 {
+                ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolSet,
+                       into: &result, encoding: "ASCII", offset: start, truncatedEnd: truncatedEnd || position < data.count,
+                       collectEvidence: start >= utf8End, boundedURL: boundedString(start, position))
+            }
+            result.sample.coverage.append(.init(mode: "ASCII", offset: 0, length: position))
 
-        // Pass 2 -- UTF-16LE wide runs: a printable ASCII byte followed by 0x00.
-        // (We only decode the ASCII subset -- sufficient for the endpoints,
-        // paths, and symbols we care about, which are all ASCII.)
-        var wide = [UInt8]()
-        wide.reserveCapacity(256)
-        var j = bytes.startIndex
-        let hi = bytes.endIndex
-        while j < hi {
-            if Date() > deadline { break }
-            let next = bytes.index(after: j)
-            if next < hi, bytes[j] >= 0x20, bytes[j] < 0x7F, bytes[next] == 0 {
-                wide.append(bytes[j])
-                j = bytes.index(after: next)
-            } else {
-                if wide.count >= 4, let s = String(bytes: wide, encoding: .ascii) {
-                    ingest(s, symbols: symbolSet, into: &result)
+            // Scan for narrow ASCII values stored in UTF-16LE, including at odd offsets.
+            var wide = [UInt8]()
+            var wideEnd = 0
+            var pendingWide: (start: Int, text: String)?
+            position = 0
+            func finishWide() {
+                if let record = pendingWide, position >= wideEnd {
+                    result.sample.collect(record.text, encoding: "UTF-16LE", offset: record.start, stride: 2,
+                                          wholeBareLiteral: true, boundedURL: true)
+                    pendingWide = nil
                 }
-                wide.removeAll(keepingCapacity: true)
-                j = next
             }
-        }
-        if wide.count >= 4, let s = String(bytes: wide, encoding: .ascii) {
-            ingest(s, symbols: symbolSet, into: &result)
+            while position < data.count {
+                if expired?() == true { result.sample.limits.insert("Scan deadline"); break }
+                if pendingWide != nil { finishWide() }
+                let byte = data[position]
+                if position + 1 < data.count, byte >= 0x20, byte < 0x7f, data[position + 1] == 0 {
+                    wide.append(byte)
+                    position += 2
+                } else {
+                    if wide.count >= 4 {
+                        let begin = position - 2 * wide.count
+                        let ascii = String(decoding: wide, as: UTF8.self)
+                        if machO, begin >= wideEnd, begin == 0 || (begin >= 2 && data[begin-1] == 0 && data[begin-2] == 0),
+                           position + 1 < data.count, data[position] != 0 || data[position + 1] != 0,
+                           (wide.contains(47) || wide.contains(37)), HostnameSample.startsWithURL(ascii) {
+                            let bound = min(data.count, begin + HostnameSample.maxJSONBytes)
+                            var end = position
+                            while end + 1 < bound, data[end] != 0 || data[end + 1] != 0 { end += 2 }
+                            if end > position, boundedString(begin, end, stride: 2),
+                               let full = String(bytes: data[begin..<end], encoding: .utf16LittleEndian) {
+                                pendingWide = (begin, full)
+                                wideEnd = end
+                            }
+                        }
+                        ingest(ascii, symbols: symbolSet, into: &result, encoding: "UTF-16LE", offset: begin,
+                               collectEvidence: begin >= wideEnd, boundedURL: boundedString(begin, position, stride: 2))
+                    }
+                    wide.removeAll(keepingCapacity: true)
+                    position += 1
+                }
+            }
+            if pendingWide != nil { finishWide() }
+            if wide.count >= 4 {
+                ingest(String(decoding: wide, as: UTF8.self), symbols: symbolSet, into: &result,
+                       encoding: "UTF-16LE", offset: position - 2 * wide.count,
+                       truncatedEnd: truncatedEnd || position < data.count,
+                       collectEvidence: position - 2 * wide.count >= wideEnd,
+                       boundedURL: boundedString(position - 2 * wide.count, position, stride: 2))
+            }
+            result.sample.coverage.append(.init(mode: "UTF-16LE", offset: 0, length: position))
         }
         return result
+    }
+
+    /// Before joining lines in a packed pool, check the JSON opener. Go templates,
+    /// Markdown links and terminal escapes such as `[38;2;…` can otherwise claim
+    /// unrelated strings up to the next NUL when anything in that span has a backslash.
+    private static func startsJSONContainer(_ bytes: Slice<UnsafeBufferPointer<UInt8>>) -> Bool {
+        func whitespace(_ byte: UInt8) -> Bool { byte == 32 || (9...10).contains(byte) || byte == 13 }
+        let item = bytes.dropFirst().drop(while: whitespace)
+        guard let next = item.first else { return false }
+        if bytes.first == 123 { return next == 34 || next == 125 }
+        switch next {
+        case 34, 91, 93, 123: return true
+        case 45, 48...57, 102, 110, 116:
+            let rest = item.drop(while: { (48...57).contains($0) || (97...122).contains($0) || [43, 45, 46, 69].contains($0) })
+                .drop(while: whitespace)
+            return rest.isEmpty || rest.first == 44 || rest.first == 93
+        default: return false
+        }
+    }
+
+    /// A JSON example in Go help text can be followed by unrelated lines in the same
+    /// pool. Keep the closing line (including any trailing garbage) for validation.
+    private static func goJSONLineEnd(_ bytes: Slice<UnsafeBufferPointer<UInt8>>) -> Int? {
+        var closers = [UInt8](), quoted = false, escaped = false
+        for i in bytes.indices {
+            let byte = bytes[i]
+            if byte < 32 && byte != 9 && byte != 10 && byte != 13 { return nil }
+            if quoted {
+                if escaped { escaped = false }
+                else if byte == 92 { escaped = true }
+                else if byte == 34 { quoted = false }
+                continue
+            }
+            switch byte {
+            case 34: quoted = true
+            case 91: closers.append(93)
+            case 123: closers.append(125)
+            case 93, 125:
+                guard closers.popLast() == byte else { return nil }
+                if closers.isEmpty {
+                    return bytes[(i + 1)...].firstIndex { $0 < 32 && $0 != 9 } ?? bytes.endIndex
+                }
+            default: break
+            }
+        }
+        return nil
+    }
+
+    /// Recover physical HTTP(S) literal boundaries from Go headers in the bytes already read.
+    /// Sorting by file location makes repeated references count once and gives an outer URL
+    /// precedence over any reference to a substring of its path, query or fragment.
+    private static func goURLRanges(in data: UnsafeRawBufferPointer, slices: [MachOInspector.EvidenceSlice],
+                                    expired: (() -> Bool)?, limits: inout Set<String>) -> [Range<Int>] {
+        guard slices.contains(where: \.isGo) else { return [] }
+        limits.insert(packedGoScopeNote)
+        if slices.contains(where: { $0.isGo && $0.chainedFixupsOutsidePrefix }) {
+            limits.insert(chainedGoScopeNote)
+        }
+        var candidates = Set<Range<Int>>()
+        var budget = data.count
+        for slice in slices {
+            guard let table = slice.goStrings, table.literals.lowerBound < data.count else { continue }
+            let poolEnd = min(table.literals.upperBound, data.count)
+            for section in table.headerSections {
+                // Pointer alignment is relative to the slice, including for fat files.
+                let padding = (8 - (section.lowerBound - slice.slice.offset) % 8) % 8
+                let end = min(data.count, section.upperBound)
+                guard end - section.lowerBound >= 16 + padding else { continue }
+                for pos in stride(from: section.lowerBound + padding, through: end - 16, by: 8) {
+                    if (pos - section.lowerBound - padding) % 4096 == 0, expired?() == true {
+                        limits.insert("Scan deadline")
+                        return []
+                    }
+                    // Also bound repeated ranges in a malformed Mach-O section table.
+                    guard budget >= 8, candidates.count < 4096 else {
+                        limits.insert("Go string-header scan limit")
+                        break
+                    }
+                    budget -= 8
+                    let address = data.loadUnaligned(fromByteOffset: pos, as: UInt64.self)
+                    guard address >= table.address, address - table.address < UInt64(poolEnd - table.literals.lowerBound) else { continue }
+                    let start = table.literals.lowerBound + Int(address - table.address)
+                    let count = data.loadUnaligned(fromByteOffset: pos + 8, as: UInt64.self)
+                    guard (10...8192).contains(count), count <= UInt64(poolEnd - start), data[start] == 104 else { continue }
+                    let literal = start..<(start + Int(count))
+                    if data[literal].starts(with: "https://".utf8) || data[literal].starts(with: "http://".utf8) {
+                        candidates.insert(literal)
+                    }
+                }
+            }
+        }
+        let ordered = candidates.sorted {
+            $0.lowerBound == $1.lowerBound ? $0.upperBound > $1.upperBound : $0.lowerBound < $1.lowerBound
+        }
+        var accepted: [Range<Int>] = []
+        for literal in ordered {
+            if expired?() == true { limits.insert("Scan deadline"); break }
+            let previousEnd = accepted.last?.upperBound ?? 0
+            guard literal.lowerBound >= previousEnd,
+                  independentGoURL(at: literal.lowerBound, since: previousEnd, in: data),
+                  data[literal].allSatisfy({ (0x21...0x7e).contains($0) && $0 != 34 && $0 != 39 && $0 != 60 && $0 != 62 && $0 != 92 })
+            else { continue }
+            accepted.append(literal)
+        }
+        return accepted
+    }
+
+    /// An inner URL may have its own string header. If the outer URL has no header,
+    /// keep the ordinary tokenizer's ownership of the path/query instead of splitting it.
+    private static func independentGoURL(at start: Int, since previousEnd: Int, in data: UnsafeRawBufferPointer) -> Bool {
+        let lower = max(previousEnd, start - 1024)
+        var i = start
+        while i > lower {
+            i -= 1
+            switch data[i] {
+            case 0...0x20, 0x7f...0xff, 34, 39, 60, 62:
+                if i == previousEnd || data[i - 1] != 92 { return true }
+            case 35, 37, 47, 58, 63, 64, 92: return false // # % / : ? @ and backslash
+            default: continue
+            }
+        }
+        return lower == previousEnd
     }
 
     /// Scan many Mach-Os and merge their results. Used to cover EMBEDDED code —
@@ -94,17 +377,28 @@ public enum BinaryStringScanner {
     public static func scan(executables urls: [URL],
                             symbols: [String] = defaultPrivacySymbols,
                             maxBytesPerFile: Int = 16 * 1024 * 1024,
-                            timeoutSecondsPerFile: TimeInterval = 3,
-                            maxFiles: Int = 600) -> Result {
+                            timeoutSecondsPerFile: TimeInterval? = nil,
+                            maxFiles: Int = 600,
+                            maxTotalBytes: Int = 512 * 1024 * 1024,
+                            onFile: ((URL, Result) -> Void)? = nil) -> Result {
         var merged = Result()
-        for url in urls.prefix(maxFiles) {
-            let r = scan(executable: url, symbols: symbols,
-                         maxBytes: maxBytesPerFile, timeoutSeconds: timeoutSecondsPerFile)
+        var remainingIdentityBytes = onFile == nil ? 0 : embeddedIdentityTailBudget
+        var remainingScanBytes = max(0, maxTotalBytes)
+        for url in urls.prefix(max(0, maxFiles)) {
+            let fileBudget = min(max(0, maxBytesPerFile), remainingScanBytes)
+            var r = scan(executable: url, symbols: symbols, maxBytes: fileBudget,
+                         timeoutSeconds: timeoutSecondsPerFile, remainingIdentityBytes: &remainingIdentityBytes)
+            if fileBudget < maxBytesPerFile, r.sample.bytesRead < (r.sample.size ?? 0) {
+                r.sample.limits.insert("Embedded executable byte budget")
+            }
+            remainingScanBytes -= r.sample.bytesRead
+            onFile?(url, r)
             merged.foundFrameworkSymbols.formUnion(r.foundFrameworkSymbols)
             merged.urls.formUnion(r.urls)
             merged.domains.formUnion(r.domains)
             merged.paths.formUnion(r.paths)
         }
+        if urls.count > maxFiles { merged.sample.limits.insert("Executable count limit") }
         return merged
     }
 
@@ -129,19 +423,25 @@ public enum BinaryStringScanner {
         return false
     }
 
-    private static func ingest(_ s: String, symbols: Set<String>, into r: inout Result, depth: Int = 0) {
+    private static func ingest(_ s: String, symbols: Set<String>, into r: inout Result, depth: Int = 0,
+                               encoding: String, offset: Int? = nil, truncatedEnd: Bool = false,
+                               collectEvidence: Bool = true, boundedURL: Bool = false) {
+        if collectEvidence {
+            r.sample.collect(s, encoding: encoding, offset: offset, stride: encoding == "UTF-16LE" ? 2 : 1,
+                             wholeBareLiteral: true, truncatedEnd: truncatedEnd, boundedURL: boundedURL)
+        }
         // Symbol hits.
         for sym in symbols where Self.containsToken(s, sym) {
             r.foundFrameworkSymbols.insert(sym)
         }
         // URLs (very simple: starts with http(s):// or file:// up to whitespace)
-        if let m = s.range(of: #"https?://[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+"#, options: .regularExpression) {
+        if s.contains("http"), let m = s.range(of: #"https?://[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+"#, options: .regularExpression) {
             r.urls.insert(String(s[m]))
         }
         // Bare domains. `DomainValidator` rejects the look-alikes that used to
         // leak in here — reverse-DNS bundle IDs, cert fields, file names — by
         // requiring a real IANA TLD and a non-reverse-DNS first label.
-        if !s.contains("/") && !s.contains(" "), DomainValidator.isLikelyDomain(s) {
+        if s.utf8.contains(46), !s.contains("/") && !s.contains(" "), DomainValidator.isLikelyDomain(s) {
             r.domains.insert(s.lowercased())
         }
         // Hard-coded paths
@@ -152,23 +452,25 @@ public enum BinaryStringScanner {
         }
         // Lightly-obfuscated endpoints: decode an embedded base64/hex blob one
         // level deep and re-ingest if it's mostly-printable ASCII.
-        if depth == 0 { decodeBlobs(in: s, symbols: symbols, into: &r) }
+        if depth == 0 { decodeBlobs(in: s, symbols: symbols, into: &r, truncatedEnd: truncatedEnd) }
     }
 
     /// Decode a base64 or hex run embedded in `s`; if it decodes to
     /// overwhelmingly printable ASCII, re-ingest it (depth 1 -- recursion-
     /// guarded so a decoded blob can't trigger another decode pass).
-    private static func decodeBlobs(in s: String, symbols: Set<String>, into r: inout Result) {
+    private static func decodeBlobs(in s: String, symbols: Set<String>, into r: inout Result, truncatedEnd: Bool) {
         guard s.utf8.count >= 24 else { return }
         if let m = s.range(of: #"[A-Za-z0-9+/]{24,}={0,2}"#, options: .regularExpression),
            let data = Data(base64Encoded: String(s[m])),
            let decoded = printableASCII(data) {
-            ingest(decoded, symbols: symbols, into: &r, depth: 1)
+            ingest(decoded, symbols: symbols, into: &r, depth: 1, encoding: "Decoded base64",
+                   collectEvidence: !truncatedEnd || m.upperBound < s.endIndex)
         }
         if let m = s.range(of: #"(?:[0-9a-fA-F]{2}){20,}"#, options: .regularExpression),
            let data = hexDecode(String(s[m])),
            let decoded = printableASCII(data) {
-            ingest(decoded, symbols: symbols, into: &r, depth: 1)
+            ingest(decoded, symbols: symbols, into: &r, depth: 1, encoding: "Decoded hex",
+                   collectEvidence: !truncatedEnd || m.upperBound < s.endIndex)
         }
     }
 

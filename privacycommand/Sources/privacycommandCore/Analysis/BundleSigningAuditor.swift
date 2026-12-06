@@ -54,30 +54,34 @@ public enum BundleSigningAuditor {
     /// Every Mach-O file under `root`, by magic-number sniff. Shared with the
     /// secrets scanner so it can scan embedded frameworks/helpers, not just the
     /// main executable.
-    static func enumerateExecutables(in root: URL) -> [URL] {
+    static func enumerateExecutables(in root: URL, onReadError: (() -> Void)? = nil) -> [URL] {
         let fm = FileManager.default
         guard let walker = fm.enumerator(at: root,
                                          includingPropertiesForKeys: [.isRegularFileKey, .isExecutableKey],
-                                         options: [.skipsHiddenFiles]) else {
+                                         options: [.skipsHiddenFiles], errorHandler: { _, _ in onReadError?(); return true }) else {
+            onReadError?()
             return []
         }
         var out: [URL] = []
         for case let url as URL in walker {
             // Cheap pre-filter: only test files (not directories).
-            let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
-            guard values?.isRegularFile == true else { continue }
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey]) else { onReadError?(); continue }
+            guard values.isRegularFile == true else { continue }
             // Read the magic to confirm Mach-O. Avoids wasting `codesign`
             // invocations on resources, plists, and shell scripts.
-            if isMachO(url: url) { out.append(url) }
+            if isMachO(url: url, onReadError: onReadError) { out.append(url) }
         }
         return out
     }
 
-    private static func isMachO(url: URL) -> Bool {
-        guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
+    private static func isMachO(url: URL, onReadError: (() -> Void)? = nil) -> Bool {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { onReadError?(); return false }
         defer { try? fh.close() }
-        guard let head = try? fh.read(upToCount: 4), head.count == 4 else { return false }
-        let magic = head.withUnsafeBytes { $0.load(as: UInt32.self) }
+        let head: Data
+        do { head = try fh.read(upToCount: 4) ?? Data() }
+        catch { onReadError?(); return false }
+        guard head.count == 4 else { return false }
+        let magic = head.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
         // Mach-O thin (32/64) or fat (universal) magics.
         return magic == 0xFEEDFACE || magic == 0xCEFAEDFE
             || magic == 0xFEEDFACF || magic == 0xCFFAEDFE

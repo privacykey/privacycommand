@@ -188,25 +188,39 @@ struct UpdateComparisonSheet: View {
         // ReportDiffer (which already handles missing dynamic data).
         let leftRun = wrap(currentReport, label: "Current bundle")
         let rightRun = wrap(newReport, label: "Downloaded preview")
-        let diff = ReportDiffer().diff(left: leftRun, right: rightRun)
+        let comparison = DesktopRunComparison(left: leftRun, right: rightRun)
+        let diff = comparison.diff
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 headlineCard(diff)
+                if let digest = diff.left.mainExecutableSHA256 {
+                    Text("Installed main executable SHA-256 · " + digest).font(.caption.monospaced()).textSelection(.enabled)
+                }
+                if let digest = diff.right.artifactSHA256 {
+                    Text("Incoming artifact SHA-256 · " + digest)
+                        .font(.caption.monospaced()).textSelection(.enabled)
+                } else {
+                    Text(newReport.hostnameEvidence?.artifactIdentityNote ?? "Incoming archive digest unavailable for this report.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(diff.coverageNotes, id: \.self) { note in
+                    Text(note).font(.caption).foregroundStyle(.secondary)
+                }
                 Text("Static-only comparison — the new version was downloaded but never launched.")
                     .font(.caption).foregroundStyle(.secondary)
 
                 if diff.changedSections.isEmpty {
                     HStack {
                         Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
-                        Text("No tracked differences between the current and new versions.")
+                        Text(diff.coverageNotes.isEmpty ? "No tracked differences between the current and new versions." : "No differences recorded within available coverage.")
                             .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 30)
                     .frame(maxWidth: .infinity)
                 } else {
                     ForEach(diff.changedSections) { section in
-                        sectionView(section)
+                        sectionView(section, comparison: comparison)
                     }
                 }
             }
@@ -305,21 +319,19 @@ struct UpdateComparisonSheet: View {
         }
     }
 
-    private func sectionView(_ s: ReportDiff.DiffSection) -> some View {
+    private func sectionView(_ s: ReportDiff.DiffSection, comparison: DesktopRunComparison) -> some View {
         GroupBox(label: HStack {
             Text(s.title)
             Text("\(s.totalChanges) change\(s.totalChanges == 1 ? "" : "s")")
                 .font(.caption).foregroundStyle(.secondary)
         }) {
             VStack(alignment: .leading, spacing: 4) {
-                if !s.added.isEmpty {
-                    diffList("Added", items: s.added, color: .green, symbol: "plus")
-                }
-                if !s.removed.isEmpty {
-                    diffList("Removed", items: s.removed, color: .red, symbol: "minus")
-                }
-                if !s.modified.isEmpty {
-                    modifiedList("Modified — build token only", changes: s.modified)
+                if let rows = comparison.diff.hostnamePreview(for: s) {
+                    HostnameChangePreview(rows: rows, section: s, comparison: comparison)
+                } else {
+                    if !s.added.isEmpty { diffList("Added", items: s.added, color: .green, symbol: "plus") }
+                    if !s.removed.isEmpty { diffList("Removed", items: s.removed, color: .red, symbol: "minus") }
+                    if !s.modified.isEmpty { modifiedList(s.modifiedLabel, changes: s.modified) }
                 }
             }
             .padding(8)
@@ -365,8 +377,7 @@ struct UpdateComparisonSheet: View {
             ForEach(items, id: \.self) { item in
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Image(systemName: symbol).font(.caption2).foregroundStyle(color)
-                    Text(item).font(.callout)
-                        .lineLimit(2).truncationMode(.middle)
+                    Text(item).font(.callout).textSelection(.enabled)
                 }
             }
         }

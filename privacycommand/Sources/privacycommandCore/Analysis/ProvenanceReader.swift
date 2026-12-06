@@ -152,3 +152,30 @@ public enum ProvenanceReader {
         )
     }
 }
+
+/// Private, stable input shared by archive extraction and the reported digest.
+public final class ArtifactSnapshot: Sendable {
+    public let url: URL
+    private let directory: URL
+
+    public init(copying source: URL) throws {
+        let fm = FileManager.default
+        directory = fm.temporaryDirectory.appendingPathComponent("privacycommand-artifact-" + UUID().uuidString)
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        url = directory.appendingPathComponent(source.lastPathComponent)
+        do {
+            let resolved = source.resolvingSymlinksInPath()
+            guard try resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw CocoaError(.fileReadUnsupportedScheme)
+            }
+            try fm.copyItem(at: resolved, to: url)
+            let type = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard type.isRegularFile == true, type.isSymbolicLink != true else { throw CocoaError(.fileReadUnknown) }
+        } catch {
+            try? fm.removeItem(at: directory)
+            throw error
+        }
+    }
+
+    deinit { try? FileManager.default.removeItem(at: directory) }
+}

@@ -45,13 +45,18 @@ public enum DomainValidator {
 
     /// True when `host` is plausibly a real registrable domain.
     public static func isLikelyDomain(_ host: String) -> Bool {
+        guard isRegisteredHostname(host), let first = host.lowercased().split(separator: ".").first else { return false }
+        return !reverseDNSRoots.contains(String(first))
+    }
+
+    /// Explicit URL authorities and TLS names can legitimately start with com, org or net.
+    static func isRegisteredHostname(_ host: String) -> Bool {
         let h = host.lowercased()
-        guard h.range(of: shapeRegex, options: .regularExpression) != nil else { return false }
+        guard h.utf8.count <= 253, h.range(of: shapeRegex, options: .regularExpression) != nil else { return false }
         if h.hasSuffix(".local") { return false }
 
         let labels = h.split(separator: ".").map(String.init)
         guard let tld = labels.last, KnownTLDs.set.contains(tld) else { return false }
-        if let first = labels.first, reverseDNSRoots.contains(first) { return false }
         return true
     }
 }

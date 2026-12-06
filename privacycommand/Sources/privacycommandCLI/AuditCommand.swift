@@ -29,7 +29,7 @@ enum AuditCommand {
       --warnings        only the findings section
       --json            machine-readable JSON
       --verbose         include info-level findings, their evidence, and the
-                        full component lists
+                        component details and up to 40 hostname locations
 
     options:
       -x, --exact       exact app-name match (no substring search)
@@ -228,6 +228,33 @@ enum AuditCommand {
             for sig in s.signals { print("  \(ansi.paint("•", .yellow)) \(sig)") }
         }
 
+        if let evidence = r.hostnameEvidence {
+            let counts = evidence.findingCounts
+            field("Hostnames", "\(counts.total) host/file matches in \(counts.files) files"
+                  + (evidence.complete ? "" : " · partial scan") + (verbose ? "" : " · --verbose for locations"))
+            print("  " + counts.breakdown)
+            if verbose {
+                print("  " + evidence.scopeSummary)
+                let reasons = Set(evidence.limits + evidence.files.flatMap(\.limits)).sorted()
+                if !reasons.isEmpty { print("  Coverage limits · " + reasons.joined(separator: ", ")) }
+                let rows = evidence.rankedOccurrences
+                let locations = Dictionary(grouping: rows, by: { $0.match.host })
+                var shown = Set<String>()
+                var lastKind: HostnameEvidence.Match.EvidenceKind?
+                for row in rows where shown.count < 40 {
+                    guard shown.insert(row.match.host).inserted else { continue }
+                    if row.match.evidenceKind != lastKind {
+                        lastKind = row.match.evidenceKind
+                        print("  " + ansi.paint(row.match.evidenceKind.label, .bold))
+                    }
+                    let count = locations[row.match.host]?.count ?? 1
+                    let others = count > 1 ? " · \(count) files" : ""
+                    print("  Found in file · \(row.match.host) · \(row.file.sourceLabel) · \(row.match.locationSummary)" + others)
+                }
+                if counts.total > shown.count { print("  \(counts.total - shown.count) additional locations. Use --json for the full index.") }
+            }
+        }
+
         renderFindings(r, ansi: ansi, includeInfo: verbose, standalone: false)
 
         if r.inferredCapabilities.contains(where: { $0.inferredButNotDeclared }) {
@@ -359,6 +386,18 @@ enum AuditCommand {
         let capabilities: [Capability]
         let components: Components
         let signals: [String]
+        let mainExecutableSHA256: String?
+        let hostnameEvidence: HostnameEvidence?
+        let nearbyCodeHints: [CodeHint]
+        let codeCoverageLimit: String?
+
+        struct CodeHint: Codable {
+            let function: String
+            let architecture: String?
+            let nearbyHostnames: [String]
+            let networkSymbols: [String]
+            let incompleteBody: Bool?
+        }
         let findings: [FindingJSON]
 
         struct Capability: Codable {
@@ -401,6 +440,15 @@ enum AuditCommand {
             components: .init(frameworks: r.frameworks.count, xpcServices: r.xpcServices.count,
                               helpers: r.helpers.count, loginItems: r.loginItems.count),
             signals: s.signals,
+            mainExecutableSHA256: r.hostnameEvidence?.mainExecutableSHA256,
+            hostnameEvidence: r.hostnameEvidence,
+            nearbyCodeHints: r.comparisonCallSites.compactMap { site in
+                let names = site.nearbyHostnames
+                guard !names.isEmpty else { return nil }
+                return .init(function: site.function, architecture: site.architecture, nearbyHostnames: names,
+                             networkSymbols: site.calls.map(\.symbol), incompleteBody: site.incompleteBody)
+            },
+            codeCoverageLimit: r.networkCallSiteLimit,
             findings: r.warnings.map {
                 .init(severity: $0.severity.rawValue, message: $0.message, evidence: $0.evidence)
             })

@@ -24,12 +24,15 @@ public struct HomebrewCaskInventory: Sendable {
         public let displayName: String
         public let bundleURL: URL
         public let source: Source
+        /// Expected digest supplied by this cask for the incoming archive, when available.
+        public let declaredSHA256: String?
         /// For casks that install via a `.pkg`: the package's path inside the
         /// downloaded artifact (the cask's `pkg` stanza), so `--fetch` can
         /// expand it to reach the incoming app.
         public let incomingPkgPath: String?
 
-        public init(displayName: String, bundleURL: URL, source: Source, incomingPkgPath: String? = nil) {
+        public init(displayName: String, bundleURL: URL, source: Source, incomingPkgPath: String? = nil, declaredSHA256: String? = nil) {
+            self.declaredSHA256 = declaredSHA256
             self.displayName = displayName
             self.bundleURL = bundleURL
             self.source = source
@@ -317,6 +320,13 @@ public struct HomebrewCaskInventory: Sendable {
         progress?("Finding the installed apps for \(outdated.count) outdated cask\(outdated.count == 1 ? "" : "s")")
         let infoJSON = (try? Self.run(brew, ["info", "--cask", "--json=v2"] + outdated.map(\.token))) ?? Data()
         let installs = Self.parseInstallKinds(infoJSON, appDir: appDir)
+        let info = (try? JSONSerialization.jsonObject(with: infoJSON)) as? [String: Any]
+        var digests = [String: String]()
+        for item in info?["casks"] as? [[String: Any]] ?? [] {
+            if let token = item["token"] as? String, let digest = item["sha256"] as? String {
+                digests[token] = digest
+            }
+        }
 
         var targets: [PreviewTarget] = []
         var skipped: [SkippedCask] = []
@@ -327,7 +337,8 @@ public struct HomebrewCaskInventory: Sendable {
             case .success(let found):
                 targets.append(PreviewTarget(
                     displayName: found.app.deletingPathExtension().lastPathComponent,
-                    bundleURL: found.app, source: source, incomingPkgPath: found.pkgPath))
+                    bundleURL: found.app, source: source, incomingPkgPath: found.pkgPath,
+                    declaredSHA256: digests[cask.token]))
             case .failure(let why):
                 skipped.append(SkippedCask(token: cask.token, installedVersion: cask.installedVersion,
                                            availableVersion: cask.availableVersion, reason: why.reason))

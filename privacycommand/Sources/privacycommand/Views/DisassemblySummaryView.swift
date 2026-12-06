@@ -21,6 +21,11 @@ import privacycommandCore
 struct DisassemblySummaryView: View {
     let executableURL: URL
     let onClose: () -> Void
+    var selectedHostname: String? = nil
+    var verifiedSHA256: String? = nil
+    var sourceLabel: String? = nil
+    var componentDigest: String? = nil
+    var archiveDigest: String? = nil
 
     @StateObject private var runner = ForensicSummaryRunner()
     /// Whether a usable Ghidra `analyzeHeadless` was found — gates the
@@ -44,12 +49,12 @@ struct DisassemblySummaryView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(minWidth: 820, minHeight: 600)
-        .task { await runner.run(on: executableURL) }
+        .task { await runner.run(on: executableURL, hostname: selectedHostname) }
         .task { ghidraAvailable = GhidraDecompiler.isAvailable() }
         .sheet(item: $decompileTarget) { target in
             GhidraDecompileSheet(binary: executableURL,
                                  function: target.function,
-                                 address: target.address)
+                                 address: target.address, verifiedSHA256: verifiedSHA256)
         }
     }
 
@@ -62,11 +67,20 @@ struct DisassemblySummaryView: View {
                     Text("Forensic summary").font(.title2.bold())
                     InfoButton(articleID: "asm-forensic-summary")
                 }
-                Text(executableURL.path)
+                Text(sourceLabel ?? executableURL.path)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
                     .textSelection(.enabled)
+            }
+            if selectedHostname != nil, let verifiedSHA256 {
+                DisclosureGroup("Verified identity") {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let componentDigest { Text("Component SHA-256 · " + componentDigest) }
+                        Text("Slice SHA-256 · " + verifiedSHA256)
+                        if let archiveDigest { Text("Scanned archive SHA-256 · " + archiveDigest) }
+                    }.font(.caption.monospaced()).textSelection(.enabled)
+                }.fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
             Button("Close") { onClose() }
@@ -79,6 +93,22 @@ struct DisassemblySummaryView: View {
 
     @ViewBuilder
     private var content: some View {
+        if let selectedHostname {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Code evidence for " + selectedHostname).font(.headline)
+                    disassemblyEnrichmentCard()
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+            }
+        } else {
+            capabilitySummary
+        }
+    }
+
+    @ViewBuilder
+    private var capabilitySummary: some View {
         switch runner.phase {
         case .idle, .running:
             VStack(spacing: 12) {
@@ -335,17 +365,8 @@ struct DisassemblySummaryView: View {
                         Text("Running objdump / otool in the background…")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                case .ready(let summary, let tool):
-                    HStack(spacing: 16) {
-                        statBox(value: "\(summary.totalInstructions)", label: "instructions")
-                        statBox(value: "\(summary.totalFunctions)", label: "functions")
-                        statBox(value: "\(summary.externalCalls.count)", label: "call symbols")
-                        statBox(value: "\(summary.networkCallSites.count)", label: "network sites")
-                    }
-                    Text("Disassembled with \(tool). This is supplementary detail; the summary above stands on its own.")
-                        .font(.caption2).foregroundStyle(.tertiary)
-                    networkCallSitesCard(summary)
-                    literalsCard(summary)
+                case .ready(let summary, let tool, let limits, let references):
+                    completedDisassembly(summary, tool: tool, limits: limits, references: references)
                 case .unavailable(let why):
                     Text(why)
                         .font(.caption).foregroundStyle(.secondary)
@@ -358,20 +379,72 @@ struct DisassemblySummaryView: View {
         }
     }
 
+    @ViewBuilder
+    private func completedDisassembly(_ summary: DisassemblyAnalyzer.Summary, tool: String, limits: [String],
+                                      references: DisassemblyAnalyzer.HostnameReferences?) -> some View {
+        if selectedHostname == nil {
+            HStack(spacing: 16) {
+                statBox(value: "\(summary.totalInstructions)", label: "instructions")
+                statBox(value: "\(summary.totalFunctions)", label: "functions")
+                statBox(value: "\(summary.externalCalls.count)", label: "call symbols")
+                statBox(value: "\(summary.networkCallSites.count)", label: "network sites")
+            }
+        }
+        Text(([tool] + limits).joined(separator: " · "))
+            .font(.caption2).foregroundStyle(.tertiary)
+        hostnameReferences(references)
+        networkCallSitesCard(summary)
+        if selectedHostname == nil { literalsCard(summary) }
+    }
+
+    @ViewBuilder
+    private func hostnameReferences(_ references: DisassemblyAnalyzer.HostnameReferences?) -> some View {
+        if let references, let host = selectedHostname, references.total > 0 {
+            Text("Instructions referencing a string containing \(host)").font(.subheadline.bold())
+            ForEach(references.shown, id: \.address) { ref in
+                Text(referenceDescription(ref))
+                    .font(.caption.monospaced()).textSelection(.enabled)
+            }
+            if references.total > references.shown.count {
+                Text("Showing \(references.shown.count) of \(references.total) annotated instructions.")
+            }
+            Text("These addresses refer to strings in the selected slice. Network use requires separate evidence.")
+                .font(.caption).foregroundStyle(.secondary)
+        } else if let host = selectedHostname {
+            Text("No direct instruction annotation for \(host) was found in the disassembly examined. Indirect references through data such as global pointers can remain unresolved.")
+                .font(.callout)
+        }
+    }
+
+    private func referenceDescription(_ reference: DisassemblyAnalyzer.HostnameReference) -> String {
+        let address = String(reference.address, radix: 16)
+        let kind = reference.isObjectiveCString ? "Objective-C string" : "literal pool string"
+        let form = reference.isURLAuthority ? "URL authority" : "hostname"
+        let context = reference.inLongerText ? " in longer text" : ""
+        return "0x\(address) · \(kind) · \(form)\(context)"
+    }
+
     /// Per-function networking call sites, each with a Ghidra "Decompile"
     /// affordance when a headless Ghidra is installed. objdump `--macho`
     /// doesn't emit function labels, so this typically populates only from the
     /// `otool -tV` fallback — but when present it's the bridge to decompilation.
     @ViewBuilder
     private func networkCallSitesCard(_ summary: DisassemblyAnalyzer.Summary) -> some View {
-        if !summary.networkCallSites.isEmpty {
+        let sites = selectedHostname.map { hostname in
+            summary.networkCallSites.filter { $0.nearbyHostnames.contains(hostname) }
+        } ?? summary.networkCallSites
+        if let selectedHostname, sites.isEmpty {
+            Text("Code evidence · No nearby literal for \(selectedHostname) found in the networking functions examined.")
+                .font(.callout)
+        }
+        if !sites.isEmpty {
             Divider().padding(.vertical, 2)
             HStack(spacing: 6) {
-                Label("Outbound network call sites", systemImage: "point.3.connected.trianglepath.dotted")
+                Label(selectedHostname.map { "Code evidence for \($0)" } ?? "Outbound network call sites", systemImage: "point.3.connected.trianglepath.dotted")
                     .font(.subheadline.bold())
                 InfoButton(articleID: "asm-network-call-sites")
             }
-            Text("Functions containing code capable of opening outbound connections — a **static capability** map, not proof a specific request came from here.")
+            Text("These functions call networking APIs. A nearby hostname appears in the same function. Its use as a request argument is unverified.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -383,7 +456,7 @@ struct DisassemblySummaryView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            ForEach(summary.networkCallSites.prefix(100)) { site in
+            ForEach(sites.prefix(100)) { site in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
                         Text(site.function)
@@ -397,12 +470,12 @@ struct DisassemblySummaryView: View {
                                 .textSelection(.enabled)
                         }
                         Spacer(minLength: 8)
-                        if ghidraAvailable {
+                        if ghidraAvailable && site.ambiguousSymbol != true {
                             Button {
                                 decompileTarget = DecompileTarget(function: site.function,
                                                                   address: site.address)
                             } label: {
-                                Label("Decompile", systemImage: "curlybraces")
+                                Label(selectedHostname == nil ? "Decompile" : "Decompile full function", systemImage: "curlybraces")
                             }
                             .buttonStyle(.borderless)
                             .controlSize(.small)
@@ -412,18 +485,23 @@ struct DisassemblySummaryView: View {
                     Text(site.calls.map { $0.callCount > 1 ? "\($0.symbol) ×\($0.callCount)" : $0.symbol }
                         .joined(separator: "  ·  "))
                         .font(.caption2.monospaced()).foregroundStyle(.blue)
-                    if !site.hostHints.isEmpty {
-                        Text("Nearby literals: \(site.hostHints.prefix(5).joined(separator: ", "))")
+                    if site.ambiguousSymbol == true {
+                        Text("Multiple functions share this symbol. Attribution to one function is unresolved.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    let hostnames = selectedHostname.map { [$0] } ?? site.nearbyHostnames
+                    if !hostnames.isEmpty {
+                        Text("Code evidence · Nearby hostname literals · \(hostnames.prefix(5).joined(separator: ", "))")
                             .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                             .truncationMode(.tail).textSelection(.enabled)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 1)
-                if site.id != summary.networkCallSites.prefix(100).last?.id { Divider() }
+                if site.id != sites.prefix(100).last?.id { Divider() }
             }
-            if summary.networkCallSites.count > 100 {
-                Text("…and \(summary.networkCallSites.count - 100) more functions")
+            if sites.count > 100 {
+                Text("…and \(sites.count - 100) more functions")
                     .font(.caption2).foregroundStyle(.tertiary)
             }
         }
@@ -473,7 +551,7 @@ final class ForensicSummaryRunner: ObservableObject {
     enum Disassembly: Equatable {
         case idle
         case running
-        case ready(DisassemblyAnalyzer.Summary, tool: String)
+        case ready(DisassemblyAnalyzer.Summary, tool: String, limits: [String], references: DisassemblyAnalyzer.HostnameReferences?)
         case unavailable(String)
     }
 
@@ -484,31 +562,39 @@ final class ForensicSummaryRunner: ObservableObject {
     /// not depend on this — only the optional enrichment does.
     private let maxOutputBytes = 4 * 1024 * 1024
 
-    func run(on executable: URL) async {
+    func run(on executable: URL, hostname: String? = nil) async {
         phase = .running
         // Primary: structured capability report. Off the main actor because
         // it mmaps + scans the whole binary.
-        let report = await Task.detached(priority: .userInitiated) {
-            BinaryCapabilityAnalyzer.analyse(executable: executable)
-        }.value
-        phase = .ready(report)
+        if hostname == nil {
+            let report = await Task.detached(priority: .userInitiated) {
+                BinaryCapabilityAnalyzer.analyse(executable: executable)
+            }.value
+            phase = .ready(report)
+        }
 
         // Enrichment: best-effort disassembly. Never surfaced as a hard error.
         disassembly = .running
         guard let tool = await Self.pickTool() else {
-            disassembly = .unavailable("No `objdump` or `otool` found on disk, so instruction-level detail isn't available. Install Xcode Command Line Tools (`xcode-select --install`) for the extra detail — the capability summary above doesn't need it.")
+            disassembly = .unavailable("Install Xcode Command Line Tools to inspect instruction-level evidence with objdump or otool.")
             return
         }
         do {
             let raw = try await Self.runDisassembler(tool: tool, target: executable, maxBytes: maxOutputBytes)
-            let summary = DisassemblyAnalyzer.analyse(disassembly: raw)
-            if summary.totalInstructions == 0 && summary.externalCalls.isEmpty {
-                disassembly = .unavailable("The disassembler ran but produced no analysable instructions (the binary may be encrypted or in a format the tool doesn't decode). The capability summary above is derived from the import table and is unaffected.")
+            let (summary, refs) = await Task.detached(priority: .userInitiated) {
+                let summary = DisassemblyAnalyzer.analyse(disassembly: raw.text, truncated: !raw.limits.isEmpty)
+                let refs = hostname.map { DisassemblyAnalyzer.references(to: $0, in: raw.text) }
+                return (summary, refs)
+            }.value
+            if summary.totalInstructions == 0 && summary.externalCalls.isEmpty && (refs?.total ?? 0) == 0 {
+                disassembly = .unavailable("The disassembler produced no analysable instructions. The binary may be encrypted or use an unsupported format.")
             } else {
-                disassembly = .ready(summary, tool: tool.label)
+                disassembly = .ready(summary, tool: tool.label, limits: raw.limits, references: refs)
             }
         } catch {
-            disassembly = .unavailable("Instruction-level disassembly is unavailable: \(error.localizedDescription) The capability summary above doesn't depend on it.")
+            disassembly = .unavailable(hostname == nil
+                ? "Instruction-level disassembly is unavailable: \(error.localizedDescription)"
+                : "The disassembler could not read instruction-level evidence for this hostname.")
         }
     }
 
@@ -573,7 +659,7 @@ final class ForensicSummaryRunner: ObservableObject {
     ///   undrained a tool that wrote >64 KB of warnings would fill the stderr
     ///   pipe, block on the write, and never close stdout, deadlocking the
     ///   stdout read until the 30s timeout.
-    nonisolated static func runDisassembler(tool: ToolChoice, target: URL, maxBytes: Int) async throws -> String {
+    nonisolated static func runDisassembler(tool: ToolChoice, target: URL, maxBytes: Int) async throws -> (text: String, limits: [String]) {
         let task = Process()
         task.executableURL = tool.url
         task.arguments = tool.args + [target.path]
@@ -589,8 +675,11 @@ final class ForensicSummaryRunner: ObservableObject {
         // is cancelled on every exit path (including parent-task cancellation
         // when the sheet is dismissed mid-run).
         let timeoutTask = Task.detached {
-            try? await Task.sleep(nanoseconds: 30_000_000_000)
-            if task.isRunning { task.terminate() }
+            do { try await Task.sleep(nanoseconds: 30_000_000_000) }
+            catch { return false }
+            guard task.isRunning else { return false }
+            task.terminate()
+            return true
         }
         defer { timeoutTask.cancel() }
 
@@ -610,21 +699,31 @@ final class ForensicSummaryRunner: ObservableObject {
                 return collected
             }
         }
-        let outTask = drain(stdout, cap: maxBytes)
+        let outTask = drain(stdout, cap: maxBytes + 1)
         let errTask = drain(stderr, cap: 64 * 1024)
         let outData = await outTask.value
         let errData = await errTask.value
 
         task.waitUntilExit()
 
-        let errStr = String(data: errData, encoding: .utf8) ?? ""
-        let outStr = String(data: outData, encoding: .utf8) ?? ""
+        timeoutTask.cancel()
+        var limits: [String] = []
+        if await timeoutTask.value { limits.append("Partial disassembly · 30-second deadline reached") }
+        else if task.terminationStatus != 0 { limits.append("Partial disassembly · tool exited with status \(task.terminationStatus)") }
+
+        var retained = outData.prefix(maxBytes)
+        if outData.count > maxBytes {
+            limits.append("Partial disassembly · output limit reached")
+            retained = retained.prefix(upTo: retained.lastIndex(of: 10) ?? retained.startIndex)
+        }
+        let errStr = String(decoding: errData, as: UTF8.self)
+        let outStr = String(decoding: retained, as: UTF8.self)
 
         if task.terminationStatus != 0 && outStr.isEmpty {
             throw RunnerError.nonZeroExit(task.terminationStatus, errStr)
         }
         if outStr.isEmpty { throw RunnerError.empty }
-        return outStr
+        return (outStr, limits)
     }
 }
 
@@ -637,6 +736,7 @@ struct GhidraDecompileSheet: View {
     let binary: URL
     let function: String
     var address: String? = nil
+    var verifiedSHA256: String? = nil
 
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = GhidraDecompileModel()
@@ -648,7 +748,7 @@ struct GhidraDecompileSheet: View {
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(minWidth: 760, minHeight: 520)
-        .task { await model.run(binary: binary, function: function, address: address) }
+        .task { await model.run(binary: binary, function: function, address: address, verifiedSHA256: verifiedSHA256) }
     }
 
     private var header: some View {
@@ -721,12 +821,12 @@ final class GhidraDecompileModel: ObservableObject {
     @Published var phase: Phase = .running
     private let decompiler = GhidraDecompiler()
 
-    func run(binary: URL, function: String, address: String? = nil) async {
+    func run(binary: URL, function: String, address: String? = nil, verifiedSHA256: String? = nil) async {
         phase = .running
         do {
             let result = try await decompiler.decompile(binary: binary,
                                                         function: function,
-                                                        address: address)
+                                                        address: address, verifiedSHA256: verifiedSHA256)
             phase = .ready(result.cCode)
         } catch {
             let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription

@@ -920,10 +920,16 @@ public enum KnowledgeBase {
             detail: "privacycommand can't intercept App Store update flows — they're driven by the user's signed-in Apple ID and the Store app. The detection here is purely informational."
         ),
         .init(
+            id: "domain-file-evidence",
+            title: "Hostnames found in files",
+            summary: "A hostname can appear in an executable, updater configuration or bundled text such as release notes. The relative path identifies its source in the scanned build.",
+            detail: "A file finding records how the hostname was recovered, its first known location and its occurrence count. Code signing metadata can contain certificate service names. A decoded string can lack a direct code reference.\n\nInspect executable checks the component digest, then shows nearby hostname literals found in functions that call networking APIs. Whether a function passes the hostname to an API requires further evidence. The Network tab records connections observed during a run.\n\nEmbedded executables have a 16 MiB string scan limit. For matching executables up to 256 MiB, the scanner can also hash the whole file for later verification. These additional reads share a 512 MiB budget across embedded executables.\n\nOpen scan coverage for read errors, deadlines and limits. The scanner examines selected file types in the chosen app. Older reports show their aggregate hostname list and can be refreshed by scanning the original build."
+        ),
+        .init(
             id: "update-preview",
             title: "Update preview",
             summary: "When the auditor finds a Sparkle feed it can fetch the latest release into a temp folder, run static analysis on it, and show you a diff vs. the version you have installed — without ever installing or launching the new build.",
-            detail: "The flow:\n  1. Fetch the appcast XML over HTTPS.\n  2. Show you the latest item — version, size, release notes — and ask before downloading.\n  3. Download the .dmg or .zip into a temp folder.\n  4. Mount the DMG with `hdiutil -nobrowse -readonly -noautoopen` (no Finder mount) or unzip with `ditto`.\n  5. Locate the .app inside and run the same static analyzer used on the current bundle.\n  6. Discard the download — the new app is never moved into /Applications and never launched.\n\nUseful for spotting new entitlements, new contacted domains, or weakened signing posture before you click the developer's Update button.\n\nOnly Sparkle feeds are supported for preview today — other mechanisms have unstable or non-XML feeds."
+            detail: "The flow:\n  1. Fetch the appcast XML over HTTPS.\n  2. Show you the latest item — version, size, release notes — and ask before downloading.\n  3. Download the .dmg or .zip into a temp folder.\n  4. Mount the DMG with `hdiutil -nobrowse -readonly -noautoopen` (no Finder mount) or unzip with `ditto`.\n  5. Locate the .app inside and run the same static analyzer used on the current bundle.\n  6. Discard the download — the new app is never moved into /Applications and never launched.\n\nUseful for spotting new entitlements, hostname strings added to specific files, or weakened signing posture before you click the developer's Update button.\n\nOnly Sparkle feeds are supported for preview today — other mechanisms have unstable or non-XML feeds."
         ),
 
         .init(
@@ -1376,9 +1382,9 @@ public enum KnowledgeBase {
         .init(id: "behavior-burst", title: "Activity burst",
               summary: "More than 50 events touching one path or destination inside a 2-second sliding window — significantly higher than typical app behaviour.",
               detail: "Examples we'd expect:\n  • Bulk reads of `~/Library/Cookies/` — credential harvesting.\n  • Rapid-fire writes to a single file — log spinning.\n  • Many connections to one host in a couple of seconds — exfil upload, brute-forcing.\n\nNot every burst is malicious — apps starting up sometimes legitimately read tens of resources at once. The signal is *unusual* burstiness, especially against sensitive paths."),
-        .init(id: "behavior-undeclared-host", title: "Undeclared destination",
-              summary: "A network endpoint the app contacted at runtime that didn't appear in any hard-coded URL/domain or ATS exception declared in the bundle.",
-              detail: "Often perfectly benign — CDN edge nodes, third-party SDK endpoints reached transitively, dynamically-discovered hosts. Worth surfacing because it tells you the bundle's static surface doesn't match its actual network behaviour, which sometimes matters for compliance reviews."),
+        .init(id: "behavior-undeclared-host", title: "Observed TLS names outside the selected scan",
+              summary: "A connection in the run recorded a TLS server name with no exact match in the scanned hostnames or declared App Transport Security domains.",
+              detail: "The app may have learned a hostname at runtime, or the name may be outside the file scan’s coverage. Reverse DNS describes an address. A separate DNS lookup records a query. Neither establishes which hostname a connection requested."),
 
         // ─── Compliance & system state ─────────────────────────────────────
 

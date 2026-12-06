@@ -11,17 +11,17 @@ public struct StaticAnalyzer {
         self.privacyDB = privacyDB
     }
 
-    public func analyze(bundleAt url: URL,
+    public func analyze(bundleAt url: URL, sourceArtifact: URL? = nil, artifactSHA256: String? = nil,
                         progress: ((String) -> Void)? = nil) throws -> StaticReport {
         let bundle = try AppBundle.resolve(bundleURL: url)
-        return analyze(bundle: bundle, progress: progress)
+        return analyze(bundle: bundle, sourceArtifact: sourceArtifact, artifactSHA256: artifactSHA256, progress: progress)
     }
 
     /// `progress`, when supplied, is called on the calling thread before each
     /// major pass with a short human-readable phase label (e.g. for a CLI
     /// spinner or a GUI progress line). Passing `nil` — the default — keeps the
     /// analyzer's behaviour identical for every existing caller.
-    public func analyze(bundle: AppBundle,
+    public func analyze(bundle: AppBundle, sourceArtifact: URL? = nil, artifactSHA256: String? = nil,
                         progress: ((String) -> Void)? = nil) -> StaticReport {
         progress?("Reading Info.plist & entitlements")
         let plistResult = InfoPlistReader.read(for: bundle, db: privacyDB)
@@ -33,7 +33,8 @@ public struct StaticAnalyzer {
         let framework = FrameworkScanner.scan(bundle: bundle)
         let scan = BinaryStringScanner.scan(
             executable: bundle.executableURL,
-            symbols: BinaryStringScanner.defaultPrivacySymbols + AntiAnalysisDetector.scanSymbols)
+            symbols: BinaryStringScanner.defaultPrivacySymbols + AntiAnalysisDetector.scanSymbols,
+            captureFullIdentity: true)
         let provenance = ProvenanceReader.read(for: bundle)
         let updateMechanism = UpdateMechanismDetector.detect(
             in: bundle, plist: plistResult.raw, scan: scan)
@@ -56,8 +57,9 @@ public struct StaticAnalyzer {
                 : url.lastPathComponent
         }
         let mainExec = bundle.executableURL.standardizedFileURL
-        let embeddedMachOs = BundleSigningAuditor.enumerateExecutables(in: bundle.url)
-            .filter { $0.standardizedFileURL != mainExec }
+        var inventoryIncomplete = false
+        let embeddedMachOs = BundleSigningAuditor.enumerateExecutables(in: bundle.url, onReadError: { inventoryIncomplete = true })
+            .filter { $0.standardizedFileURL.resolvingSymlinksInPath().path != mainExec.resolvingSymlinksInPath().path }
         let secretFiles = ([mainExec] + embeddedMachOs)
             .map { (url: $0, label: bundleRelative($0)) }
         let secrets = SecretsScanner.scan(files: secretFiles).findings
@@ -96,10 +98,23 @@ public struct StaticAnalyzer {
         // binary, so the main-exec-only scan missed them entirely. Capability
         // inference deliberately still keys on the main executable's symbols.
         progress?("Extracting endpoints from embedded binaries")
-        let embeddedScan = BinaryStringScanner.scan(executables: embeddedMachOs)
+        var evidence = HostnameEvidence()
+        if let artifactSHA256 { evidence.artifactSHA256 = artifactSHA256 }
+        else if let sourceArtifact {
+            do { evidence.artifactSHA256 = try ProvenanceReader.sha256(of: sourceArtifact) }
+            catch { evidence.artifactIdentityNote = "Artifact SHA-256 could not be read." }
+        }
+        if inventoryIncomplete { evidence.limit("Incomplete executable inventory") }
+        evidence.record(mainExec, in: bundle.url, executable: true, sample: scan.sample)
+        evidence.mainExecutablePath = evidence.files.first?.path
+        let embeddedScan = BinaryStringScanner.scan(executables: embeddedMachOs.sorted { $0.path < $1.path }) { url, result in
+            evidence.record(url, in: bundle.url, executable: true, sample: result.sample)
+        }
+        for reason in embeddedScan.sample.limits { evidence.limit(reason) }
         // Endpoints also live in bundled config/resource files (Settings
         // bundles, config.json, SDK plists), which the binary scan never reads.
         let resourceScan = EmbeddedResourceScanner.scan(bundle: bundle)
+        evidence.append(resourceScan.evidence)
         let domains = scan.domains.union(embeddedScan.domains).union(resourceScan.domains).sorted()
         let urls = scan.urls.union(embeddedScan.urls).union(resourceScan.urls).sorted()
         let paths = scan.paths.union(embeddedScan.paths).sorted()
@@ -107,7 +122,7 @@ public struct StaticAnalyzer {
         // Persist the network call-site map so it's diffable across updates.
         // Size-capped + disassembler-gated so large apps aren't slowed.
         progress?("Disassembling for network call-sites")
-        let netCallSites = StaticAnalyzer.networkCallSites(for: bundle.executableURL)
+        let netCallSites = StaticAnalyzer.networkCallSites(for: bundle.executableURL, slices: scan.sample.slices)
 
         progress?("Finalizing report")
         var warnings: [Finding] = []
@@ -402,7 +417,7 @@ public struct StaticAnalyzer {
             if !tx.undeclaredTrackingDomains.isEmpty {
                 enrichedWarnings.append(Finding(
                     severity: .info,
-                    message: "\(tx.undeclaredTrackingDomains.count) tracker domain(s) contacted but not listed in NSPrivacyTrackingDomains.",
+                    message: "\(tx.undeclaredTrackingDomains.count) tracker domain(s) found in this build but not listed in NSPrivacyTrackingDomains.",
                     evidence: Array(tx.undeclaredTrackingDomains.prefix(12)),
                     kbArticleID: "privacy-manifest"))
             }
@@ -462,6 +477,10 @@ public struct StaticAnalyzer {
             notarizationDeepDive: notarizationDeep,
             flagFindings: flagFindings,
             networkCallSites: netCallSites.sites,
+            hostnameEvidence: evidence,
+            networkCallSiteLimit: netCallSites.limit,
+            additionalSliceCallSites: netCallSites.extra.isEmpty ? nil : netCallSites.extra,
+            completeCodeSlices: netCallSites.complete,
             appStoreInfo: appStoreInfo
         )
     }
@@ -477,17 +496,64 @@ public struct StaticAnalyzer {
     /// Disassemble the main executable (size-capped) and extract the network
     /// call-site map. Returns the sites plus an optional fidelity note when we
     /// deliberately skipped because the binary is too large.
-    static func networkCallSites(for executable: URL)
-        -> (sites: [DisassemblyAnalyzer.NetworkCallSite], note: String?) {
+    static func networkCallSites(for executable: URL, slices: [HostnameEvidence.Slice])
+        -> (sites: [DisassemblyAnalyzer.NetworkCallSite], note: String?, limit: String?, extra: [String: [DisassemblyAnalyzer.NetworkCallSite]], complete: [String]) {
         let attrs = try? FileManager.default.attributesOfItem(atPath: executable.path)
         let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
         if size > disassemblySizeCap {
-            return ([], "Network call-site map skipped: the executable is \(size / (1024 * 1024)) MB (cap \(disassemblySizeCap / (1024 * 1024)) MB).")
+            return ([], "Network call-site map skipped: the executable is \(size / (1024 * 1024)) MB (cap \(disassemblySizeCap / (1024 * 1024)) MB).", "Main executable exceeds the disassembly size limit", [:], [])
         }
-        guard let text = DisassemblyAnalyzer.disassemble(executable: executable) else {
-            return ([], nil)   // no disassembler installed — stay silent
+        let names = disassemblyTargets(slices)
+        let targets: [String?] = names.isEmpty ? [nil] : names.map(Optional.some)
+        var primary = [DisassemblyAnalyzer.NetworkCallSite]()
+        var extra = [String: [DisassemblyAnalyzer.NetworkCallSite]]()
+        var limits = [String](), complete = [String]()
+        if slices.isEmpty {
+            limits.append("No verified architecture for code comparison")
+        } else if names.count < slices.count {
+            limits.append("Unsupported, unread or ambiguous architecture slices excluded from code comparison")
         }
-        return (DisassemblyAnalyzer.analyse(disassembly: text).networkCallSites, nil)
+        // The primary map drives scoring and keeps its full 4 MiB / 20 s pass.
+        // Reserve a separate 2 MiB / 8 s of tool output and runtime for the
+        // alternates together. Each gets a share even if a previous pass hit its cap.
+        let alternateCount = max(1, targets.count - 1)
+        for (index, architecture) in targets.enumerated() {
+            let bytes = index == 0 ? 4 * 1024 * 1024 : 2 * 1024 * 1024 / alternateCount
+            let timeout: TimeInterval = index == 0 ? 20 : 8 / Double(alternateCount)
+            let output = DisassemblyAnalyzer.scanDisassembly(executable: executable, architecture: architecture,
+                maxBytes: bytes, timeout: timeout)
+            let summary = output.text.map { DisassemblyAnalyzer.analyse(disassembly: $0, truncated: output.limit != nil) }
+            var reason = output.limit
+            if reason == nil, let summary {
+                if summary.totalLines > 200_000 { reason = "Disassembly line limit" }
+                else if summary.totalInstructions == 0 { reason = "No instructions recognized in disassembly" }
+                else if summary.totalFunctions == 0 { reason = "No named functions recognized in disassembly" }
+            }
+            if let reason {
+                limits.append([architecture, reason].compactMap { $0 }.joined(separator: " · "))
+            } else if let architecture, summary != nil {
+                complete.append(architecture)
+            }
+            let sites = (summary?.networkCallSites ?? []).map { site in
+                var located = site
+                located.architecture = architecture
+                return located
+            }
+            if index == 0 { primary = sites }
+            else if let architecture { extra[architecture] = sites }
+        }
+        return (primary, nil, limits.isEmpty ? nil : limits.joined(separator: ", "), extra, complete)
+    }
+
+    static func disassemblyTargets(_ slices: [HostnameEvidence.Slice]) -> [String] {
+        let groups = Dictionary(grouping: slices) {
+            MachOInspector.DisassemblyArchitecture(cpu: $0.cpuType, subtype: $0.cpuSubtype)
+        }
+        return MachOInspector.DisassemblyArchitecture.allCases.compactMap { target in
+            guard let candidates = groups[target], candidates.count == 1,
+                  candidates[0].headerRead == true else { return nil }
+            return target.rawValue
+        }
     }
 
     // MARK: - Inference

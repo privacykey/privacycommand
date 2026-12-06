@@ -451,6 +451,7 @@ enum PreviewCommand {
             let installed: StaticReport?
             let appName: String
             let pkgPath: String?
+            let declaredSHA256: String?
         }
 
         var jobs: [Job] = []
@@ -458,7 +459,7 @@ enum PreviewCommand {
             let target = results[i].target
             guard let token = token(of: target) else { continue }
             jobs.append(Job(index: i, id: rowID(target), token: token, installed: results[i].installedReport,
-                            appName: target.bundleURL.lastPathComponent, pkgPath: target.incomingPkgPath))
+                            appName: target.bundleURL.lastPathComponent, pkgPath: target.incomingPkgPath, declaredSHA256: target.declaredSHA256))
         }
         guard !jobs.isEmpty else { return }
 
@@ -479,7 +480,7 @@ enum PreviewCommand {
                 if !board.enabled { board.log("  fetching \(job.token)…") }
                 board.update(job.id) { $0.state = .working; $0.status = "looking up the download" }
                 let outcome = await fetchOne(
-                    token: job.token, installed: job.installed, appName: job.appName, pkgPath: job.pkgPath,
+                    token: job.token, installed: job.installed, appName: job.appName, pkgPath: job.pkgPath, declaredSHA256: job.declaredSHA256,
                     progress: { phase in
                         switch phase {
                         case .downloading(let cacheFile):
@@ -511,7 +512,7 @@ enum PreviewCommand {
         switch outcome {
         case .analyzed(let d):
             let n = d.diff.changedSections.reduce(0) { $0 + $1.added.count + $1.removed.count + $1.modified.count }
-            guard n > 0 else { return (.clean, "no privacy-relevant changes") }
+            guard n > 0 else { return (.clean, "no changes within available coverage") }
             return (.noteworthy, "\(n) change\(plural(n)) · risk \(d.installedRiskScore) → \(d.incomingRiskScore)")
         case .skipped(let why): return (.skipped, "skipped — " + why)
         case .failed(let why):  return (.failed, "couldn't fetch — " + why)
@@ -519,16 +520,16 @@ enum PreviewCommand {
     }
 
     static func fetchOne(token: String, installed: StaticReport?,
-                         appName: String, pkgPath: String?,
+                         appName: String, pkgPath: String?, declaredSHA256: String? = nil,
                          progress: ((CaskArtifactFetcher.Phase) -> Void)? = nil,
                          analyzing: ((String) -> Void)? = nil) async -> FetchOutcome {
         guard let installed else { return .skipped("installed build couldn't be analyzed") }
         do {
             let incoming = try await CaskArtifactFetcher.withDownloadedApp(
-                token: token, preferredAppName: appName, pkgPath: pkgPath, progress: progress
-            ) { app in
+                token: token, preferredAppName: appName, pkgPath: pkgPath, expectedSHA256: declaredSHA256, progress: progress
+            ) { app, digest in
                 analyzing?("Reading the app")
-                return try StaticAnalyzer().analyze(bundleAt: app) { analyzing?($0) }
+                return try StaticAnalyzer().analyze(bundleAt: app, artifactSHA256: digest) { analyzing?($0) }
             }
             return .analyzed(IncomingCaskComparison.compare(installed: installed, incoming: incoming))
         } catch let e as CaskArtifactFetcher.FetchError {
@@ -682,7 +683,7 @@ enum PreviewCommand {
             } else if let err = r.error {
                 print("      " + ansi.paint("couldn't analyze: \(err)", .red))
             }
-            if let outcome = r.fetched { renderIncoming(outcome, ansi: ansi) }
+            if let outcome = r.fetched { renderIncoming(outcome, for: r, ansi: ansi) }
             print("")
         }
 
@@ -718,7 +719,7 @@ enum PreviewCommand {
                 if case .analyzed(let d) = $0.fetched { return d.diff.hasAnyChange } else { return false }
             }.count
             print("\(changed) of \(analyzedIncoming.count) fetched incoming build\(plural(analyzedIncoming.count)) " +
-                  "\(analyzedIncoming.count == 1 ? "has" : "have") privacy-relevant changes.")
+                  "\(analyzedIncoming.count == 1 ? "has" : "have") differences in the scan results.")
             print(ansi.paint("Incoming builds are analyzed before Gatekeeper clearance, so a 'notarization' " +
                              "difference can be an artifact of the fresh download rather than a real change.", .dim))
         } else if scan != nil {
@@ -796,21 +797,54 @@ enum PreviewCommand {
 
     /// The per-cask "incoming build" block shown under each result when --fetch
     /// is on.
-    private static func renderIncoming(_ outcome: FetchOutcome, ansi: Ansi) {
+    private static func renderIncoming(_ outcome: FetchOutcome, for result: Result, ansi: Ansi) {
         switch outcome {
         case .analyzed(let d):
             let version = d.incomingVersion.map { " \($0)" } ?? ""
             let delta = d.riskScoreDelta
             let deltaText = ansi.paint("(\(deltaLabel(delta)))", delta > 0 ? .yellow : delta < 0 ? .green : .dim)
             print("    incoming\(version): risk \(d.installedRiskScore) → \(d.incomingRiskScore) \(deltaText)")
+            for note in d.diff.coverageNotes { print("      " + ansi.paint(note, .dim)) }
+            if let digest = d.diff.left.mainExecutableSHA256 { print("      Installed main executable SHA-256 · " + digest) }
+            if let digest = d.diff.right.artifactSHA256 {
+                let checked = result.target.declaredSHA256?.lowercased() == digest
+                print("      Incoming artifact SHA-256 · " + digest + (checked ? " · matches Homebrew checksum" : " · no declared checksum"))
+            }
             let changed = d.diff.changedSections
             if changed.isEmpty {
-                print("      " + ansi.paint("no privacy-relevant changes", .green))
+                print("      " + ansi.paint("no differences recorded within available coverage", .green))
             } else {
+                var showedInspectExample = false
                 for sec in changed {
-                    for a in sec.added    { print("      " + ansi.paint("+ \(sec.title): \(a)", .yellow)) }
-                    for rm in sec.removed { print("      " + ansi.paint("− \(sec.title): \(rm)", .dim)) }
-                    for m in sec.modified { print("      ~ \(sec.title): \(m.before) → \(m.after)") }
+                    if let rows = d.diff.hostnamePreview(for: sec) {
+                        if sec.title == "Signing and document metadata" {
+                            let names = Set(d.diff.hostnameChanges.filter(\.metadataOnly).map(\.host)).sorted()
+                            print("      Signing and document metadata · \(sec.totalChanges) changed row\(plural(sec.totalChanges)) · \(list(names)). See --json for locations.")
+                        } else {
+                            let records = d.diff.hostnameChanges.filter { !$0.metadataOnly }
+                            for row in rows { print("      Hostname sources: " + row.display) }
+                            let partial = records.filter(\.inconclusive).count
+                            if records.count > rows.count || partial > 0 {
+                                print("      \(records.count) file changes · \(partial) inconclusive. Use --json for every row and file location.")
+                            }
+                        }
+                        if !showedInspectExample, let token = token(of: result.target),
+                           let example = InspectCommand.example(for: rows, in: d, token: token, installedApp: result.installedReport?.bundle.url) {
+                            print("      Inspect with the preview --fetch --json output saved as review.json")
+                            print("        " + example)
+                            showedInspectExample = true
+                        }
+                        continue
+                    }
+                    if sec.title == "Hard-coded paths", sec.totalChanges > 12 {
+                        print("      Hard-coded paths · \(sec.totalChanges) changed strings. See --json for individual paths.")
+                        continue
+                    }
+                    let rows = sec.added.map { ansi.paint("+ \(sec.title): \($0)", .yellow) }
+                        + sec.removed.map { ansi.paint("− \(sec.title): \($0)", .dim) }
+                        + sec.modified.map { "~ \(sec.title): \($0.before) → \($0.after)" }
+                    for row in rows.prefix(12) { print("      " + row) }
+                    if rows.count > 12 { print("      \(rows.count - 12) more in \(sec.title). See --json for the full list.") }
                 }
             }
         case .skipped(let why):
@@ -880,6 +914,13 @@ enum PreviewCommand {
         let incomingRiskScore: Int?
         let riskScoreDelta: Int?
         let changedSections: [SectionJSON]?
+        var coverageNotes: [String]? = nil
+        var installedMainExecutableSHA256: String? = nil
+        var hostnameChanges: [ReportDiff.HostnameChange]? = nil
+        var incomingArtifactSHA256: String? = nil
+        var matchesDeclaredSHA256: Bool? = nil
+        var installedHostnameEvidence: HostnameEvidence? = nil
+        var incomingHostnameEvidence: HostnameEvidence? = nil
     }
 
     struct SectionJSON: Codable {
@@ -915,7 +956,7 @@ enum PreviewCommand {
                 summary: r.summary,
                 error: r.error,
                 skippedReason: nil,
-                fetched: fetched ? fetchJSON(r.fetched) : nil,
+                fetched: fetched ? fetchJSON(r.fetched, declaredSHA256: r.target.declaredSHA256) : nil,
                 gate: gateJSON(r.decision, threshold: threshold),
                 upgrade: r.upgradeStatus?.rawValue)
         }
@@ -941,7 +982,7 @@ enum PreviewCommand {
                         maxRisk: threshold.maxScore)
     }
 
-    private static func fetchJSON(_ outcome: FetchOutcome?) -> FetchJSON? {
+    private static func fetchJSON(_ outcome: FetchOutcome?, declaredSHA256: String?) -> FetchJSON? {
         switch outcome {
         case .none:
             return nil
@@ -956,14 +997,21 @@ enum PreviewCommand {
         case .analyzed(let d):
             let sections = d.diff.changedSections.map { sec in
                 SectionJSON(title: sec.title, added: sec.added, removed: sec.removed,
-                            modified: sec.modified.map { "\($0.before) → \($0.after)" })
+                            modified: sec.modified.map { $0.tokens.isEmpty ? $0.display : "\($0.before) → \($0.after)" })
             }
             return FetchJSON(status: "analyzed", reason: nil,
                              incomingVersion: d.incomingVersion,
                              installedRiskScore: d.installedRiskScore,
                              incomingRiskScore: d.incomingRiskScore,
                              riskScoreDelta: d.riskScoreDelta,
-                             changedSections: sections)
+                             changedSections: sections,
+                             coverageNotes: d.diff.coverageNotes.isEmpty ? nil : d.diff.coverageNotes,
+                             installedMainExecutableSHA256: d.diff.left.mainExecutableSHA256,
+                             hostnameChanges: d.diff.hostnameChanges,
+                             incomingArtifactSHA256: d.diff.right.artifactSHA256,
+                             matchesDeclaredSHA256: declaredSHA256.flatMap { $0.count == 64 ? $0.lowercased() == d.diff.right.artifactSHA256 : nil },
+                             installedHostnameEvidence: d.installedHostnameEvidence,
+                             incomingHostnameEvidence: d.incomingHostnameEvidence)
         }
     }
 
