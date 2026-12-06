@@ -28,8 +28,13 @@ public enum EmbeddedResourceScanner {
 
     // Values in these Info.plist fields identify document types, even when their spelling is a valid domain.
     private static let fileTypeKeys = ["LSItemContentTypes", "UTTypeIdentifier", "UTTypeConformsTo"]
-    private static let xmlTypeValues = try! NSRegularExpression(pattern:
-        #"<key>\s*(?:"# + fileTypeKeys.joined(separator: "|") + #")\s*</key>\s*(?:<string>[^<&]*</string>|<array>\s*(?:<string>[^<&]*</string>\s*)*</array>)"#)
+    private static let xmlKeyValues = try! NSRegularExpression(pattern:
+        #"<key>([^<]*)</key>\s*(?:<string>[^<]*</string>|<array>\s*(?:<string>[^<]*</string>\s*)*</array>)"#)
+    // Comments, CDATA and DTD declarations have their own entity rules. Quoted
+    // attributes and element text are independent string fields with known byte bounds.
+    private static let xmlParts = try! NSRegularExpression(pattern:
+        #"(?s)<!--(.*?)(?:-->|\z)|<!\[CDATA\[(.*?)(?:\]\]>|\z)|(<!DOCTYPE\b(?:[^<>"'\[]++|"[^"]*+"|'[^']*+'|\[(?:[^\]"']++|"[^"]*+"|'[^']*+')*+\])*+>)|(<(?:[^<>"']++|"[^"<]*+"|'[^'<]*+')*+>)|([^<]++)"#)
+    private static let xmlAttributes = try! NSRegularExpression(pattern: #""([^"]*)"|'([^']*)'"#)
 
     public static func scan(bundle: AppBundle,
                             maxFiles: Int = 400,
@@ -123,16 +128,71 @@ public enum EmbeddedResourceScanner {
         if ext != "strings" && !bareHosts { sample.limits.insert("Bare-host text limit") }
         let mode = (wideText ? "UTF-16" : "UTF-8") + (bareHosts ? " hostnames and URLs" : " URLs")
         sample.coverage = [.init(mode: mode, offset: 0, length: bytes.count)]
+        let start = wideText ? 2 : (bytes.starts(with: [0xef, 0xbb, 0xbf]) ? 3 : 0)
+        let stride = wideText ? 2 : 1, encoding = wideText ? "UTF-16 text" : "Text"
         if ext == "json" {
-            let start = wideText ? 2 : (bytes.starts(with: [0xef, 0xbb, 0xbf]) ? 3 : 0)
-            sample.collect(text, encoding: wideText ? "UTF-16 text" : "Text", offset: start, stride: wideText ? 2 : 1,
+            sample.collect(text, encoding: encoding, offset: start, stride: stride,
                            bareHosts: bareHosts, truncatedEnd: truncated, jsonResource: true)
             return
         }
-        let declaration = (isPlist || ext == "xml") ? text.range(of: #"(?s)^\s*(?:<\?xml[^?]*\?>\s*)?<!DOCTYPE\s+[\w.-]+\s+(?:SYSTEM\s+|PUBLIC\s+["'][^"'<>]*["']\s+)["'][^"'<>\[\]]+["']\s*>"#, options: .regularExpression) : nil
-        let typeValues = manifest ? xmlTypeValues.matches(in: text, range: NSRange(text.startIndex..., in: text)).map(\.range) : []
-        sample.collect(text, encoding: wideText ? "UTF-16 text" : "Text", offset: wideText ? nil : 0,
-                       bareHosts: bareHosts, truncatedEnd: truncated, documentType: declaration.map { NSRange($0, in: text) }, nonHostFields: typeValues)
+        if (isPlist || ext == "xml"), text.drop(while: \.isWhitespace).first == "<" {
+            ingestXML(text, encoding: encoding, start: start, stride: stride, manifest: manifest,
+                      bareHosts: bareHosts, truncated: truncated, sample: &sample)
+            return
+        }
+        sample.collect(text, encoding: encoding, offset: start, stride: stride, bareHosts: bareHosts, truncatedEnd: truncated)
+    }
+
+    private static func ingestXML(_ text: String, encoding: String, start: Int, stride: Int, manifest: Bool,
+                                  bareHosts: Bool, truncated: Bool, sample: inout HostnameSample) {
+        let source = text as NSString, all = NSRange(location: 0, length: source.length)
+        let declaration = text.range(of: #"(?s)^\s*(?:<\?xml[^?]*\?>\s*)?<!DOCTYPE\s+[\w.-]+\s+(?:SYSTEM\s+|PUBLIC\s+["'][^"'<>]*["']\s+)["'][^"'<>\[\]]+["']\s*>"#, options: .regularExpression).map { NSRange($0, in: text) }
+        var typeValues = [NSRange]()
+        if manifest {
+            xmlKeyValues.enumerateMatches(in: text, range: all) { match, _, _ in
+                guard let match else { return }
+                let key = source.substring(with: match.range(at: 1))
+                if let value = HostnameSample.xmlValue(key, start: 0, stride: 1)?.text,
+                   fileTypeKeys.contains(value.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    typeValues.append(match.range)
+                }
+            }
+        }
+        var result = sample
+        var previous = 0, byte = start, typeIndex = 0
+        func offset(of range: NSRange) -> Int {
+            if stride == 2 { return start + range.location * 2 }
+            byte += source.substring(with: NSRange(location: previous, length: range.location - previous)).utf8.count
+            previous = range.location
+            return byte
+        }
+        func field(_ range: NSRange, entities: Bool) {
+            guard range.location != NSNotFound, range.length > 0 else { return }
+            while typeIndex < typeValues.count && NSMaxRange(typeValues[typeIndex]) <= range.location { typeIndex += 1 }
+            let typed = typeIndex < typeValues.count && NSLocationInRange(range.location, typeValues[typeIndex])
+            result.collectXMLValue(source.substring(with: range), encoding: encoding, offset: offset(of: range), stride: stride,
+                                   bareHosts: bareHosts && !typed, truncated: truncated && NSMaxRange(range) == source.length,
+                                   decodeEntities: entities)
+        }
+        xmlParts.enumerateMatches(in: text, range: all) { part, _, _ in
+            guard let part else { return }
+            if part.range(at: 3).location != NSNotFound {
+                let raw = source.substring(with: part.range)
+                let metadata = declaration.map { NSIntersectionRange($0, part.range) == part.range } == true
+                result.collect(raw, encoding: encoding, offset: offset(of: part.range), stride: stride, bareHosts: bareHosts,
+                               documentType: metadata ? NSRange(location: 0, length: part.range.length) : nil)
+            } else if part.range(at: 4).location != NSNotFound {
+                xmlAttributes.enumerateMatches(in: text, range: part.range) { attr, _, _ in
+                    guard let attr else { return }
+                    field(attr.range(at: attr.range(at: 1).location == NSNotFound ? 2 : 1), entities: true)
+                }
+            } else {
+                field(part.range(at: 1), entities: false)
+                field(part.range(at: 2), entities: false)
+                field(part.range(at: 5), entities: true)
+            }
+        }
+        sample = result
     }
 
     private static func walkPlist(_ obj: Any, into r: inout Result, sample: inout HostnameSample,

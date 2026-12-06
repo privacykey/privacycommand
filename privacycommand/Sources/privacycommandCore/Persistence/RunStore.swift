@@ -267,7 +267,7 @@ public final class StaticReportCache: @unchecked Sendable {
 
         let plistStamp = Self.stamp(infoPlist, fm: fm) ?? "0:0"
         let version = (plist["CFBundleVersion"] as? String) ?? ""
-        return "v6|\(auditorVersion)|\(version)|plist:\(plistStamp)|exec:\(execStamp)"
+        return "v7|\(auditorVersion)|\(version)|plist:\(plistStamp)|exec:\(execStamp)"
     }
 
     /// `"<size>:<mtime>"` for a file, or `nil` if it can't be stat'd.

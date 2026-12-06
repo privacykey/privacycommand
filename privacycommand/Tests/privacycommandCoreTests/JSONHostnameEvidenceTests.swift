@@ -91,4 +91,32 @@ final class JSONHostnameEvidenceTests: XCTestCase {
         XCTAssertEqual(Set(malformed.matches.map(\.host)), ["ok.example.org", "also.example.net"])
         XCTAssertTrue(malformed.limits.contains("Malformed JSON string"))
     }
+
+    func testOnlyValidatedEmbeddedContainersAffectJSONCoverage() throws {
+        let source = ["[{xk%", "[[A^]", #"["u"] = "up","#, #"{"l", "video-margin-ratio-left"},"#,
+                      #"{"l", "video.margin-left", "https://lua.example.org/feed"},"#]
+        let utf8 = Data(source.joined(separator: "\0").utf8)
+        let binary = BinaryStringScanner.scan(data: utf8).sample
+        XCTAssertEqual(Set(binary.hits.keys), ["lua.example.org"])
+        XCTAssertTrue(binary.limits.isEmpty)
+
+        // The same Lua table can occur inside a valid JSON description or an ordinary text file.
+        let nested = try resource(JSONEncoder().encode(["example": try XCTUnwrap(source.last)]))
+        XCTAssertEqual(nested.matches.map(\.host), ["lua.example.org"])
+        XCTAssertTrue(nested.limits.isEmpty)
+        var plain = HostnameSample()
+        plain.collect(try XCTUnwrap(source.last), encoding: "Text")
+        XCTAssertTrue(plain.limits.isEmpty)
+        XCTAssertEqual(Set(plain.hits.keys).filter { plain.hits[$0]?.inURL == true }, ["lua.example.org"])
+
+        let broken = #"{"url":"https://private.example.org\u0040real.example.org/path?key=query.example.net"} garbage"#
+        let opaque = BinaryStringScanner.scan(data: Data(broken.utf8)).sample
+        XCTAssertTrue(opaque.hits.isEmpty)
+        XCTAssertEqual(opaque.limits, [HostnameEvidence.encodingNote])
+        let clipped = BinaryStringScanner.scan(data: Data(#"{"ok":"https://ok.example.org","url":"https://private.example.org\u0040"#.utf8),
+                                               truncatedEnd: true, expired: nil).sample
+        XCTAssertEqual(Set(clipped.hits.keys), ["ok.example.org"])
+        XCTAssertTrue(clipped.limits.contains("Incomplete JSON string"))
+        XCTAssertTrue(try resource(Data(broken.utf8)).limits.contains("Malformed JSON document"))
+    }
 }

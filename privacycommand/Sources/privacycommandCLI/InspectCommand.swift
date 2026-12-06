@@ -58,13 +58,56 @@ enum InspectCommand {
         print(String(decoding: try encoder.encode(result), as: UTF8.self))
     }
 
+    private static func validToken(_ token: String) -> Bool {
+        token.range(of: #"\A[a-zA-Z0-9][a-zA-Z0-9._@+-]*(?:/[a-zA-Z0-9][a-zA-Z0-9._@+-]*){0,2}\z"#,
+                    options: .regularExpression) != nil
+    }
+
+    private static func validDigest(_ digest: String?) -> Bool {
+        guard let digest else { return false }
+        return digest.utf8.count == 64 && digest.allSatisfy { $0.isHexDigit && $0.isASCII }
+    }
+
+    /// Use the preview's rank and the desktop inspector's side/path rules, including slice losses.
+    static func example(for rows: [ReportDiff.HostnamePreviewRow], in comparison: IncomingCaskComparison.IncomingDiff,
+                        token: String, installedApp: URL?) -> String? {
+        let unsafe = CharacterSet.controlCharacters.union(.newlines)
+        func quote(_ value: String) -> String? {
+            guard value.rangeOfCharacter(from: unsafe) == nil, value != "--help", value != "-h" else { return nil }
+            return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+        guard validToken(token), let cask = quote(token) else { return nil }
+        for row in rows {
+            for side in [HostnameEvidence.ComparisonSide.later, .earlier] {
+                let incoming = side == .later
+                guard incoming ? validDigest(comparison.diff.right.artifactSHA256) : installedApp != nil,
+                      let index = incoming ? comparison.incomingHostnameEvidence : comparison.installedHostnameEvidence,
+                      index.version == HostnameEvidence.currentVersion,
+                      let hit = HostnameEvidence.InspectionBuild.occurrence(for: row.change, side: side, filesAt: { path in
+                          index.files.filter { $0.path == path }
+                      }), hit.file.verifiedDigest != nil, let host = quote(hit.match.host), let path = quote(hit.file.path)
+                else { continue }
+                var args = ["privacycommand", "inspect", "review.json", cask, incoming ? "'incoming'" : "'installed'", host, path]
+                if !incoming {
+                    guard let installedApp, let app = quote(installedApp.path) else { continue }
+                    args += ["--app", app]
+                }
+                if hit.file.executable {
+                    guard let slice = hit.match.recordedSlice(named: row.change.architecture, in: hit.file),
+                          let arch = quote(slice.architecture) else { continue }
+                    args += ["--arch", arch]
+                }
+                return args.joined(separator: " ")
+            }
+        }
+        return nil
+    }
+
     static func run(_ args: [String]) async throws {
         if args.contains("--help") || args.contains("-h") { print(help); return }
         guard args.count >= 5 else { die(help) }
         let (token, side, host, path) = (args[1], args[2], args[3].lowercased(), args[4])
-        guard token.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9._@+-]*(?:/[a-zA-Z0-9][a-zA-Z0-9._@+-]*){0,2}$"#,
-                          options: .regularExpression) != nil,
-              side == "installed" || side == "incoming" else { die(help) }
+        guard validToken(token), side == "installed" || side == "incoming" else { die(help) }
         var app: URL?
         var architecture: String?
         var json = false
@@ -99,8 +142,7 @@ enum InspectCommand {
                 if let main, main.path != path, main.verifiedDigest != nil { _ = try main.verifiedExecutable(in: app) }
                 return try inspect(app, nil)
             }
-            guard side == "incoming", let archive = fetched.incomingArtifactSHA256,
-                  archive.count == 64, archive.allSatisfy({ $0.isHexDigit && $0.isASCII }) else {
+            guard side == "incoming", let archive = fetched.incomingArtifactSHA256, validDigest(archive) else {
                 die("Supply --app with the matching build. Reopening an incoming archive requires its saved SHA-256.")
             }
             let name = entry.path.map { URL(fileURLWithPath: $0).lastPathComponent }

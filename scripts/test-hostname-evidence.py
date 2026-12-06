@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -24,7 +25,7 @@ def make_app(parent, version, config):
 
 
 def check(binary, root):
-    old = make_app(root / "before", 1, "https://stable.example.net, wss://socket.example.org/?to=old.example.net")
+    old = make_app(root / "before 'installed'", 1, "https://stable.example.net, wss://socket.example.org/?to=old.example.net")
     new = make_app(root / "after", 2, "https://stable.example.net wss://socket.example.org/?to=new.example.net new-api.example.org")
     for app in (old, new):
         (app / "Contents/Resources/Retained.txt").write_text("arm.example.org")
@@ -47,9 +48,19 @@ def check(binary, root):
         values = [json.dumps(uri[:i])[1:-1] + f"\\u{ord(ch):04X}" + json.dumps(uri[i + 1:])[1:-1]
                   for i, ch in enumerate(uri)]
         (app / "Contents/Resources/AuthoritySpellings.json").write_text('["' + '","'.join(values) + '"]')
+        quoted_uri = "https://user.example.net'j:pass.example.net@api%2eexample.org/p/'person.example.net'/tail?q=O'Reilly&token=private.example.net"
+        (app / "Contents/Resources/QuotedURL.txt").write_text(quoted_uri)
+        (app / "Contents/Resources/QuotedURL.json").write_text(json.dumps({"endpoint": quoted_uri}))
     # The incoming Intel slice is byte-for-byte identical to the one in the installed universal app.
     source = root / "fixture.c"
-    source.write_text('#include <netdb.h>\n__attribute__((used)) static const char shared[] = "shared.example.net";\nint main(void) { struct addrinfo *a = 0; return getaddrinfo(HOST, "443", 0, &a); }')
+    source.write_text('#include <netdb.h>\n__attribute__((used)) static const char shared[] = "shared.example.net";\n__attribute__((used)) static const char commonURL[] = "https://stable.example.org/";\nint main(void) { struct addrinfo *a = 0; return getaddrinfo(HOST, "443", 0, &a); }')
+    # A large optional path section should stay in JSON without burying hostname changes in text.
+    demo_paths = [f"/Library/Fixture/AuditResource{i}" for i in range(15)]
+    with source.open("a") as handle:
+        handle.write("\n#if defined(__arm64__)\n")
+        for i, value in enumerate(demo_paths):
+            handle.write(f'__attribute__((used)) static const char path{i}[] = "{value}";\n')
+        handle.write("#endif\n")
     for arch, host in [("arm64", "arm.example.org"), ("x86_64", "intel.example.org")]:
         subprocess.run(["xcrun", "clang", "-arch", arch, "-O0", f'-DHOST="{host}"', source, "-o", root / arch], check=True)
     subprocess.run(["lipo", "-create", root / "arm64", root / "x86_64", "-output", old / "Contents/MacOS/Example"], check=True)
@@ -85,8 +96,33 @@ esac
     hints = {h["architecture"]: h["nearbyHostnames"] for h in installed["nearbyCodeHints"] if h["function"] == "_main"}
     assert hints == {"arm64": ["arm.example.org"], "x86_64": ["intel.example.org"]}, hints
     saved = root / "review.json"
+    (brew.parent / "privacycommand").symlink_to(binary)
+
+    def check_inspect_example(human, expected_args, evidence):
+        commands = [line.strip() for line in human.splitlines() if line.strip().startswith("privacycommand inspect ")]
+        assert len(commands) == 1 and "--fetch --json output saved as review.json" in human, commands
+        args = shlex.split(commands[0])
+        assert args == ["privacycommand", "inspect", "review.json", "fixture", *expected_args], args
+        shell_env = dict(env, PATH=str(brew.parent) + os.pathsep + env["PATH"])
+        output = subprocess.check_output(["/bin/sh", "-c", commands[0]], cwd=root, env=shell_env, text=True)
+        assert evidence in output, output
+
     saved.write_text(run("preview", "--fetch", "--json"))
     fetched = json.loads(saved.read_text())[0]["fetched"]
+    # Keep the hostname in the same file but remove its arm64 evidence. The public replay
+    # check must catch a regression that a whole-file hostname comparison would miss.
+    checker = Path(__file__).with_name("check-hostname-replay.py")
+    subprocess.run([sys.executable, checker, saved, saved], capture_output=True, check=True)
+    altered = json.loads(saved.read_text())
+    earlier = altered[0]["fetched"]["installedHostnameEvidence"]
+    main = next(f for f in earlier["files"] if f["path"] == earlier["mainExecutablePath"])
+    url = next(m for m in main["matches"] if m["host"] == "stable.example.org")
+    assert {o["architecture"] for o in url["sliceOccurrences"]} == {"x86_64", "arm64"}
+    url["sliceOccurrences"] = [o for o in url["sliceOccurrences"] if o["architecture"] != "arm64"]
+    comparison = root / "changed-slice.json"
+    comparison.write_text(json.dumps(altered))
+    replay = subprocess.run([sys.executable, checker, saved, comparison], capture_output=True, text=True)
+    assert replay.returncode == 1 and "stable.example.org\tarm64\tURL authority" in replay.stdout, replay
     component = "Contents/MacOS/Example"
     inspect_args = ["inspect", saved, "fixture", "incoming", "intel.example.org", component]
     resource = json.loads(run("inspect", saved, "fixture", "incoming", "new-api.example.org",
@@ -151,6 +187,9 @@ esac
         original = (new / equivalent["path"]).read_bytes()
         literal = original[hit["offset"]:hit["offset"] + hit["byteLength"]]
         assert json.loads(b'"' + literal + b'"') == uri
+        for filename in ("QuotedURL.json", "QuotedURL.txt"):
+            doc = next(f for f in evidence["files"] if f["path"].endswith("/" + filename))
+            assert [(m["host"], m["inURL"]) for m in doc["matches"]] == [("api.example.org", True)], doc
     changes = next(s for s in fetched["changedSections"] if s["title"] == "Hostname sources")
     assert all(s["title"] != "Main executable code hints" for s in fetched["changedSections"])
     assert len(changes["added"]) == 1 and "new-api.example.org" in changes["added"][0], changes
@@ -168,6 +207,11 @@ esac
     assert "new.example.net" not in json.dumps(fetched["incomingHostnameEvidence"])
     human = run("preview", "--fetch", "--no-color")
     assert "Contents/Resources/Settings.txt" in human and fetched["incomingArtifactSHA256"] in human
+    check_inspect_example(human, ["installed", "stable.example.org", component, "--app", str(old), "--arch", "arm64"],
+                          "Slice SHA-256 · " + installed_context["sliceSHA256"])
+    path_section = next(section for section in fetched["changedSections"] if section["title"] == "Hard-coded paths")
+    assert set(demo_paths) <= set(path_section["removed"])
+    assert "changed strings. See --json for individual paths." in human and demo_paths[0] not in human
     hostname_lines = [line for line in human.splitlines() if "Hostname sources:" in line]
     added = next(i for i, line in enumerate(hostname_lines) if "new-api.example.org" in line)
     removed = next(i for i, line in enumerate(hostname_lines) if "arm.example.org" in line and "removed from this file" in line)
@@ -177,12 +221,19 @@ esac
     endpoint.write_text("mqtts://user:secret@broker.newvendor.org:8883/?token=secret.example.org "
                         "telemetry.newvendor.org:443 ftp://files.newvendor.org/x sftp://drop.newvendor.org/in "
                         "%@.cdn.newvendor.org")
+    # This authority ranks first, but its filename cannot fit safely in a pasted command.
+    control_path = new / "Contents/Resources" / "Protocol\tlist.txt"
+    control_path.write_text("https://aaa.newvendor.org/")
     archive.unlink()
     subprocess.run(["ditto", "-c", "-k", "--keepParent", new, archive], check=True)
     revised_inventory = json.loads(json.dumps(inventory))
     revised_inventory["casks"][0]["sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
     env["FIXTURE_CASK_INFO"] = json.dumps(revised_inventory)
-    protocol_diff = json.loads(run("preview", "--fetch", "--json"))[0]["fetched"]
+    saved.write_text(run("preview", "--fetch", "--json"))
+    protocol_diff = json.loads(saved.read_text())[0]["fetched"]
+    check_inspect_example(run("preview", "--fetch", "--no-color"),
+                          ["incoming", "broker.newvendor.org", "Contents/Resources/Protocols.txt"],
+                          "Incoming artifact SHA-256 · " + protocol_diff["incomingArtifactSHA256"])
     protocol_file = next(f for f in protocol_diff["incomingHostnameEvidence"]["files"] if f["path"].endswith("/Protocols.txt"))
     assert {m["host"] for m in protocol_file["matches"]} == {
         "broker.newvendor.org", "telemetry.newvendor.org", "files.newvendor.org", "drop.newvendor.org"}
@@ -190,6 +241,7 @@ esac
     assert "Templated hostname outside scan scope" in protocol_file["limits"]
     assert len([r for r in protocol_diff["hostnameChanges"] if r["path"].endswith("/Protocols.txt")]) == 4
     endpoint.unlink()
+    control_path.unlink()
     env["FIXTURE_CASK_INFO"] = json.dumps(inventory)
     bulk = new / "Contents/Resources/Many.txt"
     bulk.write_text("\n".join(f"https://host{i}.example.org/" for i in range(50)))

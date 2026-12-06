@@ -48,11 +48,12 @@ final class IncomingCaskComparisonTests: XCTestCase {
 }
 
 extension IncomingCaskComparisonTests {
-    private func evidence(_ files: [String: String], limit: String? = nil, version: Int = 1, matchLimit: Int = 256) -> HostnameEvidence {
+    private func evidence(_ files: [String: String], limit: String? = nil, fileLimit: String? = nil, version: Int = 1, matchLimit: Int = 256) -> HostnameEvidence {
         let root = Fix.bundle().url
         var index = HostnameEvidence(version: version)
         for (path, text) in files {
             var sample = HostnameSample(matchLimit: matchLimit)
+            if let fileLimit { sample.limits.insert(fileLimit) }
             sample.collect(text, encoding: "ASCII", offset: 0)
             sample.finish(data: Data(text.utf8), fileSize: text.utf8.count)
             index.record(root.appendingPathComponent(path), in: root, executable: true, sample: sample)
@@ -71,6 +72,27 @@ extension IncomingCaskComparisonTests {
         sample.collect("/tmp/pkg.build/target.build/main.o ops@company.example.com updates.example.com",
                        encoding: "ASCII")
         XCTAssertEqual(Set(sample.hits.keys), ["updates.example.com"])
+    }
+
+    func testUnknownBoundaryCannotEstablishRemovalAndSourceLineNumbersAreAmbiguous() {
+        let full = evidence(["Main": "https://seven.example.org"])
+        let packed = evidence(["Main": "errorhttps://seven.example.org"])
+        XCTAssertFalse(packed.complete)
+        XCTAssertEqual(compare(full, packed).hostnameChanges.map(\.kind), [.earlierOnly])
+        let form = evidence(["Main": "u=https://seven.example.org&v=private.example.net"])
+        XCTAssertEqual(compare(full, form).hostnameChanges.map(\.kind), [.earlierOnly])
+        XCTAssertFalse(form.complete)
+        var sample = HostnameSample()
+        sample.collect("WebView.mm:42 file.am:4 input.ac:25 target.mk:1 file.pm:3 model.ml:65 test.in:2 bundle.sb:76", encoding: "Text")
+        XCTAssertTrue(sample.hits.values.allSatisfy { $0.hostWithPort != true })
+    }
+
+    func testGoStringHeaderCoverageCannotEstablishAbsenceInAChangedExecutable() {
+        let partial = evidence(["Main": "packed strings"], fileLimit: BinaryStringScanner.packedGoScopeNote)
+        let full = evidence(["Main": "https://old.example.org"])
+        XCTAssertFalse(partial.complete)
+        XCTAssertEqual(compare(full, partial).hostnameChanges.map(\.kind), [.earlierOnly])
+        XCTAssertEqual(compare(partial, full).hostnameChanges.map(\.kind), [.laterOnly])
     }
 
     func testTemplateAndSchemeNotesPreserveComparableLiteralHostnames() throws {

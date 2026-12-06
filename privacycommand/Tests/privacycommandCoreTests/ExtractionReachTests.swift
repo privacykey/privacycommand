@@ -132,4 +132,63 @@ final class ExtractionReachTests: XCTestCase {
         let r = EmbeddedResourceScanner.scan(root: tmp)
         XCTAssertTrue(r.urls.isEmpty, "non-config extensions must be skipped, got \(r.urls)")
     }
+
+    func testResourceByteSpansSurviveBOMUnicodeAndXMLCharacterReferences() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let prefix = "Ångström 東京 👩🏽‍💻 العربية "
+        let uri = "https://user.example.org:secret.example.org@real.example.org/秘密/path.example.org?q=private.example.net"
+        let xml = "https://user.example.org&#x3A;secret.example.org&#64;real&#46;example.org/秘密/&#x1F680;&lt;path.example.org&gt;?q=&quot;private.example.net another.example.net&quot;&amp;token=hidden.example.net"
+        for (encoding, bom) in [(String.Encoding.utf8, Data([0xef, 0xbb, 0xbf])),
+                                (.utf16LittleEndian, Data([0xff, 0xfe])), (.utf16BigEndian, Data([0xfe, 0xff]))] {
+            for (name, literal, source) in [
+                ("literal.txt", uri, prefix + uri),
+                ("value.plist", xml, "<plist><array><string>" + prefix + xml + "</string></array></plist>"),
+                ("attribute.xml", xml, "<root label='" + prefix + "' endpoint='" + xml + "'/>")
+            ] {
+                let url = root.appendingPathComponent(name)
+                let bytes = bom + (try XCTUnwrap(source.data(using: encoding)))
+                try bytes.write(to: url)
+                let scanned = EmbeddedResourceScanner.scan(root: root).evidence
+                let saved = try JSONDecoder().decode(HostnameEvidence.self, from: JSONEncoder().encode(scanned))
+                let file = try XCTUnwrap(saved.files.first { $0.path == name })
+                XCTAssertEqual(file.limits, [], name)
+                XCTAssertEqual(file.matches.map(\.host), ["real.example.org"], name)
+                let hit = try XCTUnwrap(file.matches.first)
+                let raw = try XCTUnwrap(literal.data(using: encoding))
+                XCTAssertEqual(hit.offset, bytes.range(of: raw)?.lowerBound, name)
+                XCTAssertEqual(hit.byteLength, raw.count, name)
+                XCTAssertEqual(hit.inURL, true)
+                try FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
+    func testXMLTypeFieldsAndCustomEntitiesNeverPromotePrivateValues() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let xml = """
+        <!DOCTYPE plist SYSTEM "https://schema.example.org/format.dtd">
+        <plist><dict>
+        <key>UTTyp&#101;Identifier</key><string>private&#46;example.org</string>
+        <key>unknown</key><string>https://private.example.org&custom;real.example.org/path</string>
+        <key>endpoint</key><string>https://user&apos;s.example.net:secret.example.org&#64;kept.example.net</string>
+        </dict></plist>
+        """
+        try Data(xml.utf8).write(to: root.appendingPathComponent("Info.plist"))
+        let file = try XCTUnwrap(EmbeddedResourceScanner.scan(root: root).evidence.files.first)
+        XCTAssertEqual(Set(file.matches.map(\.host)), ["schema.example.org", "kept.example.net"])
+        XCTAssertEqual(file.matches.first { $0.host == "schema.example.org" }?.metadataOnly, true)
+        XCTAssertTrue(file.limits.contains("Unresolved XML entity"))
+
+        let data = root.appendingPathComponent("entity.payload")
+        try Data("https://external.example.org/".utf8).write(to: data)
+        let external = "<!DOCTYPE root [<!ENTITY ref SYSTEM \"\(data.absoluteString)\">]><root><value>&ref;</value></root>"
+        try Data(external.utf8).write(to: root.appendingPathComponent("external.xml"))
+        let reference = try XCTUnwrap(EmbeddedResourceScanner.scan(root: root).evidence.files.first { $0.path == "external.xml" })
+        XCTAssertTrue(reference.matches.isEmpty)
+        XCTAssertTrue(reference.limits.contains("Unresolved XML entity"))
+    }
 }

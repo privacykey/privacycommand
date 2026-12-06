@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fetched upgrade previews show a runnable inspection command for a verified hostname source and summarize long lists of changed path strings. JSON retains each path. XML resource evidence resolves character references and points to their original bytes, including in UTF-16 files.
 - Upgrade reports decode JSON string escapes before collecting a hostname, keep credentials and query values out of the hostname index, and identify the hostname form on the selected architecture. Saved runs can be opened from History using the keyboard or VoiceOver. A matching local archive can reopen a verified resource after its original mount closes.
 - Hostname evidence includes network URL schemes such as MQTT and SFTP, and literal hostnames with a port. A template that needs a runtime value appears in coverage notes. Desktop change rows can reveal a verified resource and select a recorded architecture for executable inspection.
 - A saved CLI upgrade preview can reopen a matching build and inspect the selected hostname in its recorded executable slice. Hostname evidence recognizes scheme-relative URLs and JSON-escaped slashes and excludes their credentials, path and query values.

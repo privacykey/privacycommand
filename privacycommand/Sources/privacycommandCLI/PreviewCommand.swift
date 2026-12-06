@@ -683,7 +683,7 @@ enum PreviewCommand {
             } else if let err = r.error {
                 print("      " + ansi.paint("couldn't analyze: \(err)", .red))
             }
-            if let outcome = r.fetched { renderIncoming(outcome, declaredSHA256: r.target.declaredSHA256, ansi: ansi) }
+            if let outcome = r.fetched { renderIncoming(outcome, for: r, ansi: ansi) }
             print("")
         }
 
@@ -797,7 +797,7 @@ enum PreviewCommand {
 
     /// The per-cask "incoming build" block shown under each result when --fetch
     /// is on.
-    private static func renderIncoming(_ outcome: FetchOutcome, declaredSHA256: String?, ansi: Ansi) {
+    private static func renderIncoming(_ outcome: FetchOutcome, for result: Result, ansi: Ansi) {
         switch outcome {
         case .analyzed(let d):
             let version = d.incomingVersion.map { " \($0)" } ?? ""
@@ -807,27 +807,37 @@ enum PreviewCommand {
             for note in d.diff.coverageNotes { print("      " + ansi.paint(note, .dim)) }
             if let digest = d.diff.left.mainExecutableSHA256 { print("      Installed main executable SHA-256 · " + digest) }
             if let digest = d.diff.right.artifactSHA256 {
-                let checked = declaredSHA256?.lowercased() == digest
+                let checked = result.target.declaredSHA256?.lowercased() == digest
                 print("      Incoming artifact SHA-256 · " + digest + (checked ? " · matches Homebrew checksum" : " · no declared checksum"))
             }
             let changed = d.diff.changedSections
             if changed.isEmpty {
                 print("      " + ansi.paint("no differences recorded within available coverage", .green))
             } else {
+                var showedInspectExample = false
                 for sec in changed {
-                    if sec.title == "Signing and document metadata" {
-                        let names = Set(d.diff.hostnameChanges.filter(\.metadataOnly).map(\.host)).sorted()
-                        print("      Signing and document metadata · \(sec.totalChanges) changed row\(plural(sec.totalChanges)) · \(list(names)). See --json for locations.")
+                    if let rows = d.diff.hostnamePreview(for: sec) {
+                        if sec.title == "Signing and document metadata" {
+                            let names = Set(d.diff.hostnameChanges.filter(\.metadataOnly).map(\.host)).sorted()
+                            print("      Signing and document metadata · \(sec.totalChanges) changed row\(plural(sec.totalChanges)) · \(list(names)). See --json for locations.")
+                        } else {
+                            let records = d.diff.hostnameChanges.filter { !$0.metadataOnly }
+                            for row in rows { print("      Hostname sources: " + row.display) }
+                            let partial = records.filter(\.inconclusive).count
+                            if records.count > rows.count || partial > 0 {
+                                print("      \(records.count) file changes · \(partial) inconclusive. Use --json for every row and file location.")
+                            }
+                        }
+                        if !showedInspectExample, let token = token(of: result.target),
+                           let example = InspectCommand.example(for: rows, in: d, token: token, installedApp: result.installedReport?.bundle.url) {
+                            print("      Inspect with the preview --fetch --json output saved as review.json")
+                            print("        " + example)
+                            showedInspectExample = true
+                        }
                         continue
                     }
-                    if sec.title == "Hostname sources" {
-                        let records = d.diff.hostnameChanges.filter { !$0.metadataOnly }
-                        let rows = d.diff.hostnamePreview(for: sec) ?? []
-                        for row in rows { print("      Hostname sources: " + row.display) }
-                        let partial = records.filter(\.inconclusive).count
-                        if records.count > rows.count || partial > 0 {
-                            print("      \(records.count) file changes · \(partial) inconclusive. Use --json for every row and file location.")
-                        }
+                    if sec.title == "Hard-coded paths", sec.totalChanges > 12 {
+                        print("      Hard-coded paths · \(sec.totalChanges) changed strings. See --json for individual paths.")
                         continue
                     }
                     let rows = sec.added.map { ansi.paint("+ \(sec.title): \($0)", .yellow) }

@@ -98,6 +98,62 @@ final class BinaryStringScannerTests: XCTestCase {
         }
     }
 
+    func testURISubDelimitersCannotExposeCredentialsOrPayloadAsHostnames() throws {
+        // RFC 3986 sections 2.2 and 3.2.1 permit these sub-delimiters in userinfo.
+        for character in "!$&'()*+,;=" {
+            let encoded = String(format: "%%%02X", Int(character.asciiValue!))
+            for spelling in [String(character), encoded] {
+                let uri = "https://user.example.net" + spelling + "j:pass.example.net@api%2eexample.org/p/"
+                    + spelling + "private.example.net" + spelling + "/?q=O" + spelling + "Reilly&token=secret.example.net"
+                for (text, json) in [(uri, false), (String(decoding: try JSONEncoder().encode(["url": uri]), as: UTF8.self), true)] {
+                    var sample = HostnameSample()
+                    sample.collect(text, encoding: "Text", offset: 0, jsonResource: json)
+                    XCTAssertEqual(Set(sample.hits.keys), ["api.example.org"], uri)
+                    XCTAssertTrue(sample.hits["api.example.org"]?.inURL == true)
+                }
+            }
+        }
+        for uri in ["https://api%2Eexample%2eorg/", "https%3A%2F%2Fapi%2Eexample%2Eorg%2F",
+                    "https%253A%252F%252Fapi%252Eexample%252Eorg%252F"] {
+            let result = BinaryStringScanner.scan(data: Data(uri.utf8))
+            XCTAssertEqual(Set(result.sample.hits.keys), ["api.example.org"], uri)
+        }
+        var markup = HostnameSample()
+        markup.collect("<a href='https://docs.example.org'>", encoding: "Text", offset: 0)
+        XCTAssertEqual(Set(markup.hits.keys), ["docs.example.org"])
+    }
+
+    func testJoinedAuthoritiesPreserveBothHostsAndDoNotExposeNestedPayloadURLs() {
+        for separator in [",", ";", "|"] {
+            let first = "https://one.example.org", second = "https://two.example.net"
+            for text in [first + separator + second, first + ":443" + separator + second] {
+                for json in [false, true] {
+                    var sample = HostnameSample()
+                    let input = json ? "[\"" + text + "\"]" : text
+                    sample.collect(input, encoding: "Text", offset: 0, jsonResource: json)
+                    XCTAssertEqual(Set(sample.hits.keys), ["one.example.org", "two.example.net"], input)
+                    XCTAssertTrue(sample.hits.values.allSatisfy { $0.inURL == true })
+                }
+            }
+            for boundary in ["/redirect/", "?to=", "#section="] {
+                var sample = HostnameSample()
+                sample.collect(first + boundary + "value" + separator + second, encoding: "Text", offset: 0)
+                XCTAssertEqual(Set(sample.hits.keys), ["one.example.org"], boundary)
+            }
+        }
+    }
+
+    func testJSONQueryPayloadWithWhitespaceStaysWithinItsField() throws {
+        for separator in [" ", "\n", "\t"] {
+            let value = ["https://real.example.org/path?q=hello" + separator + "private.example.net https://inside.example.net",
+                         "https://fresh.example.org/"]
+            var sample = HostnameSample()
+            let text = String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
+            sample.collect(text, encoding: "Text", offset: 0, jsonResource: true)
+            XCTAssertEqual(Set(sample.hits.keys), ["real.example.org", "fresh.example.org"])
+        }
+    }
+
     func testHostPortInContextAndEncodedAuthorities() {
         let inputs = ["INFO connect to svc.example.org:4317 failed", "endpoint=kv.example.org:443",
                       "broker.example.org:5671,cache.example.org:6380", "api.example.org:8443/path?token=private.example.net",

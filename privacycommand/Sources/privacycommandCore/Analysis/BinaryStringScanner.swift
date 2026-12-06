@@ -104,11 +104,12 @@ public enum BinaryStringScanner {
             var position = 0
             var start = 0
             var jsonEnd = 0, checkedThrough = 0
-            var pendingJSON: (start: Int, text: String)?
+            var pendingJSON: (start: Int, text: String, input: HostnameSample.JSONInput)?
             func finishJSON() {
                 if let pendingJSON, position == jsonEnd {
-                    result.sample.collect(pendingJSON.text, encoding: "UTF-8", offset: pendingJSON.start, wholeBareLiteral: true,
-                                          truncatedEnd: truncatedEnd && jsonEnd == data.count, jsonResource: true)
+                    result.sample.collectJSON(pendingJSON.text, encoding: "UTF-8", offset: pendingJSON.start, stride: 1,
+                                              plistKey: nil, bareHosts: true, wholeBareLiteral: true,
+                                              truncated: truncatedEnd && jsonEnd == data.count, input: pendingJSON.input)
                 }
                 pendingJSON = nil
             }
@@ -132,15 +133,16 @@ public enum BinaryStringScanner {
                     // JSON strings may contain literal UTF-8, and JSON containers may span lines.
                     // Read this bounded record as one value for hostname evidence, while retaining
                     // the original ASCII runs for the other scanners.
-                    if start >= checkedThrough, position > start, position - start < 4 * 1024 * 1024,
+                    if start >= checkedThrough, position > start, position - start < HostnameSample.maxJSONBytes,
                        byte >= 0x80 || [9, 10, 13].contains(byte),
                        data[start] == 123 || data[start] == 91 {
-                        let bound = min(start + 4 * 1024 * 1024, packed?.lowerBound ?? data.count)
+                        let bound = min(start + HostnameSample.maxJSONBytes, packed?.lowerBound ?? data.count)
                         let end = data[position..<bound].firstIndex { $0 < 32 && $0 != 9 && $0 != 10 && $0 != 13 } ?? bound
                         checkedThrough = end
                         if end < bound || end == data.count || end == packed?.lowerBound,
-                           let json = String(bytes: data[start..<end], encoding: .utf8), HostnameSample.looksLikeJSON(json) {
-                            pendingJSON = (start, json)
+                           let json = String(bytes: data[start..<end], encoding: .utf8),
+                           let input = HostnameSample.embeddedJSON(json, truncated: truncatedEnd && end == data.count) {
+                            pendingJSON = (start, json, input)
                             jsonEnd = end
                         }
                     }
