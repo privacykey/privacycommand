@@ -2,6 +2,7 @@
 
 ## 0.3.0
 
+- Audits resume as soon as macOS signing tools finish. This reduces the wait for apps with many embedded frameworks or helpers.
 - Upgrade audits scan binary strings faster and limit simultaneous installed-app scans to two to reduce peak memory. A cached download whose private copy matches Homebrew’s declared SHA-256 can be analyzed immediately. The next download can run during analysis. The CLI reuses verified binary scan evidence across upgrades when the installed executable or helper matches a previous build.
 
 - Fetched upgrade previews show which executable or resource gained or lost a hostname, where else it appears, and whether the change is conclusive. Summaries prioritize URL authorities and associated domains, group repeated findings, and list coverage limits such as skipped JavaScript and ASAR archives.

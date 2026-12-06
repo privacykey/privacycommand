@@ -20,30 +20,46 @@ public enum ProcessRunner {
         process.standardOutput = outPipe
         process.standardError = errPipe
 
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
         do {
             try process.run()
         } catch {
             return SyncResult(exitCode: -1, stdout: "", stderr: "Failed to launch \(launchPath): \(error)")
         }
 
-        let killTime = Date().addingTimeInterval(timeout)
-        while process.isRunning && Date() < killTime {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        if process.isRunning {
+        let output = PipeReader(outPipe)
+        let errors = PipeReader(errPipe)
+        if exited.wait(timeout: .now() + timeout) == .timedOut, process.isRunning {
             process.terminate()
-            Thread.sleep(forTimeInterval: 0.2)
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            if exited.wait(timeout: .now() + .milliseconds(200)) == .timedOut, process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+            process.waitUntilExit()
         }
-        process.waitUntilExit()
 
-        let outData = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
-        let errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
         return SyncResult(
             exitCode: process.terminationStatus,
-            stdout: String(data: outData, encoding: .utf8) ?? "",
-            stderr: String(data: errData, encoding: .utf8) ?? ""
+            stdout: output.string(),
+            stderr: errors.string()
         )
+    }
+
+    // Drain each pipe while the child runs. A full stderr must not block a
+    // child while the caller is waiting for stdout or process termination.
+    private final class PipeReader {
+        private let queue = DispatchQueue(label: "privacycommand.process-output")
+        private var data = Data()
+
+        init(_ pipe: Pipe) {
+            queue.async {
+                self.data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
+            }
+        }
+
+        func string() -> String {
+            queue.sync { String(data: data, encoding: .utf8) ?? "" }
+        }
     }
 
     /// Runs `launchPath` with `arguments` and yields stdout lines as an
