@@ -73,6 +73,22 @@ extension IncomingCaskComparisonTests {
         XCTAssertEqual(Set(sample.hits.keys), ["updates.example.com"])
     }
 
+    func testCompletePathsRemainComparableAfterUnrelatedInventoryCap() throws {
+        let before = evidence(["UpdateHelper": ""], limit: "Resource count limit")
+        let after = evidence(["UpdateHelper": "updates.example.com"], limit: "Resource count limit")
+        let result = compare(before, after)
+        let section = try XCTUnwrap(result.changedSections.first { $0.title == "Hostname sources" })
+        XCTAssertEqual(section.added.count, 1)
+        XCTAssertTrue(section.added[0].contains("new in this file"))
+        XCTAssertFalse(result.coverageNotes.isEmpty)
+    }
+
+    func testURLPunctuationAndWebSocketMetadata() {
+        var sample = HostnameSample()
+        sample.collect("See https://updates.example.com, then wss://socket.example.org/?next=private.example.io or custom://service.example.net/path?q=secret.example.net", encoding: "ASCII")
+        XCTAssertEqual(Set(sample.hits.keys), ["updates.example.com", "socket.example.org"])
+    }
+
     func testKnownHostnameInNewHelperAndNewHostnameInSameBuild() throws {
         let old = evidence(["A": "updates.example.com"])
         let new = evidence(["A": "updates.example.com", "B": "updates.example.com https://cdn.example.net/v2"])
@@ -114,7 +130,9 @@ extension IncomingCaskComparisonTests {
 
     func testNearbyHostnameMovesBetweenNamedFunctionsWithoutLeakingURL() throws {
         func site(_ name: String, _ hints: [String]) -> DisassemblyAnalyzer.NetworkCallSite {
-            .init(function: name, calls: [], hostHints: hints)
+            var site = DisassemblyAnalyzer.NetworkCallSite(function: name, calls: [], hostHints: hints)
+            site.architecture = "arm64"
+            return site
         }
         let url = "https://updates.example.com?secret=redacted"
         let old = Fix.report(callSites: [site("_first", [url]), site("_second", [])])
@@ -123,6 +141,11 @@ extension IncomingCaskComparisonTests {
         let section = try XCTUnwrap(result.changedSections.first { $0.title == "Main executable code hints" })
         XCTAssertEqual(section.modified.count, 2)
         XCTAssertTrue(section.modified.allSatisfy { $0.display.contains("nearby hostname") && !$0.display.contains("secret") })
+        var intelSites = new.networkCallSites
+        for i in intelSites.indices { intelSites[i].architecture = "x86_64" }
+        let crossSlice = IncomingCaskComparison.compare(installed: old, incoming: Fix.report(callSites: intelSites)).diff
+        XCTAssertFalse(crossSlice.changedSections.contains { $0.title == section.title })
+        XCTAssertTrue(crossSlice.coverageNotes.contains { $0.contains("architecture slices") })
         let ambiguous = Fix.report(callSites: [site("_second", []), site("_second", [])])
         let skipped = IncomingCaskComparison.compare(installed: ambiguous, incoming: new).diff
         XCTAssertTrue(skipped.coverageNotes.contains { $0.contains("ambiguous") })

@@ -183,7 +183,11 @@ public struct ReportDiffer: Sendable {
             let reasons = Set(evidence.limits + evidence.files.flatMap(\.limits)).sorted().joined(separator: ", ")
             return "\(side) hostname scan incomplete (\(reasons))."
         }
-        let notes = [coverage(old, side: "Earlier"), coverage(new, side: "Later")].compactMap { $0 }
+        var notes = [coverage(old, side: "Earlier"), coverage(new, side: "Later")].compactMap { $0 }
+        let sameRules = old?.scannerRevision == new?.scannerRevision
+        if old != nil, new != nil, !sameRules {
+            notes.append("Hostname extraction rules differ between scans.")
+        }
         func index(_ value: HostnameEvidence?) -> [String: [HostnameEvidence.File]] {
             guard let value, value.version == HostnameEvidence.currentVersion else { return [:] }
             return Dictionary(grouping: value.files, by: \.path)
@@ -200,8 +204,12 @@ public struct ReportDiffer: Sendable {
             // A missing file is meaningful only when enumeration finished. Duplicate
             // source records (e.g. from a saved report) make that path ambiguous.
             func covered(_ files: [HostnameEvidence.File], in evidence: HostnameEvidence?) -> Bool {
-                guard let evidence, evidence.version == HostnameEvidence.currentVersion, evidence.limits.isEmpty, files.count <= 1 else { return false }
-                return files.allSatisfy { $0.limits.isEmpty }
+                guard sameRules, let evidence, evidence.version == HostnameEvidence.currentVersion,
+                      files.count <= 1 else { return false }
+                guard let file = files.first else { return evidence.limits.isEmpty }
+                // Older indexes marked report-level truncation only once, without naming affected files.
+                if evidence.scannerRevision == nil, evidence.limits.contains("Report occurrence limit") { return false }
+                return file.limits.isEmpty
             }
             let comparable = covered(a, in: old) && covered(b, in: new)
             for host in prior.symmetricDifference(later).subtracting(moves.paired[path] ?? []).sorted() {
@@ -267,6 +275,7 @@ public struct ReportDiffer: Sendable {
         let after = Dictionary(grouping: right.networkCallSites, by: \.function)
         var changes = [ReportDiff.DiffSection.Change]()
         var ambiguous = 0
+        var unpairedSlices = 0
         let names = Set(before.keys).intersection(after.keys)
         let differentApp = left.bundle.bundleID != nil && right.bundle.bundleID != nil
             && left.bundle.bundleID != right.bundle.bundleID
@@ -281,6 +290,10 @@ public struct ReportDiffer: Sendable {
                 ambiguous += 1
                 continue
             }
+            guard let architecture = a[0].architecture, architecture == b[0].architecture else {
+                unpairedSlices += 1
+                continue
+            }
             let earlier = a[0].nearbyHostnames, later = b[0].nearbyHostnames
             guard earlier != later else { continue }
             func label(_ values: [String]) -> String {
@@ -289,6 +302,7 @@ public struct ReportDiffer: Sendable {
             changes.append(.init(before: label(earlier), after: label(later), display: "\(label(earlier)) → \(label(later))"))
         }
         var notes = ambiguous == 0 ? [] : ["Skipped hostname-hint comparison for \(ambiguous) ambiguous function name(s)."]
+        if unpairedSlices > 0 { notes.append("Named code hints require matching recorded architecture slices.") }
         if !names.isEmpty, differentApp || differentArchitecture {
             notes.append("Named code hints were not paired across different app identities or architectures.")
         }

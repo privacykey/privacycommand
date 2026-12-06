@@ -89,6 +89,8 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
     }
 
     public static let currentVersion = 1
+    /// Extraction and retention rules used to compare saved scans.
+    public internal(set) var scannerRevision: Int? = 2
     public let version: Int
     public internal(set) var artifactSHA256: String? = nil
     public private(set) var files: [File] = []
@@ -100,10 +102,11 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
 
     init(version: Int = HostnameEvidence.currentVersion) { self.version = version }
 
-    private enum CodingKeys: String, CodingKey { case version, files, limits, artifactSHA256 }
+    private enum CodingKeys: String, CodingKey { case version, scannerRevision, files, limits, artifactSHA256 }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        scannerRevision = try container.decodeIfPresent(Int.self, forKey: .scannerRevision)
         version = try container.decode(Int.self, forKey: .version)
         guard version == Self.currentVersion else {
             limit("Unsupported hostname evidence version")
@@ -145,11 +148,15 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
 
     private mutating func append(_ file: File) {
         let matches = Array(file.matches.prefix(remainingMatches))
-        if matches.count < file.matches.count { limit("Report occurrence limit") }
+        var fileLimits = file.limits
+        if matches.count < file.matches.count {
+            limit("Report occurrence limit")
+            if !fileLimits.contains("Report occurrence limit") { fileLimits.append("Report occurrence limit") }
+        }
         remainingMatches -= matches.count
         files.append(File(path: file.path, executable: file.executable, size: file.size,
                           bytesRead: file.bytesRead, sha256: file.sha256, matches: matches,
-                          limits: file.limits, component: file.component, coverage: file.coverage,
+                          limits: fileLimits, component: file.component, coverage: file.coverage,
                           slices: file.slices, fullSHA256: file.fullSHA256))
     }
 }
@@ -313,8 +320,9 @@ struct HostnameSample: Hashable, Sendable {
     // Treat an entire URL as one token. A hostname-shaped credential, query value
     // or path segment inside it must never become independent destination evidence.
     private static let pathOrEmailDelimiters: Set<unichar> = [47, 92, 64] // slash, backslash, at sign
+    private static let urlTerminators = CharacterSet(charactersIn: ".,;!)]}")
     private static let tokens = try! NSRegularExpression(
-        pattern: #"(?i)https?://[^\s"'<>\\]+|[a-z0-9_.-]+"#)
+        pattern: #"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>\\]+|[a-z0-9_.-]+"#)
 
     mutating func collect(_ text: String, encoding: String, offset: Int? = nil,
                           stride: Int = 1, plistKey: String? = nil, bareHosts: Bool = true,
@@ -325,8 +333,11 @@ struct HostnameSample: Hashable, Sendable {
             guard let match, !truncatedEnd || NSMaxRange(match.range) < ns.length else { return }
             let token = ns.substring(with: match.range)
             let rawHost: String
-            if token.lowercased().hasPrefix("http://") || token.lowercased().hasPrefix("https://") {
-                guard let name = URLComponents(string: token)?.host else { return }
+            if token.contains("://") {
+                let url = token.trimmingCharacters(in: Self.urlTerminators)
+                guard let parts = URLComponents(string: url),
+                      ["https", "http", "ws", "wss"].contains(parts.scheme?.lowercased()),
+                      let name = parts.host else { return }
                 rawHost = name.lowercased()
             } else {
                 guard bareHosts else { return }

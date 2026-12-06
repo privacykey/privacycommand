@@ -90,6 +90,7 @@ public enum DisassemblyAnalyzer {
         /// body — best-effort candidate destinations.
         public let hostHints: [String]
         /// The disassembly contained multiple labels with this name.
+        public var architecture: String? = nil
         public let ambiguousSymbol: Bool?
 
         public init(function: String, address: String? = nil,
@@ -374,7 +375,7 @@ public enum DisassemblyAnalyzer {
 
     /// Drain stdout as the tool runs. A full pipe can otherwise stall objdump
     /// before its first useful page of output reaches the report.
-    static func scanDisassembly(executable: URL, maxBytes: Int = 4 * 1024 * 1024,
+    static func scanDisassembly(executable: URL, architecture: String? = nil, maxBytes: Int = 4 * 1024 * 1024,
                                 timeout: TimeInterval = 20) -> (text: String?, limit: String?) {
         let roots = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin",
                      "/Library/Developer/CommandLineTools/usr/bin"]
@@ -383,12 +384,12 @@ public enum DisassemblyAnalyzer {
         for root in roots where tool == nil {
             let p = "\(root)/objdump"
             if fm.isExecutableFile(atPath: p) {
-                tool = (p, ["-d", "--no-show-raw-insn", "--macho"])
+                tool = (p, ["-d", "--no-show-raw-insn", "--macho"] + (architecture.map { ["--arch=" + $0] } ?? []))
             }
         }
         for root in roots where tool == nil {
             let p = "\(root)/otool"
-            if fm.isExecutableFile(atPath: p) { tool = (p, ["-tV"]) }
+            if fm.isExecutableFile(atPath: p) { tool = (p, ["-tV"] + (architecture.map { ["-arch", $0] } ?? [])) }
         }
         guard let tool else { return (nil, "Disassembler unavailable") }
         let process = Process()

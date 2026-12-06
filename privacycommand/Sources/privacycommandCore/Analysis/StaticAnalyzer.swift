@@ -117,7 +117,7 @@ public struct StaticAnalyzer {
         // Persist the network call-site map so it's diffable across updates.
         // Size-capped + disassembler-gated so large apps aren't slowed.
         progress?("Disassembling for network call-sites")
-        let netCallSites = StaticAnalyzer.networkCallSites(for: bundle.executableURL)
+        let netCallSites = StaticAnalyzer.networkCallSites(for: bundle.executableURL, slices: scan.sample.slices)
 
         progress?("Finalizing report")
         var warnings: [Finding] = []
@@ -489,17 +489,36 @@ public struct StaticAnalyzer {
     /// Disassemble the main executable (size-capped) and extract the network
     /// call-site map. Returns the sites plus an optional fidelity note when we
     /// deliberately skipped because the binary is too large.
-    static func networkCallSites(for executable: URL)
+    static func networkCallSites(for executable: URL, slices: [HostnameEvidence.Slice])
         -> (sites: [DisassemblyAnalyzer.NetworkCallSite], note: String?, limit: String?) {
         let attrs = try? FileManager.default.attributesOfItem(atPath: executable.path)
         let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
         if size > disassemblySizeCap {
             return ([], "Network call-site map skipped: the executable is \(size / (1024 * 1024)) MB (cap \(disassemblySizeCap / (1024 * 1024)) MB).", "Main executable exceeds the disassembly size limit")
         }
-        let output = DisassemblyAnalyzer.scanDisassembly(executable: executable)
+        // Select the same named slice on Intel and Apple Silicon review machines.
+        let targets = slices.filter { $0.headerRead == true }.compactMap { slice -> String? in
+            switch (slice.architecture, slice.cpuSubtype & 0x00ff_ffff) {
+            case ("arm64", 0): return "arm64"
+            case ("arm64", 2): return "arm64e"
+            case ("x86_64", 3): return "x86_64"
+            case ("x86_64", 8): return "x86_64h"
+            case ("i386", 3): return "i386"
+            default: return nil
+            }
+        }
+        let architecture = ["arm64", "arm64e", "x86_64", "x86_64h", "i386"].first { target in
+            targets.filter { $0 == target }.count == 1
+        }
+        let output = DisassemblyAnalyzer.scanDisassembly(executable: executable, architecture: architecture)
         guard let text = output.text else { return ([], nil, output.limit) }
         let summary = DisassemblyAnalyzer.analyse(disassembly: text)
-        return (summary.networkCallSites, nil, output.limit ?? (summary.totalLines > 200_000 ? "Disassembly line limit" : nil))
+        let sites = summary.networkCallSites.map { site in
+            var located = site
+            located.architecture = architecture
+            return located
+        }
+        return (sites, nil, output.limit ?? (summary.totalLines > 200_000 ? "Disassembly line limit" : nil))
     }
 
     // MARK: - Inference

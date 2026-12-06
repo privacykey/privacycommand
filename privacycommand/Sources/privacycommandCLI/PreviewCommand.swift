@@ -815,7 +815,10 @@ enum PreviewCommand {
                 for sec in changed {
                     for a in sec.added    { print("      " + ansi.paint("+ \(sec.title): \(a)", .yellow)) }
                     for rm in sec.removed { print("      " + ansi.paint("− \(sec.title): \(rm)", .dim)) }
-                    for m in sec.modified { print("      ~ \(sec.title): \(m.before) → \(m.after)") }
+                    for m in sec.modified {
+                        let detail = sec.title == "Hostname sources" ? m.display : "\(m.before) → \(m.after)"
+                        print("      ~ \(sec.title): \(detail)")
+                    }
                 }
             }
         case .skipped(let why):
