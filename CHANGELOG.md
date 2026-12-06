@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - Fetched upgrade previews show which executable or resource gained or lost a hostname, where else it appears, and whether the change is conclusive. Summaries prioritize URL authorities and associated domains, group repeated findings, and list coverage limits such as skipped JavaScript and ASAR archives.
 - `privacycommand audit --verbose` shows hostname locations. The JSON audit includes a per-file index, and upgrade JSON adds both indexes and typed `hostnameChanges` rows. Evidence records the byte or plist key, the architecture and how the host appears. The scanner reads escaped XML and JSON, supported network URLs, and MongoDB seed lists. For HTML links in resources and executable strings, the index reads quoted and unquoted attributes, decodes character references, and records the original byte span. Credentials and URL payloads are excluded from structured hostname evidence.
