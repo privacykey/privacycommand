@@ -289,6 +289,24 @@ esac
     assert all("URL authority" in line for line in locations), locations
     assert "--verbose for locations" not in verbose
 
+    structured = make_app(root / "structured", 1, "")
+    description_file = structured / "Contents/Resources/HostDescriptions.json"
+    # Include a URL inside a sentence, a list of URLs in one scalar, and a nested URL in a query.
+    descriptions = {
+        "Help": 'Read https://docs.example.org/search/"reader.profile.net"/guide for details',
+        "Mirrors": "https://first-mirror.example.org/feed https://second-mirror.example.org/feed",
+        "Redirect": "https://login.example.org/start?next=https://account.profile.net/settings",
+    }
+    description_file.write_text(json.dumps(descriptions))
+    evidence = json.loads(run("audit", structured, "--json"))["hostnameEvidence"]
+    indexed = next(f for f in evidence["files"] if f["path"].endswith("/HostDescriptions.json"))
+    hosts = {m["host"] for m in indexed["matches"]}
+    assert hosts == {"docs.example.org", "first-mirror.example.org", "login.example.org"}, indexed
+    assert "Ambiguous URL list in a structured field" in indexed["limits"], indexed
+    description_bytes = description_file.read_bytes()
+    for match in indexed["matches"]:
+        assert match["inURL"] and description_bytes[match["offset"]:].startswith(("https://" + match["host"]).encode())
+
     signed = make_app(root / "signed", 1, "")
     executable = signed / "Contents/MacOS/Example"
     shutil.copyfile(root / "arm64", executable)

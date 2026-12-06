@@ -137,6 +137,7 @@ public enum MachOInspector {
         /// Nil for inputs without a usable section table. A known empty list contains no static string data.
         var bareStringRanges: [Range<Int>]? = nil
         var isGo = false
+        var chainedFixupsOutsidePrefix = false
         var goStrings: GoStringTable? = nil
     }
 
@@ -175,6 +176,8 @@ public enum MachOInspector {
                 var signature: Range<Int>?
                 var stringRanges: [Range<Int>]? = nil
                 var isGo = false
+                var unreadChainedFixups: Range<Int>?
+                var linkedit: Range<Int>?
                 var goLiterals: [(range: Range<Int>, address: UInt64)] = []
                 var goHeaders: [Range<Int>] = []
                 func width(_ offset: Int, wide: Bool) -> UInt64 {
@@ -189,14 +192,21 @@ public enum MachOInspector {
                     guard end - cursor >= 8 else { break }
                     let length = u32(cursor + 4)
                     guard length >= 8, length <= end - cursor else { break }
-                    if u32(cursor) == 0x1d, length >= 16 {
+                    let command = u32(cursor)
+                    if (command == 0x1d && length >= 16) || (command == 0x80000034 && length == 16) {
                         let offset = u32(cursor + 8)
                         let count = u32(cursor + 12)
                         if offset >= headerSize + commandsSize, offset <= size, count > 0, count <= size - offset {
-                            signature = (start + offset)..<(start + offset + count)
+                            let range = (start + offset)..<(start + offset + count)
+                            if command == 0x1d {
+                                signature = range
+                            } else if count >= 28, range.upperBound > data.count {
+                                // LC_DYLD_CHAINED_FIXUPS declares at least a dyld_chained_fixups_header.
+                                unreadChainedFixups = range
+                            }
                         }
                     }
-                    if u32(cursor) == (is64 ? 0x19 : 0x1) {
+                    if command == (is64 ? 0x19 : 0x1) {
                         let fixed = is64 ? 72 : 56
                         let stride = is64 ? 80 : 68
                         if length >= fixed {
@@ -204,8 +214,11 @@ public enum MachOInspector {
                             let segment = name(at: cursor + 8)
                             let fileOffset = width(cursor + (is64 ? 40 : 32), wide: is64)
                             let fileLength = width(cursor + (is64 ? 48 : 36), wide: is64)
-                            if count > 0, count <= (length - fixed) / stride,
-                               fileOffset <= UInt64(size), fileLength <= UInt64(size) - fileOffset {
+                            let inSlice = fileOffset <= UInt64(size) && fileLength <= UInt64(size) - fileOffset
+                            if segment == "__LINKEDIT", inSlice {
+                                linkedit = (start + Int(fileOffset))..<(start + Int(fileOffset + fileLength))
+                            }
+                            if count > 0, count <= (length - fixed) / stride, inSlice {
                                 if stringRanges == nil { stringRanges = [] }
                                 for index in 0..<count {
                                     let section = cursor + fixed + index * stride
@@ -241,6 +254,9 @@ public enum MachOInspector {
                 var result = EvidenceSlice(slice: slice, signatureRange: signature)
                 result.bareStringRanges = stringRanges
                 result.isGo = isGo
+                if let linkedit, let unreadChainedFixups {
+                    result.chainedFixupsOutsidePrefix = unreadChainedFixups.clamped(to: linkedit) == unreadChainedFixups
+                }
                 if isGo, goLiterals.count == 1, let pool = goLiterals.first {
                     result.goStrings = GoStringTable(literals: pool.range, address: pool.address, headerSections: goHeaders)
                 }

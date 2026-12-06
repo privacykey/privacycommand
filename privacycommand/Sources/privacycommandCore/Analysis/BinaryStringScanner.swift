@@ -17,6 +17,7 @@ public enum BinaryStringScanner {
     }
 
     static let packedGoScopeNote = "Packed Go strings without a supported in-prefix string header may be missed"
+    static let chainedGoScopeNote = "Packed Go string pointers may be missed because chained fixups extend beyond the scanned prefix"
     public static let defaultExecutableByteLimit = 64 * 1024 * 1024
     /// A bundle's embedded-executable pass can read at most 512 MiB beyond
     /// its extraction prefixes for whole-file identification.
@@ -298,6 +299,9 @@ public enum BinaryStringScanner {
                                     expired: (() -> Bool)?, limits: inout Set<String>) -> [Range<Int>] {
         guard slices.contains(where: \.isGo) else { return [] }
         limits.insert(packedGoScopeNote)
+        if slices.contains(where: { $0.isGo && $0.chainedFixupsOutsidePrefix }) {
+            limits.insert(chainedGoScopeNote)
+        }
         var candidates = Set<Range<Int>>()
         var budget = data.count
         for slice in slices {

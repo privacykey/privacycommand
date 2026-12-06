@@ -192,7 +192,7 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
 
     public static let currentVersion = 1
     /// Extraction and retention rules used to compare saved scans.
-    static let currentScannerRevision = 12
+    static let currentScannerRevision = 13
     public internal(set) var scannerRevision: Int? = Self.currentScannerRevision
     public private(set) var resourceExtensions: [String]? = EmbeddedResourceScanner.supportedExtensions.sorted()
     public let version: Int
@@ -688,11 +688,31 @@ struct HostnameSample: Hashable, Sendable {
         #"([a-z0-9][a-z0-9_.-]*)(?::([0-9]+)(?:[/?#](?:\\[^\r\n]|[^\s"<>\\])*)?)?"#
     ]
     private static let tokens = try! NSRegularExpression(pattern: tokenPatterns.joined(separator: "|"), options: .caseInsensitive)
-    // Each decoded JSON string has its own boundary. Quotes within a query belong to its
-    // value, including paired quotes around whitespace.
-    private static let jsonTokens = try! NSRegularExpression(pattern: (
-        ["(" + urlPrefix + #"(?:[^,;|\s"<>/?#]|"# + listPunctuation + #")*+(?:/[^\s"<>?#]*+)?(?:[?#](?:[^\s"<>]++|"[^"]*+"|")*+)?"# + ")"] + tokenPatterns.dropFirst()
+    // A decoded JSON or XML field can contain prose around a URL. Keep punctuation in
+    // its path/query, including quoted or bracketed whitespace and adjacent nested URLs.
+    // In embedded markup, the enclosing attribute quote gives an independent boundary.
+    private static let structuredPayload = #"(?:[^\s"'<>\[\]]++|"[^"]*+"|'[^']*+'|<[^<>]*+>|\[[^\[\]]*+\]|["'<>\[\]]|\s++(?=(?:[,;|]\s*+)?[a-z][a-z0-9+.-]*://))*+"#
+    private static let structuredAuthority = #"(?:[^\s/?#]*@)?(?:[^,;|\s"<>/?#]++|"# + listPunctuation + #")*+"#
+    private static let attributeEnd = #"\s*(?:/?>|[a-z_:][a-z0-9_:.-]*\s*=)"#
+    private static let structuredTokens = try! NSRegularExpression(pattern: (
+        ["(" + #"(?<==")"# + urlPrefix + #"[^"]*+(?=""# + attributeEnd + ")"
+         + "|" + #"(?<==')"# + urlPrefix + #"[^']*+(?='"# + attributeEnd + ")"
+         + "|" + urlPrefix + structuredAuthority + "(?:[/?#]" + structuredPayload + ")?)"] + tokenPatterns.dropFirst()
     ).joined(separator: "|"), options: .caseInsensitive)
+    private static let apparentURLSeparator = try! NSRegularExpression(
+        pattern: #"(?<![\s,;|])[\s,;|]++(?=[a-z][a-z0-9+.-]*://)"#, options: .caseInsensitive)
+    /// A delimiter in the path can introduce either a second endpoint or private payload.
+    /// A delimiter already inside a query/fragment has no authority of its own.
+    private static func apparentListSeparator(in token: String) -> NSRange? {
+        guard let start = token.range(of: "//")?.upperBound,
+              let path = token[start...].firstIndex(where: { "/?#".contains($0) }), token[path] == "/",
+              token[path...].contains("://"),
+              let match = apparentURLSeparator.firstMatch(in: token, range: NSRange(path..., in: token)),
+              let boundary = Range(match.range, in: token)?.lowerBound,
+              !token[path..<boundary].contains(where: { "?#".contains($0) }) else { return nil }
+        return match.range
+    }
+
     private static let fieldPrefix = try! NSRegularExpression(pattern: #"^\s*"# + urlPrefix, options: .caseInsensitive)
     // A bounded value can carry an authority list. A path, query or fragment owns
     // the entire remaining value, including whitespace, quotes and further URLs.
@@ -707,6 +727,23 @@ struct HostnameSample: Hashable, Sendable {
     static func startsWithURL(_ text: String) -> Bool {
         fieldPrefix.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) != nil
     }
+    // Only a line beginning with ordinary form fields establishes that a URL is
+    // their value. Inside a standalone authority both '&' and ';' can be userinfo.
+    private static let formKey = #"[a-z_][a-z0-9_.-]*="#
+    private static let formPrefix = try! NSRegularExpression(
+        pattern: #"^[ \t]*(?:"# + formKey + #"[a-z0-9+%_.-]*&)*"# + formKey + #"$"#, options: .caseInsensitive)
+    private static let nextFormKey = try! NSRegularExpression(pattern: "^&" + formKey, options: .caseInsensitive)
+
+    private static func hasOuterFormKey(_ source: NSString, before url: Int) -> Bool {
+        guard url >= 2, source.character(at: url - 1) == 61 else { return false }
+        let lookback = NSRange(location: max(0, url - 2048), length: min(2048, url))
+        let lineBreak = source.rangeOfCharacter(from: .newlines, options: .backwards, range: lookback)
+        guard lineBreak.location != NSNotFound || lookback.location == 0 else { return false }
+        let start = lineBreak.location == NSNotFound ? 0 : NSMaxRange(lineBreak)
+        let prefix = source.substring(with: NSRange(location: start, length: url - start))
+        return formPrefix.firstMatch(in: prefix, range: NSRange(prefix.startIndex..., in: prefix)) != nil
+    }
+
     private static let plainURLStart = try! NSRegularExpression(pattern: #"^(?:[a-z][a-z0-9+.-]*:)?//"#, options: .caseInsensitive)
     // An unqualified filename and source line can be identical to a two-label domain and port.
     private static let sourceSuffixes: Set<Substring> = ["sh", "md", "py", "cc", "rs", "so", "app", "pl", "js", "ts", "go", "cs", "c", "h", "m", "mm", "am", "ac", "mk", "pm", "ml", "in", "sb", "swift"]
@@ -857,14 +894,6 @@ struct HostnameSample: Hashable, Sendable {
         return (String(decoding: out, as: UTF16.self), bytes)
     }
 
-    // An XML field's real closing tag or attribute quote has already been removed. A
-    // decoded &lt;, &gt; or &quot; inside an unquoted URI is payload, even in its path.
-    // Retain ordinary token boundaries for URLs enclosed in quotes in embedded markup.
-    private static let xmlTokens = try! NSRegularExpression(pattern: (
-        ["((?:(?<![\"'])" + urlPrefix + #"[^\s?#]*+(?:[?#](?:[^\s"]++|"[^"]*+"|")*+)?"#
-         + "|" + urlPrefix + urlTail + "))"] + tokenPatterns.dropFirst()
-    ).joined(separator: "|"), options: .caseInsensitive)
-
     mutating func collectXMLValue(_ raw: String, encoding: String, offset: Int, stride: Int,
                                   bareHosts: Bool, truncated: Bool, decodeEntities: Bool) {
         guard let field = decodeEntities ? Self.xmlValue(raw, start: offset, stride: stride) : (text: raw, bytes: nil) else {
@@ -873,7 +902,7 @@ struct HostnameSample: Hashable, Sendable {
         }
         collectTokens(field.text, encoding: encoding, offset: offset, stride: stride, plistKey: nil,
                       bareHosts: bareHosts, wholeBareLiteral: false, truncatedEnd: truncated,
-                      jsonString: true, sourceBytes: field.bytes, xmlField: true)
+                      jsonString: true, sourceBytes: field.bytes)
     }
 
     /// Decode one JSON string at a time. Each UTF-16 boundary used by Foundation's regex has
@@ -955,13 +984,13 @@ struct HostnameSample: Hashable, Sendable {
     private mutating func collectTokens(_ text: String, encoding: String, offset: Int?, stride: Int, plistKey: String?,
                                         bareHosts: Bool, wholeBareLiteral: Bool, truncatedEnd: Bool = false,
                                         documentType: NSRange? = nil, nonHostFields: [NSRange] = [],
-                                        jsonString: Bool = false, sourceBytes: [Int]? = nil, xmlField: Bool = false,
+                                        jsonString: Bool = false, sourceBytes: [Int]? = nil,
                                         boundedURL: Bool = false) {
         // A percent-encoded hostname can lack a literal dot in the entire input.
         guard text.utf8.contains(46) || (text.utf8.contains(37) && text.range(of: "2e", options: .caseInsensitive) != nil)
                 || (text.utf8.contains(58) && text.range(of: "mongodb", options: .caseInsensitive) != nil) else { return }
         let ns = text as NSString
-        var tokens = xmlField ? Self.xmlTokens : (jsonString ? Self.jsonTokens : Self.tokens)
+        var tokens = jsonString ? Self.structuredTokens : Self.tokens
         var standalone = false
         if jsonString || boundedURL, text.utf8.contains(47) || text.utf8.contains(37),
            let prefix = Self.fieldPrefix.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) {
@@ -981,6 +1010,7 @@ struct HostnameSample: Hashable, Sendable {
         tokens.enumerateMatches(in: text, range: NSRange(location: 0, length: ns.length)) { match, _, stop in
             guard let match, !truncatedEnd || NSMaxRange(match.range) < ns.length else { return }
             let token = ns.substring(with: match.range)
+            var evidenceRange = match.range
             let rawHosts: [String]
             var mongoLocation = false
             let isURL = match.range(at: 1).location != NSNotFound
@@ -1001,6 +1031,14 @@ struct HostnameSample: Hashable, Sendable {
                 guard let decoded = Self.normalizedURL(token, standalone: standalone) else {
                     limits.insert(HostnameEvidence.encodingNote)
                     return
+                }
+                if jsonString, let separator = Self.apparentListSeparator(in: token) {
+                    limits.insert("Ambiguous URL list in a structured field")
+                    // Only shorten a simple path list. Escaped values and query/fragment
+                    // payloads retain their original token span for source verification.
+                    if !token.contains(where: { #"?#%"'<>[]\"#.contains($0) }) {
+                        evidenceRange.length = separator.location
+                    }
                 }
                 let schemePrefix = decoded.prefix(14).lowercased()
                 if schemePrefix.hasPrefix("mongodb://") || schemePrefix == "mongodb+srv://" {
@@ -1030,15 +1068,33 @@ struct HostnameSample: Hashable, Sendable {
                     if address.last == "'", end == url.endIndex, match.range.location > 0,
                        ns.character(at: match.range.location - 1) == 39 { address.removeLast() }
                     if jsonString, !standalone, address.contains("\\") { return }
-                    // A hostname followed immediately by another assignment can be part of an
-                    // outer form. Without source-level field boundaries, absence is inconclusive.
-                    if !address.contains("@"), let separator = address.firstIndex(of: "&"),
-                       address[address.index(after: separator)...].contains("="),
-                       let prefix = URLComponents(string: String(address[..<separator])),
-                       Self.networkSchemes.contains(prefix.scheme?.lowercased() ?? ""),
-                       let host = prefix.url?.host(percentEncoded: false), DomainValidator.isRegisteredHostname(host.lowercased()) {
-                        limits.insert("Unresolved URL authority followed by a form field")
-                        return
+                    if address.contains("="), address.contains("&") || address.contains(";") {
+                        let outer = Self.hasOuterFormKey(ns, before: match.range.location)
+                        let at = address.lastIndex(of: "@")
+                        if outer, let at, let amp = address[..<at].firstIndex(of: "&"),
+                           Self.nextFormKey.firstMatch(in: address, range: NSRange(amp..<at, in: address)) != nil,
+                           let prefix = URLComponents(string: String(address[..<amp])),
+                           let name = prefix.url?.host(percentEncoded: false), DomainValidator.isRegisteredHostname(name.lowercased()) {
+                            // The later at sign could belong to credentials or to an email-valued second field.
+                            limits.insert("Unresolved URL authority followed by a form field")
+                            return
+                        }
+                        let hostStart = at.map { address.index(after: $0) } ?? address.startIndex
+                        if let sep = address[hostStart...].firstIndex(where: { $0 == "&" || $0 == ";" }),
+                           address[sep...].contains("="),
+                           let prefix = URLComponents(string: String(address[..<sep])),
+                           Self.networkSchemes.contains(prefix.scheme?.lowercased() ?? ""),
+                           let host = prefix.url?.host(percentEncoded: false), DomainValidator.isRegisteredHostname(host.lowercased()) {
+                            let origin = String(address[..<sep])
+                            guard outer, token.hasPrefix(origin + "&"),
+                                  Self.nextFormKey.firstMatch(in: address, range: NSRange(sep..., in: address)) != nil else {
+                                limits.insert(address[sep] == ";" ? "Unresolved URL authority followed by a parameter"
+                                                                 : "Unresolved URL authority followed by a form field")
+                                return
+                            }
+                            address = origin
+                            evidenceRange.length = origin.utf16.count
+                        }
                     }
                     if Self.hasUnsupportedSeedList(address) {
                         limits.insert("Unsupported multi-host URL authority")
@@ -1078,6 +1134,7 @@ struct HostnameSample: Hashable, Sendable {
                 }
                 rawHosts = [ns.substring(with: match.range(at: 4)).lowercased()]
             }
+            let evidenceToken = evidenceRange == match.range ? token : ns.substring(with: evidenceRange)
             for rawHost in rawHosts {
                 let host = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
                 guard host.utf8.contains(46), explicit ? DomainValidator.isRegisteredHostname(host) : DomainValidator.isLikelyDomain(host) else { return }
@@ -1089,8 +1146,8 @@ struct HostnameSample: Hashable, Sendable {
                     }
                     return base + match.range.location * stride
                 }
-                let length = sourceBytes.map { $0[NSMaxRange(match.range)] - $0[match.range.location] }
-                    ?? (stride == 2 ? match.range.length * 2 : token.utf8.count)
+                let length = sourceBytes.map { $0[NSMaxRange(evidenceRange)] - $0[evidenceRange.location] }
+                    ?? (stride == 2 ? evidenceRange.length * 2 : evidenceToken.utf8.count)
                 var slice: HostnameEvidence.Slice?
                 var region: String?
                 if let location, !binarySlices.isEmpty {

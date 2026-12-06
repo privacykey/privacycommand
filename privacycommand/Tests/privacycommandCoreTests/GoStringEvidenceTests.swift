@@ -3,6 +3,23 @@ import XCTest
 @testable import privacycommandCore
 
 final class GoStringEvidenceTests: XCTestCase {
+    private let base = 0x100000000
+
+    private func word(_ n: Int, _ width: Int = 4) -> Data {
+        Data((0..<width).map { UInt8(truncatingIfNeeded: n >> ($0 * 8)) })
+    }
+    private func name(_ value: String) -> Data { Data(value.utf8) + Data(count: 16 - value.utf8.count) }
+    private func segment(_ label: String, file: Range<Int>, sections: [(String, Range<Int>)]) -> Data {
+        var cmd = word(0x19) + word(72 + sections.count * 80) + name(label)
+        for n in [base + file.lowerBound, file.count, file.lowerBound, file.count] { cmd += word(n, 8) }
+        for n in [7, 1, sections.count, 0] { cmd += word(n) }
+        for (sectionName, range) in sections {
+            cmd += name(sectionName) + name(label) + word(base + range.lowerBound, 8) + word(range.count, 8)
+            cmd += word(range.lowerBound) + Data(count: 7 * 4)
+        }
+        return cmd
+    }
+
     func testNonJSONPoolOpenersLeaveNeighboringURLAuthoritiesVisible() throws {
         let link = "https://user.example.net:password.example.net@docs.example.org/path.example.net?next=https://query.example.net"
         let docs = "See <" + link + ">"
@@ -27,6 +44,33 @@ final class GoStringEvidenceTests: XCTestCase {
         }
     }
 
+    func testGoChainedFixupNoteRequiresADeclaredRangeBeyondTheReadPrefix() {
+        let total = 512, linkedit = 384..<512
+        func scan(prefix: Int, declared: Range<Int>?, go: Bool = true) -> Set<String> {
+            var commands = segment("__TEXT", file: 0..<linkedit.lowerBound,
+                                   sections: [(go ? "__gopclntab" : "__const", 320..<321)])
+            commands += segment("__LINKEDIT", file: linkedit, sections: [])
+            if let declared {
+                commands += word(0x80000034) + word(16) + word(declared.lowerBound) + word(declared.count)
+            }
+            var image = [0xfeedfacf, 0x0100000c, 0, 2, declared == nil ? 2 : 3, commands.count, 0, 0]
+                .reduce(into: Data()) { $0 += word($1) }
+            image += commands
+            image += Data(count: prefix - image.count)
+            let slices = MachOInspector.evidenceSlices(in: image, fileSize: total)
+            return BinaryStringScanner.scan(data: image, symbols: [], truncatedEnd: prefix < total, expired: nil, slices: slices).sample.limits
+        }
+        let general = BinaryStringScanner.packedGoScopeNote, detail = BinaryStringScanner.chainedGoScopeNote
+        XCTAssertEqual(scan(prefix: 352, declared: nil), [general])
+        XCTAssertEqual(scan(prefix: 448, declared: 384..<448), [general])
+        XCTAssertEqual(scan(prefix: 352, declared: 384..<448), [general, detail])
+        XCTAssertEqual(scan(prefix: 416, declared: 384..<448), [general, detail])
+        XCTAssertEqual(scan(prefix: 352, declared: 352..<380), [general])
+        XCTAssertEqual(scan(prefix: 352, declared: 384..<520), [general])
+        XCTAssertEqual(scan(prefix: 352, declared: 384..<400), [general])
+        XCTAssertTrue(scan(prefix: 352, declared: 384..<448, go: false).isEmpty)
+    }
+
     func testPackedGoURLBoundariesUseScannedHeadersAndPreservePhysicalOccurrences() throws {
         let outer = "https://actual.example.org/p?next=https://nested.example.net"
         let path = "https://path.example.org/a/https://nested.example.net"
@@ -42,21 +86,6 @@ final class GoStringEvidenceTests: XCTestCase {
             (poolStart + pool.count - 1 - "https://nested.example.net".utf8.count, "https://nested.example.net".utf8.count)
         ]
         let size = headerStart + positions.count * 16
-        let base = 0x100000000
-        func word(_ n: Int, _ width: Int = 4) -> Data {
-            Data((0..<width).map { UInt8(truncatingIfNeeded: n >> ($0 * 8)) })
-        }
-        func name(_ value: String) -> Data { Data(value.utf8) + Data(count: 16 - value.utf8.count) }
-        func segment(_ label: String, file: Range<Int>, sections: [(String, Range<Int>)]) -> Data {
-            var cmd = word(0x19) + word(72 + sections.count * 80) + name(label)
-            for n in [base + file.lowerBound, file.count, file.lowerBound, file.count] { cmd += word(n, 8) }
-            for n in [7, 1, sections.count, 0] { cmd += word(n) }
-            for (sectionName, range) in sections {
-                cmd += name(sectionName) + name(label) + word(base + range.lowerBound, 8) + word(range.count, 8)
-                cmd += word(range.lowerBound) + Data(count: 7 * 4)
-            }
-            return cmd
-        }
         var data = [0xfeedfacf, 0x0100000c, 0, 2, 2, poolStart - 32, 0, 0].reduce(into: Data()) { $0 += word($1) }
         data += segment("__TEXT", file: 0..<headerStart,
                         sections: [("__rodata", poolStart..<(poolStart + pool.count)),

@@ -89,7 +89,7 @@ extension IncomingCaskComparisonTests {
         let packed = evidence(["Main": "errorhttps://seven.example.org"])
         XCTAssertFalse(packed.complete)
         XCTAssertEqual(compare(full, packed).hostnameChanges.map(\.kind), [.earlierOnly])
-        let form = evidence(["Main": "u=https://seven.example.org&v=private.example.net"])
+        let form = evidence(["Main": "https://seven.example.org&v=private.example.net"])
         XCTAssertEqual(compare(full, form).hostnameChanges.map(\.kind), [.earlierOnly])
         XCTAssertFalse(form.complete)
         var sample = HostnameSample()
