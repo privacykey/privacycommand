@@ -121,6 +121,48 @@ final class BinaryStringScannerTests: XCTestCase {
         XCTAssertTrue(observed.isEmpty)
     }
 
+    func testUpgradeCachePrefixNeedsFullDigestAndChargesTailOnce() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let a = root.appendingPathComponent("a"), b = root.appendingPathComponent("b")
+        var hits = [URL]()
+        let cache = try XCTUnwrap(UpgradeScanCache(directory: root.appendingPathComponent("cache"), revision: "test") {
+            hits.append($0)
+        })
+        // 'lost' ends at the extraction boundary so the truncated-URL rules apply.
+        let prefix = Data("https://one.example.org/ok\0https://lost.example.org".utf8)
+        try (prefix + Data("aaa".utf8)).write(to: a)
+        try (prefix + Data("bbb".utf8)).write(to: b)
+        func scan(_ file: URL, budget: inout Int, cache: UpgradeScanCache?) -> BinaryStringScanner.Result {
+            BinaryStringScanner.scan(executable: file, symbols: [], maxBytes: prefix.count, timeoutSeconds: nil,
+                                     remainingIdentityBytes: &budget, upgradeCache: cache)
+        }
+        var firstBudget = 3, secondBudget = 3
+        let expectedA = scan(a, budget: &firstBudget, cache: nil)
+        let expectedB = scan(b, budget: &secondBudget, cache: nil)
+        XCTAssertNotNil(expectedA.sample.fullSHA256)
+        XCTAssertNotEqual(expectedA.sample.fullSHA256, expectedB.sample.fullSHA256)
+        XCTAssertEqual(expectedA.sample.sha256, expectedB.sample.sha256)
+        var budget = 9
+        XCTAssertEqual(scan(a, budget: &budget, cache: cache), expectedA)
+        XCTAssertEqual(scan(a, budget: &budget, cache: cache), expectedA)
+        XCTAssertEqual(scan(b, budget: &budget, cache: cache), expectedB)
+        XCTAssertEqual(hits, [a])
+        XCTAssertEqual(budget, 0)
+        var short = 2, referenceShort = 2
+        XCTAssertEqual(scan(b, budget: &short, cache: cache), scan(b, budget: &referenceShort, cache: nil))
+        XCTAssertEqual(short, 2)
+        XCTAssertEqual(hits, [a])
+        var plenty = 10
+        XCTAssertEqual(scan(b, budget: &plenty, cache: cache), expectedB)
+        XCTAssertEqual(hits, [a, b])
+        XCTAssertEqual(plenty, 7)
+        try Data(repeating: 0, count: prefix.count + 3).write(to: b)
+        _ = scan(b, budget: &plenty, cache: cache)
+        XCTAssertEqual(plenty, 7) // an embedded executable with no hostname needs no tail identity
+    }
+
     func testFindsURLsAndDomainsInData() throws {
         let payload = """
         00 some preamble

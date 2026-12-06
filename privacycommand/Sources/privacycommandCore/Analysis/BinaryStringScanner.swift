@@ -53,15 +53,30 @@ public enum BinaryStringScanner {
             let data = maxBytes > 0 ? try handle.read(upToCount: maxBytes) ?? Data() : Data()
             let fileSize = Int(clamping: size)
             let slices = MachOInspector.evidenceSlices(in: data, fileSize: fileSize)
-            // A prefix can describe two different builds. Only a complete read of a stable
-            // regular file is eligible. Path and component attribution happen later, live.
-            let eligible = upgradeCache != nil && timeoutSeconds == nil && data.count == fileSize &&
-                identity?.size == fileSize && identity == ExecutableIdentity(handle) &&
-                identity?.stillNames(url.resolvingSymlinksInPath()) == true
-            let digest = eligible ? UpgradeScanCache.digest(data) : nil
-            let key = digest.flatMap { upgradeCache?.key(digest: $0, limit: maxBytes, symbols: symbols) }
+            let tailLength = fileSize - data.count
+            let eligible = upgradeCache != nil && timeoutSeconds == nil && tailLength >= 0 &&
+                tailLength <= remainingIdentityBytes && identity?.size == fileSize &&
+                identity == ExecutableIdentity(handle) && identity?.stillNames(url.resolvingSymlinksInPath()) == true
+            let prefixDigest = eligible ? UpgradeScanCache.digest(data) : nil
+            // Prefix and file length select a candidate. Only the whole-file digest authorizes replay.
+            let key = prefixDigest.flatMap { upgradeCache?.key(digest: $0, size: fileSize, limit: maxBytes, symbols: symbols) }
+            let candidate = key.flatMap { upgradeCache?.load($0) }
+            var tailAttempted = false
+            var fullDigest = tailLength == 0 ? prefixDigest : nil
+            func identifyTail() {
+                guard !tailAttempted, tailLength > 0, tailLength <= remainingIdentityBytes,
+                      let identity, identity.size == fileSize else { return }
+                tailAttempted = true
+                remainingIdentityBytes -= tailLength
+                if let digest = try? identity.digest(on: handle, prefix: data), identity.stillNames(url) {
+                    fullDigest = digest
+                }
+            }
+            if let candidate, identifyWithoutHits || !candidate.hits.isEmpty {
+                identifyTail()
+            }
             var result: Result
-            if let key, let facts = upgradeCache?.load(key), let restored = replay(facts, data: data, symbols: symbols) {
+            if let candidate, candidate.fullDigest == fullDigest, let restored = replay(candidate, data: data, symbols: symbols) {
                 result = restored
                 result.sample.binarySlices = slices
                 result.sample.slices = slices.map(\.slice)
@@ -69,20 +84,16 @@ public enum BinaryStringScanner {
             } else {
                 result = scan(data: data, symbols: symbols, truncatedEnd: data.count < fileSize,
                               expired: expiration(after: timeoutSeconds), slices: slices, captureRuns: key != nil)
-                if let key, let runs = result.replayRuns {
-                    upgradeCache?.save(key, sample: result.sample, runs: runs)
-                }
-                result.replayRuns = nil
             }
-            result.sample.finish(data: data, fileSize: fileSize, identifyWithoutHits: identifyWithoutHits, digest: digest)
-            let tailLength = fileSize - data.count
-            if result.sample.sha256 != nil, let identity, identity.size == fileSize,
-               tailLength > 0, tailLength <= remainingIdentityBytes {
-                remainingIdentityBytes -= tailLength
-                if let full = try? identity.digest(on: handle, prefix: data), identity.stillNames(url) {
-                    result.sample.fullSHA256 = full
-                }
+            result.sample.finish(data: data, fileSize: fileSize, identifyWithoutHits: identifyWithoutHits, digest: prefixDigest)
+            if result.sample.sha256 != nil, tailLength > 0 {
+                identifyTail()
+                result.sample.fullSHA256 = fullDigest
             }
+            if let key, let fullDigest, let runs = result.replayRuns {
+                upgradeCache?.save(key, fullDigest: fullDigest, sample: result.sample, runs: runs)
+            }
+            result.replayRuns = nil
             // Bind the digest to the opened file. Only a complete, unchanged
             // file qualifies; the consumer rechecks the path before reuse.
             if let onFullDigest, let identity, identity == ExecutableIdentity(handle),
@@ -725,6 +736,7 @@ public final class UpgradeScanCache {
 
     fileprivate struct Facts: Codable {
         let key: String
+        let fullDigest: String
         let hits: [String: HostnameEvidence.Match]
         let coverage: [HostnameEvidence.Coverage]
         let limits: Set<String>
@@ -780,8 +792,8 @@ public final class UpgradeScanCache {
         SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
 
-    fileprivate func key(digest: String, limit: Int, symbols: [String]) -> String? {
-        let parts = ["upgrade-string-scan-v1", revision, digest, String(limit)] + Set(symbols).sorted()
+    fileprivate func key(digest: String, size: Int, limit: Int, symbols: [String]) -> String? {
+        let parts = ["upgrade-string-scan-v2", revision, digest, String(size), String(limit)] + Set(symbols).sorted()
         return (try? JSONEncoder().encode(parts)).map(Self.digest)
     }
 
@@ -803,10 +815,10 @@ public final class UpgradeScanCache {
         return facts
     }
 
-    fileprivate func save(_ key: String, sample: HostnameSample, runs: [Run]) {
+    fileprivate func save(_ key: String, fullDigest: String, sample: HostnameSample, runs: [Run]) {
         // A structured field name may itself contain arbitrary private text.
         guard !sample.hits.values.contains(where: { $0.plistKey != nil }) else { return }
-        let facts = Facts(key: key, hits: sample.hits, coverage: sample.coverage, limits: sample.limits, runs: runs)
+        let facts = Facts(key: key, fullDigest: fullDigest, hits: sample.hits, coverage: sample.coverage, limits: sample.limits, runs: runs)
         guard let payload = try? JSONEncoder().encode(facts), payload.count <= Self.maxEntry - 32 else { return }
         let target = slot(key)
         // One staging name bounds temporary storage, even after process death.

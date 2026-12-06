@@ -169,8 +169,7 @@ esac
     declared = hashlib.sha256(archive.read_bytes()).hexdigest()
     inventory = {"casks": [{"token": "fixture", "sha256": declared, "artifacts": [{"app": ["Example.app"], "target": str(old)}]}]}
     outdated = {"name": "fixture", "installed_versions": ["1"], "current_version": "2"}
-    env = dict(os.environ, HOMEBREW_PREFIX=str(root), PRIVACYCOMMAND_UPGRADE_CACHE_DIR=str(root / "audit-cache"),
-               FIXTURE_OUTDATED=json.dumps({"casks": [outdated]}), FIXTURE_ARCHIVE=str(archive),
+    env = dict(os.environ, HOMEBREW_PREFIX=str(root), FIXTURE_OUTDATED=json.dumps({"casks": [outdated]}), FIXTURE_ARCHIVE=str(archive),
                FIXTURE_CASK_INFO=json.dumps(inventory), PRIVACYCOMMAND_UPGRADE_CACHE_DIR="")
     check_upgrade_baseline_reuse(binary, root, env)
     if cache_only:
