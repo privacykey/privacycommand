@@ -85,7 +85,29 @@ final class BinaryStringScannerTests: XCTestCase {
         XCTAssertEqual(match.offset, 48)
         XCTAssertEqual(match.slice?.architecture, "arm64")
         XCTAssertEqual(match.region, "Code signature")
-        XCTAssertEqual(match.metadataOnly, true)
+        XCTAssertEqual(match.metadataOnly, false)
+    }
+
+    func testCMSSubblobAndEntitlementPayloadHaveDistinctRegions() throws {
+        func words(_ values: [UInt32], big: Bool) -> Data {
+            Data(values.flatMap { word in withUnsafeBytes(of: big ? word.bigEndian : word.littleEndian) { Array($0) } })
+        }
+        let endpoint = Data("<string>webcredentials:associated.example.org</string>\0".utf8)
+        let certificate = Data("https://ocsp.example.net/index\0".utf8)
+        let ent = words([0xfade7171, UInt32(8 + endpoint.count)], big: true) + endpoint
+        let cms = words([0xfade0b01, UInt32(8 + certificate.count)], big: true) + certificate
+        let size = UInt32(28 + ent.count + cms.count)
+        let signature = words([0xfade0cc0, size, 2, 5, 28, 0x10000, UInt32(28 + ent.count)], big: true) + ent + cms
+        let header = words([0xfeedfacf, 0x0100000c, 0, 2, 1, 16, 0, 0, 0x1d, 16, 48, size], big: false)
+        let url = makeFixture(named: "signed", contents: "")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try (header + signature).write(to: url)
+        let hits = BinaryStringScanner.scan(executable: url).sample.hits
+        XCTAssertEqual(hits["associated.example.org"]?.metadataOnly, false)
+        XCTAssertEqual(hits["associated.example.org"]?.region, "Entitlements")
+        XCTAssertEqual(hits["associated.example.org"]?.associatedDomain, true)
+        XCTAssertEqual(hits["ocsp.example.net"]?.region, "CMS signature")
+        XCTAssertEqual(hits["ocsp.example.net"]?.metadataOnly, true)
     }
 
     func testVerifiedThinSnapshotPreservesSelectedOccurrenceAndRejectsWrongSlice() throws {

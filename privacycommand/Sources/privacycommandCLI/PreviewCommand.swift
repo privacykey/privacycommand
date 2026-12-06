@@ -511,7 +511,7 @@ enum PreviewCommand {
         switch outcome {
         case .analyzed(let d):
             let n = d.diff.changedSections.reduce(0) { $0 + $1.added.count + $1.removed.count + $1.modified.count }
-            guard n > 0 else { return (.clean, "no privacy-relevant changes") }
+            guard n > 0 else { return (.clean, d.diff.coverageNotes.isEmpty ? "no privacy-relevant changes" : "no changes within available coverage") }
             return (.noteworthy, "\(n) change\(plural(n)) · risk \(d.installedRiskScore) → \(d.incomingRiskScore)")
         case .skipped(let why): return (.skipped, "skipped — " + why)
         case .failed(let why):  return (.failed, "couldn't fetch — " + why)
@@ -811,22 +811,41 @@ enum PreviewCommand {
             } else {
                 for sec in changed {
                     if sec.title == "Signing and document metadata" {
-                        print("      Signing and document metadata · \(sec.totalChanges) changed hostname rows. See --json for details.")
+                        let names = Set(d.diff.hostnameChanges.filter(\.metadataOnly).map(\.host)).sorted()
+                        print("      Signing and document metadata · \(sec.totalChanges) changed row\(plural(sec.totalChanges)) · \(list(names)). See --json for locations.")
                         continue
                     }
                     if sec.title == "Hostname sources" {
-                        let rows = sec.added.map { ansi.paint("+ \($0)", .yellow) }
-                            + sec.removed.map { ansi.paint("− \($0)", .dim) }
-                            + sec.modified.map { "~ " + $0.display }
-                        for row in rows.prefix(12) { print("      Hostname sources: " + row) }
-                        if rows.count > 12 {
-                            print("      \(rows.count - 12) more hostname changes. Use --json for every row and file location.")
+                        let records = d.diff.hostnameChanges.filter { !$0.metadataOnly }
+                        let priority: [ReportDiff.HostnameChange.Kind] = [.newHostname, .newInFile, .regionChanged,
+                            .knownInNewFile, .removed, .possibleMove, .laterOnly, .earlierOnly]
+                        let ordered = records.sorted {
+                            func rank(_ row: ReportDiff.HostnameChange) -> (Int, Int, Int, String, String) {
+                                let partial = row.kind == .laterOnly || row.kind == .earlierOnly
+                                return (partial ? 1 : 0, row.explicitAuthority == true ? 0 : 1,
+                                        priority.firstIndex(of: row.kind) ?? priority.count, row.host, row.path)
+                            }
+                            return rank($0) < rank($1)
+                        }
+                        let grouped = Dictionary(grouping: ordered, by: { $0.kind.rawValue + ":" + $0.host })
+                        var seen = Set<String>()
+                        for row in ordered where seen.count < 12 {
+                            let key = row.kind.rawValue + ":" + row.host
+                            guard seen.insert(key).inserted else { continue }
+                            let count = grouped[key]?.count ?? 1
+                            print("      Hostname sources: " + row.display + (count > 1 ? " · \(count) files" : ""))
+                        }
+                        let partial = records.filter { $0.kind == .laterOnly || $0.kind == .earlierOnly }.count
+                        if records.count > seen.count || partial > 0 {
+                            print("      \(records.count) file changes · \(partial) inconclusive. Use --json for every row and file location.")
                         }
                         continue
                     }
-                    for a in sec.added    { print("      " + ansi.paint("+ \(sec.title): \(a)", .yellow)) }
-                    for rm in sec.removed { print("      " + ansi.paint("− \(sec.title): \(rm)", .dim)) }
-                    for m in sec.modified { print("      ~ \(sec.title): \(m.before) → \(m.after)") }
+                    let rows = sec.added.map { ansi.paint("+ \(sec.title): \($0)", .yellow) }
+                        + sec.removed.map { ansi.paint("− \(sec.title): \($0)", .dim) }
+                        + sec.modified.map { "~ \(sec.title): \($0.before) → \($0.after)" }
+                    for row in rows.prefix(12) { print("      " + row) }
+                    if rows.count > 12 { print("      \(rows.count - 12) more in \(sec.title). See --json for the full list.") }
                 }
             }
         case .skipped(let why):
@@ -897,6 +916,7 @@ enum PreviewCommand {
         let riskScoreDelta: Int?
         let changedSections: [SectionJSON]?
         var coverageNotes: [String]? = nil
+        var hostnameChanges: [ReportDiff.HostnameChange]? = nil
         var incomingArtifactSHA256: String? = nil
         var installedHostnameEvidence: HostnameEvidence? = nil
         var incomingHostnameEvidence: HostnameEvidence? = nil
@@ -976,7 +996,7 @@ enum PreviewCommand {
         case .analyzed(let d):
             let sections = d.diff.changedSections.map { sec in
                 SectionJSON(title: sec.title, added: sec.added, removed: sec.removed,
-                            modified: sec.modified.map { "\($0.before) → \($0.after)" })
+                            modified: sec.modified.map { $0.tokens.isEmpty ? $0.display : "\($0.before) → \($0.after)" })
             }
             return FetchJSON(status: "analyzed", reason: nil,
                              incomingVersion: d.incomingVersion,
@@ -985,6 +1005,7 @@ enum PreviewCommand {
                              riskScoreDelta: d.riskScoreDelta,
                              changedSections: sections,
                              coverageNotes: d.diff.coverageNotes.isEmpty ? nil : d.diff.coverageNotes,
+                             hostnameChanges: d.diff.hostnameChanges,
                              incomingArtifactSHA256: d.diff.right.artifactSHA256,
                              installedHostnameEvidence: d.installedHostnameEvidence,
                              incomingHostnameEvidence: d.incomingHostnameEvidence)

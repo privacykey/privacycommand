@@ -29,7 +29,7 @@ enum AuditCommand {
       --warnings        only the findings section
       --json            machine-readable JSON
       --verbose         include info-level findings, their evidence, and the
-                        full component lists
+                        full component and hostname location lists
 
     options:
       -x, --exact       exact app-name match (no substring search)
@@ -231,15 +231,19 @@ enum AuditCommand {
         if let evidence = r.hostnameEvidence {
             let sources = evidence.files.filter { !$0.matches.isEmpty }
             let total = sources.reduce(0) { $0 + $1.matches.count }
-            field("Hostname strings", "\(total) host/file matches in \(sources.count) files"
-                  + (evidence.complete ? "" : " · partial scan"))
+            field("Hostnames", "\(total) host/file matches in \(sources.count) files"
+                  + (evidence.complete ? "" : " · partial scan") + " · --verbose for locations")
             if verbose {
                 print("  " + evidence.scopeSummary)
-                for file in sources {
-                    for match in file.matches {
-                        print("  Found in file · \(match.host) · \(file.sourceLabel) · \(match.locationSummary)")
-                    }
+                let reasons = Set(evidence.limits + evidence.files.flatMap(\.limits)).sorted()
+                if !reasons.isEmpty { print("  Coverage limits · " + reasons.joined(separator: ", ")) }
+                let rows = sources.flatMap { file in file.matches.map { (file, $0) } }
+                    .sorted { ($0.1.metadataOnly == true ? 1 : 0, $0.0.path, $0.1.host)
+                            < ($1.1.metadataOnly == true ? 1 : 0, $1.0.path, $1.1.host) }
+                for (file, match) in rows.prefix(40) {
+                    print("  Found in file · \(match.host) · \(file.sourceLabel) · \(match.locationSummary)")
                 }
+                if total > 40 { print("  \(total - 40) more matches. Use --json for the full index.") }
             }
         }
 

@@ -125,6 +125,8 @@ public enum MachOInspector {
     struct EvidenceSlice: Hashable, Sendable {
         let slice: HostnameEvidence.Slice
         let signatureRange: Range<Int>?
+        var cmsRange: Range<Int>? = nil
+        var entitlementRanges: [Range<Int>] = []
     }
 
     /// Coordinates from the prefix already read by the string scanner.
@@ -171,7 +173,29 @@ public enum MachOInspector {
                     }
                     cursor += length
                 }
-                return EvidenceSlice(slice: slice, signatureRange: signature)
+                var result = EvidenceSlice(slice: slice, signatureRange: signature)
+                // Embedded-signature superblob indices and subblob lengths are big-endian.
+                // Entitlements share the signature command but are application configuration.
+                if let range = signature, range.count >= 12, range.upperBound <= data.count {
+                    func big(_ i: Int) -> Int { Int(UInt32(bigEndian: word(i))) }
+                    let base = range.lowerBound, length = big(base + 4), count = big(base + 8)
+                    if big(base) == 0xfade0cc0, length >= 12, length <= range.count, count <= (length - 12) / 8 {
+                        for i in 0..<count {
+                            let index = base + 12 + 8 * i
+                            let offset = big(index + 4)
+                            guard offset >= 12 + 8 * count, offset <= length - 8 else { continue }
+                            let size = big(base + offset + 4)
+                            guard size >= 8, size <= length - offset else { continue }
+                            let payload = (base + offset + 8)..<(base + offset + size)
+                            switch (big(index), big(base + offset)) {
+                            case (0x10000, 0xfade0b01): result.cmsRange = payload
+                            case (5, 0xfade7171), (7, 0xfade7172): result.entitlementRanges.append(payload)
+                            default: break
+                            }
+                        }
+                    }
+                }
+                return result
             }
             let magic = word(0)
             let fat64 = magic == fat64Magic || magic == fat64MagicSwapped

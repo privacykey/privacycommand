@@ -50,13 +50,26 @@ public enum EmbeddedResourceScanner {
         var scanned = 0
         var processed = Set<String>()
         let rootPrefix = root.resolvingSymlinksInPath().standardizedFileURL.path + "/"
-        // Read the application manifest before a locale-heavy bundle exhausts the cap.
-        let manifests = ["Contents/Info.plist", "Info.plist"].map { root.appendingPathComponent($0) }
-            .filter { fm.fileExists(atPath: $0.path) }
-        var priority = manifests.makeIterator()
-        while let url = priority.next() ?? walker.nextObject() as? URL {
+        let mainManifests = Set(["Contents/Info.plist", "Info.plist"].map { root.appendingPathComponent($0).path })
+        var candidates = [(priority: Int, url: URL)]()
+        // Inventory first so directories enumerated in a different order still select the same files.
+        for (i, entry) in walker.enumerated() {
+            guard i < 65_536 else { result.evidence.limit("Incomplete resource inventory"); break }
+            guard let url = entry as? URL else { continue }
             let ext = url.pathExtension.lowercased()
+            if ["js", "mjs", "cjs"].contains(ext) { result.evidence.limit("JavaScript resources outside scan scope") }
+            if ext == "asar" { result.evidence.limit("ASAR archives outside scan scope") }
             guard supportedExtensions.contains(ext) else { continue }
+            let priority: Int
+            if mainManifests.contains(url.path) { priority = 0 }
+            else if url.lastPathComponent == "Info.plist" { priority = 1 }
+            else if url.pathComponents.contains(where: { $0.hasSuffix(".lproj") }) { priority = 3 }
+            else { priority = 2 }
+            candidates.append((priority, url))
+        }
+        candidates.sort { ($0.priority, $0.url.path) < ($1.priority, $1.url.path) }
+        for (_, url) in candidates {
+            let ext = url.pathExtension.lowercased()
             let resolved = url.resolvingSymlinksInPath().standardizedFileURL
             guard resolved.path.hasPrefix(rootPrefix)
             else { result.evidence.limit("Resource outside selected bundle"); continue }
@@ -86,7 +99,7 @@ public enum EmbeddedResourceScanner {
         let binaryPlist = isPlist && bytes.starts(with: "bplist".utf8)
         let wideText = bytes.starts(with: [0xff, 0xfe]) || bytes.starts(with: [0xfe, 0xff])
         if isPlist, let obj = try? PropertyListSerialization.propertyList(from: bytes, options: [], format: nil) {
-            walkPlist(obj, into: &r, sample: &sample, collect: binaryPlist, path: nil)
+            walkPlist(obj, into: &r, sample: &sample, collect: binaryPlist, bareHosts: ext != "strings", path: nil)
         } else if binaryPlist {
             sample.limits.insert("Unreadable binary plist")
         }
@@ -101,30 +114,30 @@ public enum EmbeddedResourceScanner {
             sample.limits.insert("Unsupported text encoding")
             return
         }
-        let bareHosts = bytes.count <= 256 * 1024
-        if !bareHosts { sample.limits.insert("Bare-host text limit") }
+        let bareHosts = ext != "strings" && bytes.count <= 256 * 1024
+        if ext != "strings" && !bareHosts { sample.limits.insert("Bare-host text limit") }
         let mode = (wideText ? "UTF-16" : "UTF-8") + (bareHosts ? " hostnames and URLs" : " URLs")
         sample.coverage = [.init(mode: mode, offset: 0, length: bytes.count)]
-        let declaration = (isPlist || ext == "xml") ? text.range(of: #"<!DOCTYPE\s+[^>]*>"#, options: .regularExpression) : nil
+        let declaration = (isPlist || ext == "xml") ? text.range(of: #"(?s)^\s*(?:<\?xml[^?]*\?>\s*)?<!DOCTYPE\s+[\w.-]+\s+(?:SYSTEM\s+|PUBLIC\s+["'][^"'<>]*["']\s+)["'][^"'<>\[\]]+["']\s*>"#, options: .regularExpression) : nil
         sample.collect(text, encoding: wideText ? "UTF-16 text" : "Text", offset: wideText ? nil : 0,
                        bareHosts: bareHosts, truncatedEnd: truncated, documentType: declaration.map { NSRange($0, in: text) })
     }
 
     private static func walkPlist(_ obj: Any, into r: inout Result, sample: inout HostnameSample,
-                                  collect: Bool, path: String?) {
+                                  collect: Bool, bareHosts: Bool, path: String?) {
         switch obj {
         case let s as String:
             extractText(s, into: &r)
-            if collect { sample.collect(s, encoding: "Binary plist", plistKey: path) }
+            if collect { sample.collect(s, encoding: "Binary plist", plistKey: path, bareHosts: bareHosts) }
         case let arr as [Any]:
-            for (i, v) in arr.enumerated() { walkPlist(v, into: &r, sample: &sample, collect: collect, path: (path ?? "") + "[\(i)]") }
+            for (i, v) in arr.enumerated() { walkPlist(v, into: &r, sample: &sample, collect: collect, bareHosts: bareHosts, path: (path ?? "") + "[\(i)]") }
         case let dict as [String: Any]:
             for k in dict.keys.sorted() {
                 extractText(k, into: &r)
-                if collect { sample.collect(k, encoding: "Binary plist", plistKey: path) }
+                if collect { sample.collect(k, encoding: "Binary plist", plistKey: path, bareHosts: bareHosts) }
                 let safeKey = k.count <= 80 && k.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
                 let child = [path, safeKey ? k : "[key]"].compactMap { $0 }.joined(separator: ".")
-                if let v = dict[k] { walkPlist(v, into: &r, sample: &sample, collect: collect, path: child) }
+                if let v = dict[k] { walkPlist(v, into: &r, sample: &sample, collect: collect, bareHosts: bareHosts, path: child) }
             }
         default: break
         }

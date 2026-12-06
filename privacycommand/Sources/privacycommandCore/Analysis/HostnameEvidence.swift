@@ -32,6 +32,10 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
         public var otherArchitectures: [String]? = nil
         /// True only when every retained detection was in a signature or XML declaration.
         public var metadataOnly: Bool? = nil
+        /// A host may occur both as a bare candidate and as the authority of a URL.
+        public var associatedDomain: Bool? = nil
+        public var inURL: Bool? = nil
+        public var bare: Bool? = nil
         var sliceIndex: Int? = nil
     }
 
@@ -139,7 +143,7 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
 
     public static let currentVersion = 1
     /// Extraction and retention rules used to compare saved scans.
-    public internal(set) var scannerRevision: Int? = 3
+    public internal(set) var scannerRevision: Int? = 4
     public private(set) var resourceExtensions: [String]? = EmbeddedResourceScanner.supportedExtensions.sorted()
     public let version: Int
     public internal(set) var artifactSHA256: String? = nil
@@ -150,7 +154,7 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
     public var scopeSummary: String {
         guard let resourceExtensions else { return "Selected app bundle. Resource types were not recorded in this report." }
         return "Selected app bundle. Mach-O executables and resources with these extensions: "
-            + resourceExtensions.joined(separator: ", ") + ". Archives and other resource types are outside this scan."
+            + resourceExtensions.joined(separator: ", ") + ". String tables are searched for URLs. Archives and other resource types are outside this scan."
     }
 
     /// A missing file can be compared only if its own inventory finished.
@@ -161,6 +165,7 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
                  "Resource unavailable", "Resource outside selected bundle": return executable
             case "Executable count limit", "Incomplete executable inventory": return !executable
             case "Report occurrence limit": return scannerRevision != nil
+            case "JavaScript resources outside scan scope", "ASAR archives outside scan scope": return true
             default: return false
             }
         }
@@ -375,25 +380,31 @@ struct HostnameSample: Hashable, Sendable {
     private static let pathOrEmailDelimiters: Set<unichar> = [47, 92, 64] // slash, backslash, at sign
     private static let urlTerminators = CharacterSet(charactersIn: ".,;!)]}")
     private static let tokens = try! NSRegularExpression(
-        pattern: #"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>\\]+|[a-z0-9_.-]+"#)
+        pattern: #"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>\\]+|(?:applinks|webcredentials|activitycontinuation|appclips):[^\s"'<>\\]+|[a-z0-9][a-z0-9_.-]*"#)
 
     mutating func collect(_ text: String, encoding: String, offset: Int? = nil,
                           stride: Int = 1, plistKey: String? = nil, bareHosts: Bool = true,
-                          truncatedEnd: Bool = false, documentType: NSRange? = nil) {
+                          wholeBareLiteral: Bool = false, truncatedEnd: Bool = false, documentType: NSRange? = nil) {
         guard text.utf8.contains(46) else { return }
         let ns = text as NSString
         Self.tokens.enumerateMatches(in: text, range: NSRange(location: 0, length: ns.length)) { match, _, stop in
             guard let match, !truncatedEnd || NSMaxRange(match.range) < ns.length else { return }
             let token = ns.substring(with: match.range)
             let rawHost: String
-            if token.contains("://") {
+            let isURL = token.contains("://")
+            let association = !isURL && token.contains(":")
+            if isURL {
                 let url = token.trimmingCharacters(in: Self.urlTerminators)
                 guard let parts = URLComponents(string: url),
                       ["https", "http", "ws", "wss"].contains(parts.scheme?.lowercased()),
                       let name = parts.host else { return }
                 rawHost = name.lowercased()
+            } else if association {
+                let value = token.drop(while: { $0 != ":" }).dropFirst()
+                guard let authority = value.split(separator: "?", maxSplits: 1).first else { return }
+                rawHost = (authority.hasPrefix("*.") ? authority.dropFirst(2) : authority).lowercased()
             } else {
-                guard bareHosts else { return }
+                guard bareHosts, !wholeBareLiteral || match.range == NSRange(location: 0, length: ns.length) else { return }
                 // A path component can be a valid DNS name (for example an
                 // Xcode target ending in .build). It is not a bare hostname.
                 let start = match.range.location, end = NSMaxRange(match.range)
@@ -425,15 +436,24 @@ struct HostnameSample: Hashable, Sendable {
                 }
                 if candidates.count == 1, let one = candidates.first {
                     slice = one.slice
-                    region = one.signatureRange.map { $0.contains(location) && $0.contains(location + length - 1) } == true
+                    if one.cmsRange.map({ $0.contains(location) && $0.contains(location + length - 1) }) == true {
+                        region = "CMS signature"
+                    } else if one.entitlementRanges.contains(where: { $0.contains(location) && $0.contains(location + length - 1) }) {
+                        region = "Entitlements"
+                    } else {
+                        region = one.signatureRange.map { $0.contains(location) && $0.contains(location + length - 1) } == true
                         ? "Code signature" : "Mach-O slice"
+                    }
                 }
             } else if let documentType, NSIntersectionRange(documentType, match.range) == match.range {
                 region = "XML document type"
             }
-            let metadata = region == "Code signature" || region == "XML document type"
+            let metadata = region == "CMS signature" || region == "XML document type"
             if var existing = hits[host] {
                 existing.count += 1
+                if isURL { existing.inURL = true }
+                else if association { existing.associatedDomain = true }
+                else { existing.bare = true }
                 existing.metadataOnly = existing.metadataOnly == true && metadata
                 if let arch = slice?.architecture, existing.slice?.architecture != arch,
                    !(existing.otherArchitectures ?? []).contains(arch) {
@@ -443,7 +463,7 @@ struct HostnameSample: Hashable, Sendable {
             } else {
                 hits[host] = .init(host: host, encoding: encoding, offset: location, plistKey: plistKey,
                                   count: 1, slice: slice, region: region, byteLength: location == nil ? nil : length,
-                                  metadataOnly: metadata)
+                                  metadataOnly: metadata, associatedDomain: association, inURL: isURL, bare: !isURL && !association)
             }
         }
     }
@@ -453,13 +473,16 @@ struct HostnameSample: Hashable, Sendable {
 public extension HostnameEvidence.Match {
     var locationSummary: String {
         var parts = [encoding]
+        if associatedDomain == true { parts.append("associated-domain entry") }
+        if inURL == true { parts.append("URL authority") }
+        if bare == true { parts.append("bare hostname candidate") }
         if let offset { parts.append("first at byte \(offset)") }
         else if let plistKey { parts.append("key \(plistKey)") }
         else { parts.append("original byte location unavailable") }
         if let slice { parts.append(slice.architecture) }
         if let otherArchitectures { parts.append("also found in " + otherArchitectures.joined(separator: ", ")) }
         if let region { parts.append(region) }
-        if metadataOnly == false, region == "Code signature" || region == "XML document type" {
+        if metadataOnly == false, region == "CMS signature" || region == "XML document type" {
             parts.append("also found outside metadata")
         }
         if encoding.hasPrefix("Decoded") { parts.append("no direct literal reference") }

@@ -475,6 +475,7 @@ public struct StaticAnalyzer {
             hostnameEvidence: evidence,
             networkCallSiteLimit: netCallSites.limit,
             additionalSliceCallSites: netCallSites.extra.isEmpty ? nil : netCallSites.extra,
+            completeCodeSlices: netCallSites.complete,
             appStoreInfo: appStoreInfo
         )
     }
@@ -491,26 +492,32 @@ public struct StaticAnalyzer {
     /// call-site map. Returns the sites plus an optional fidelity note when we
     /// deliberately skipped because the binary is too large.
     static func networkCallSites(for executable: URL, slices: [HostnameEvidence.Slice])
-        -> (sites: [DisassemblyAnalyzer.NetworkCallSite], note: String?, limit: String?, extra: [String: [DisassemblyAnalyzer.NetworkCallSite]]) {
+        -> (sites: [DisassemblyAnalyzer.NetworkCallSite], note: String?, limit: String?, extra: [String: [DisassemblyAnalyzer.NetworkCallSite]], complete: [String]) {
         let attrs = try? FileManager.default.attributesOfItem(atPath: executable.path)
         let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
         if size > disassemblySizeCap {
-            return ([], "Network call-site map skipped: the executable is \(size / (1024 * 1024)) MB (cap \(disassemblySizeCap / (1024 * 1024)) MB).", "Main executable exceeds the disassembly size limit", [:])
+            return ([], "Network call-site map skipped: the executable is \(size / (1024 * 1024)) MB (cap \(disassemblySizeCap / (1024 * 1024)) MB).", "Main executable exceeds the disassembly size limit", [:], [])
         }
         let names = disassemblyTargets(slices)
         let targets: [String?] = names.isEmpty ? [nil] : names.map(Optional.some)
         let deadline = ProcessInfo.processInfo.systemUptime + 20
+        var remainingOutputBytes = 4 * 1024 * 1024
         var primary = [DisassemblyAnalyzer.NetworkCallSite]()
         var extra = [String: [DisassemblyAnalyzer.NetworkCallSite]]()
-        var limits = [String]()
+        var limits = [String](), complete = [String]()
         for (index, architecture) in targets.enumerated() {
             let timeLeft = deadline - ProcessInfo.processInfo.systemUptime
-            guard timeLeft > 0 else { limits.append("Disassembly deadline"); break }
+            guard timeLeft > 0, remainingOutputBytes > 0 else {
+                limits.append("Additional architecture coverage exhausted"); break
+            }
             let output = DisassemblyAnalyzer.scanDisassembly(executable: executable, architecture: architecture,
-                maxBytes: 4 * 1024 * 1024 / targets.count, timeout: timeLeft / Double(targets.count - index))
+                maxBytes: remainingOutputBytes, timeout: timeLeft)
+            remainingOutputBytes -= output.text?.utf8.count ?? 0
             let summary = output.text.map { DisassemblyAnalyzer.analyse(disassembly: $0, truncated: output.limit != nil) }
             if let reason = output.limit ?? (summary.map { $0.totalLines > 200_000 } == true ? "Disassembly line limit" : nil) {
                 limits.append([architecture, reason].compactMap { $0 }.joined(separator: " · "))
+            } else if let architecture, summary != nil {
+                complete.append(architecture)
             }
             let sites = (summary?.networkCallSites ?? []).map { site in
                 var located = site
@@ -519,8 +526,12 @@ public struct StaticAnalyzer {
             }
             if index == 0 { primary = sites }
             else if let architecture { extra[architecture] = sites }
+            if output.limit != nil, index + 1 < targets.count {
+                limits.append("Additional architecture coverage skipped after a partial pass")
+                break
+            }
         }
-        return (primary, nil, limits.isEmpty ? nil : limits.joined(separator: ", "), extra)
+        return (primary, nil, limits.isEmpty ? nil : limits.joined(separator: ", "), extra, complete)
     }
 
     static func disassemblyTargets(_ slices: [HostnameEvidence.Slice]) -> [String] {

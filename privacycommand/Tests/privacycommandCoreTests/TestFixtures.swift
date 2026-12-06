@@ -62,6 +62,7 @@ enum Fix {
         flagFindings: [FlagFinding] = [],
         hostnameEvidence: HostnameEvidence? = nil,
         callSites: [DisassemblyAnalyzer.NetworkCallSite] = [],
+        completeCodeSlices: [String]? = nil,
         bundleSigning: BundleSigningAudit = .empty,
         appStoreInfo: AppStoreInfo = .notMAS
     ) -> StaticReport {
@@ -84,6 +85,7 @@ enum Fix {
             flagFindings: flagFindings,
             networkCallSites: callSites,
             hostnameEvidence: hostnameEvidence,
+            completeCodeSlices: completeCodeSlices,
             appStoreInfo: appStoreInfo
         )
     }

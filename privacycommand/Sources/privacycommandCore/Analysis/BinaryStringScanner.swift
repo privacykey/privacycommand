@@ -197,7 +197,7 @@ public enum BinaryStringScanner {
                                collectEvidence: Bool = true) {
         if collectEvidence {
             r.sample.collect(s, encoding: encoding, offset: offset, stride: encoding == "UTF-16LE" ? 2 : 1,
-                             truncatedEnd: truncatedEnd)
+                             wholeBareLiteral: true, truncatedEnd: truncatedEnd)
         }
         // Symbol hits.
         for sym in symbols where Self.containsToken(s, sym) {

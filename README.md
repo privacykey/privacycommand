@@ -79,6 +79,10 @@ eval "$(privacycommand completion zsh)"
 
 `preview` inspects Homebrew casks *before* you update them. It runs read-only `brew` queries but never `brew upgrade`, never blocks an update, and exits 0 whenever it completes. `upgrade --max-risk <limit>` turns that into a gate: it downloads each incoming build, and a cask whose build scores at or below the limit (`low`, `medium`, `high`, `critical`, or a score 0–100) is upgraded through `brew`, while anything riskier is held for you to review — on a terminal it asks about each held app, and the exit status says whether something is still held. Many people keep it behind an alias, `alias update='privacycommand upgrade --max-risk medium'`, so a routine update only stops for the apps worth a look. To build the CLI from source instead, see [CONTRIBUTING.md](CONTRIBUTING.md#the-privacycommand-cli).
 
+For a single app, `privacycommand audit <app> --json` includes the file index in `hostnameEvidence` and per-function `nearbyCodeHints`. A bare hostname candidate is weaker evidence than a URL authority. Neither establishes that the app connected.
+
+For an upgrade, `privacycommand preview --fetch --json <cask>` includes `fetched.hostnameChanges`. Each row has a hostname, bundle-relative path, change kind, metadata flag and display text. `earlierOnly` and `laterOnly` indicate incomplete coverage. `installedHostnameEvidence` and `incomingHostnameEvidence` carry the locations and file coverage for both sides. `incomingArtifactSHA256` identifies the downloaded artifact used for extraction.
+
 ## Docs
 
 There is no docs site yet. What exists lives in the repo:

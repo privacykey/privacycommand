@@ -417,6 +417,7 @@ final class AnalysisCoordinator: ObservableObject {
                 networkCallSites: report.networkCallSites,
                 hostnameEvidence: report.hostnameEvidence,
                 networkCallSiteLimit: report.networkCallSiteLimit,
+                additionalSliceCallSites: report.additionalSliceCallSites, completeCodeSlices: report.completeCodeSlices,
                 appStoreInfo: updated,
                 analyzedAt: report.analyzedAt
             )

@@ -7,6 +7,7 @@ import privacycommandCore
 /// Discards everything when dismissed.
 struct UpdateComparisonSheet: View {
     @StateObject var fetcher: UpdateFetcher
+    @State private var expandedSections = Set<String>()
 
     let currentReport: StaticReport
     let onClose: () -> Void
@@ -313,20 +314,27 @@ struct UpdateComparisonSheet: View {
     }
 
     private func sectionView(_ s: ReportDiff.DiffSection) -> some View {
-        GroupBox(label: HStack {
+        let bounded = ["Hostname sources", "Signing and document metadata"].contains(s.title) && !expandedSections.contains(s.title)
+        let added = bounded ? Array(s.added.prefix(12)) : s.added
+        let removed = bounded ? Array(s.removed.prefix(12 - added.count)) : s.removed
+        let modified = bounded ? Array(s.modified.prefix(12 - added.count - removed.count)) : s.modified
+        return GroupBox(label: HStack {
             Text(s.title)
             Text("\(s.totalChanges) change\(s.totalChanges == 1 ? "" : "s")")
                 .font(.caption).foregroundStyle(.secondary)
         }) {
             VStack(alignment: .leading, spacing: 4) {
-                if !s.added.isEmpty {
-                    diffList("Added", items: s.added, color: .green, symbol: "plus")
+                if !added.isEmpty {
+                    diffList("Added", items: added, color: .green, symbol: "plus")
                 }
-                if !s.removed.isEmpty {
-                    diffList("Removed", items: s.removed, color: .red, symbol: "minus")
+                if !removed.isEmpty {
+                    diffList("Removed", items: removed, color: .red, symbol: "minus")
                 }
-                if !s.modified.isEmpty {
-                    modifiedList(s.modifiedLabel, changes: s.modified)
+                if !modified.isEmpty {
+                    modifiedList(s.modifiedLabel, changes: modified)
+                }
+                if bounded, s.totalChanges > 12 {
+                    Button("Show all \(s.totalChanges) changes") { expandedSections.insert(s.title) }
                 }
             }
             .padding(8)

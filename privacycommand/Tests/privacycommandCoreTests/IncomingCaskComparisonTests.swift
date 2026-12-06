@@ -127,10 +127,45 @@ extension IncomingCaskComparisonTests {
         let xml = "<!DOCTYPE plist SYSTEM \"https://schema.example.org/format.dtd\">"
         let meta = try scan(xml + "<plist/>")
         let mixed = try scan(xml + "<plist><string>schema.example.org</string></plist>")
+        let entity = try scan("<!DOCTYPE plist [<!ENTITY update SYSTEM \"https://schema.example.org/payload\">]><plist/>")
+        XCTAssertEqual(entity.files.first?.matches.first?.metadataOnly, false)
         let first = compare(empty, meta)
         XCTAssertEqual(first.changedSections.map(\.title), ["Signing and document metadata"])
         let changed = compare(meta, mixed)
         XCTAssertTrue(changed.changedSections.first?.modified.first?.display.contains("recorded outside metadata") == true)
+    }
+
+    func testCompletedEmptySliceCanGainOrLoseItsFirstNetworkingFunction() throws {
+        var site = DisassemblyAnalyzer.NetworkCallSite(function: "_checkUpdateHost", calls: [], hostHints: ["updates.example.org"])
+        site.architecture = "arm64"
+        let empty = Fix.report(completeCodeSlices: ["arm64"])
+        let full = Fix.report(callSites: [site], completeCodeSlices: ["arm64"])
+        let sections = ["Main executable code hints", "Network call sites"]
+        for title in sections {
+            let forward = IncomingCaskComparison.compare(installed: empty, incoming: full).diff
+            XCTAssertEqual(forward.changedSections.first { $0.title == title }?.added.count, 1)
+            let reverse = IncomingCaskComparison.compare(installed: full, incoming: empty).diff
+            XCTAssertEqual(reverse.changedSections.first { $0.title == title }?.removed.count, 1)
+            let incomplete = IncomingCaskComparison.compare(installed: Fix.report(completeCodeSlices: []), incoming: full).diff
+            XCTAssertFalse(incomplete.changedSections.contains { $0.title == title })
+        }
+        XCTAssertEqual(try JSONDecoder().decode(StaticReport.self, from: JSONEncoder().encode(full)).completeCodeSlices, ["arm64"])
+    }
+
+    func testExcludedScriptsAndBinaryTokenFragments() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for filename in ["app.asar", "main.js"] { try Data().write(to: root.appendingPathComponent(filename)) }
+        let result = EmbeddedResourceScanner.scan(root: root).evidence
+        XCTAssertFalse(result.complete)
+        XCTAssertTrue(result.limits.contains("ASAR archives outside scan scope"))
+        XCTAssertTrue(result.limits.contains("JavaScript resources outside scan scope"))
+        let bytes = Data("x!0b.cd$^array.prototype.map\0https://t.co/resource\0api.example.com\0".utf8)
+        let hits = BinaryStringScanner.scan(data: bytes).sample.hits
+        XCTAssertEqual(Set(hits.keys), ["t.co", "api.example.com"])
+        XCTAssertEqual(hits["t.co"]?.inURL, true)
+        XCTAssertEqual(hits["api.example.com"]?.bare, true)
     }
 
     func testDisassemblyTargetsPreserveCPUSubtypeAndSkipAmbiguousSlices() {
@@ -221,7 +256,7 @@ extension IncomingCaskComparisonTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let helper = root.appendingPathComponent("UpdateHelper")
         let resource = root.appendingPathComponent("ReleaseNotes.txt")
-        let contents = Data("updates.example.com https://updates.example.com/path?next=private.example.com https://cdn.example.org/v2".utf8)
+        let contents = Data("updates.example.com\0https://updates.example.com/path?next=private.example.com https://cdn.example.org/v2".utf8)
         try contents.write(to: resource)
         try contents.write(to: helper)
         var index = EmbeddedResourceScanner.scan(root: root).evidence

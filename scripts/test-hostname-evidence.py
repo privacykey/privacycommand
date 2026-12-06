@@ -68,11 +68,28 @@ esac
     assert all(s["title"] != "Main executable code hints" for s in fetched["changedSections"])
     assert len(changes["added"]) == 1 and "new-api.example.org" in changes["added"][0], changes
     assert all("Contents/Resources/Settings.txt" not in row for row in changes["removed"] + changes["modified"]), changes
+    records = fetched["hostnameChanges"]
+    assert any(r["kind"] == "removed" and r["host"] == "arm.example.org" and r["path"] == "Contents/MacOS/Example" for r in records), records
+    assert any(r["kind"] == "newHostname" and r["host"] == "new-api.example.org" and r["path"] == "Contents/Resources/Settings.txt" for r in records)
     assert "new.example.net" not in json.dumps(fetched["incomingHostnameEvidence"])
     human = run("preview", "--fetch", "--no-color")
     assert "Contents/Resources/Settings.txt" in human and fetched["incomingArtifactSHA256"] in human
+    bulk = new / "Contents/Resources/Many.txt"
+    bulk.write_text("\n".join(f"https://host{i}.example.org/" for i in range(50)))
+    (new / "Contents/Resources/Localizable.strings").write_text('"menu.video" = "Play";')
+    (new / "Contents/Resources/app.asar").write_bytes(b"archive fixture")
+    archive.unlink()
+    subprocess.run(["ditto", "-c", "-k", "--keepParent", new, archive], check=True)
+    human = run("preview", "--fetch", "--no-color")
+    assert human.count("Hostname sources:") == 12 and "file changes" in human, human
+    assert "ASAR archives outside scan scope" in human and "menu.video" not in human
+    verbose = run("audit", new, "--verbose")
+    assert "Hostnames" in verbose and "ASAR archives outside scan scope" in verbose
+    assert verbose.count("  Found in file · ") == 40 and "Use --json for the full index" in verbose
+
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         check(Path(sys.argv[1]).resolve(), Path(directory))
+        print("CLI evidence fixture passed")
