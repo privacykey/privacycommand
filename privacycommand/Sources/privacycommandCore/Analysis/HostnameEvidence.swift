@@ -190,7 +190,7 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
 
     public static let currentVersion = 1
     /// Extraction and retention rules used to compare saved scans.
-    public internal(set) var scannerRevision: Int? = 9
+    public internal(set) var scannerRevision: Int? = 10
     public private(set) var resourceExtensions: [String]? = EmbeddedResourceScanner.supportedExtensions.sorted()
     public let version: Int
     public internal(set) var artifactSHA256: String? = nil
@@ -675,6 +675,11 @@ struct HostnameSample: Hashable, Sendable {
         #"([a-z0-9][a-z0-9_.-]*)(?::([0-9]+)(?:[/?#](?:\\[^\r\n]|[^\s"'<>\\])*)?)?"#
     ]
     private static let tokens = try! NSRegularExpression(pattern: tokenPatterns.joined(separator: "|"), options: .caseInsensitive)
+    // Each decoded JSON string has its own boundary. Quotes within a query belong to its
+    // value, including paired quotes around whitespace.
+    private static let jsonTokens = try! NSRegularExpression(pattern: (
+        ["(" + urlPrefix + #"[^\s"'<>?#]*+(?:[?#](?:[^\s"<>]++|"[^"]*+"|")*+)?"# + ")"] + tokenPatterns.dropFirst()
+    ).joined(separator: "|"), options: .caseInsensitive)
     private static let plainURLStart = try! NSRegularExpression(pattern: #"^(?:[a-z][a-z0-9+.-]*:)?//"#, options: .caseInsensitive)
     // An unqualified filename and source line can be identical to a two-label domain and port.
     private static let sourceSuffixes: Set<Substring> = ["sh", "md", "py", "cc", "rs", "so", "app", "pl", "js", "ts", "go", "cs", "c", "h", "m", "swift"]
@@ -693,10 +698,120 @@ struct HostnameSample: Hashable, Sendable {
     mutating func collect(_ text: String, encoding: String, offset: Int? = nil,
                           stride: Int = 1, plistKey: String? = nil, bareHosts: Bool = true,
                           wholeBareLiteral: Bool = false, truncatedEnd: Bool = false, documentType: NSRange? = nil,
-                          nonHostFields: [NSRange] = []) {
+                          nonHostFields: [NSRange] = [], jsonResource: Bool = false) {
+        if jsonResource || ((wholeBareLiteral || encoding == "Text") && Self.looksLikeJSON(text)) {
+            collectJSON(text, encoding: encoding, offset: offset, stride: stride, plistKey: plistKey,
+                        bareHosts: bareHosts, wholeBareLiteral: wholeBareLiteral, truncated: truncatedEnd)
+            return
+        }
+        collectTokens(text, encoding: encoding, offset: offset, stride: stride, plistKey: plistKey, bareHosts: bareHosts,
+                      wholeBareLiteral: wholeBareLiteral, truncatedEnd: truncatedEnd, documentType: documentType,
+                      nonHostFields: nonHostFields)
+    }
+
+    static func looksLikeJSON(_ text: String) -> Bool {
+        // Leave ordinary bracketed log messages and non-JSON executable strings on their usual path.
+        var bytes = text.utf8.makeIterator()
+        func next() -> UInt8? {
+            while let b = bytes.next() { if b != 32 && b != 9 && b != 10 && b != 13 { return b } }
+            return nil
+        }
+        switch next() {
+        case 123: return next() == 34
+        case 91: return [34, 91, 123].contains(next()) || (text.utf8.contains(34) && text.utf8.last(where: { $0 > 32 }) == 93)
+        default: return false
+        }
+    }
+
+    /// Decode one JSON string at a time. Each UTF-16 boundary used by Foundation's regex has
+    /// a corresponding offset in the original encoded file, including six-byte Unicode escapes.
+    private mutating func collectJSON(_ text: String, encoding: String, offset: Int?, stride: Int, plistKey: String?,
+                                      bareHosts: Bool, wholeBareLiteral: Bool, truncated: Bool,
+                                      parentBytes: [Int]? = nil, depth: Int = 0) {
+        guard text.utf8.count <= 4 * 1024 * 1024 else { limits.insert("JSON text byte limit"); return }
+        if !truncated, (try? JSONSerialization.jsonObject(with: Data(text.utf8), options: .fragmentsAllowed)) == nil {
+            limits.insert("Malformed JSON document")
+        }
+        let units = Array(text.utf16)
+        var i = 0, byte = offset ?? 0
+        func take() -> UInt16 {
+            let u = units[i]
+            i += 1
+            if let parentBytes { byte = parentBytes[i] }
+            else if stride == 2 { byte += 2 }
+            else {
+                switch u {
+                case 0..<128: byte += 1
+                case 128..<2048: byte += 2
+                case 0xd800...0xdbff: break
+                case 0xdc00...0xdfff: byte += 4
+                default: byte += 3
+                }
+            }
+            return u
+        }
+        while i < units.count {
+            guard take() == 34 else { continue }
+            var decoded = [UInt16](), boundaries = [byte]
+            var closed = false, valid = true
+            while i < units.count {
+                var u = take()
+                if u == 34 { closed = true; break }
+                if u < 32 { valid = false }
+                if u == 92 {
+                    guard i < units.count else { break }
+                    switch take() {
+                    case 34: u = 34
+                    case 47: u = 47
+                    case 92: u = 92
+                    case 98: u = 8
+                    case 102: u = 12
+                    case 110: u = 10
+                    case 114: u = 13
+                    case 116: u = 9
+                    case 117:
+                        guard i + 4 <= units.count,
+                              units[i..<i + 4].allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }),
+                              let v = UInt16(String(decoding: units[i..<i + 4], as: UTF16.self), radix: 16) else {
+                            valid = false
+                            continue
+                        }
+                        u = v
+                        for _ in 0..<4 { _ = take() }
+                    default: valid = false
+                    }
+                }
+                // IDNA recognizes these full stops as DNS label separators.
+                decoded.append(u == 0x3002 || u == 0xff0e || u == 0xff61 ? 46 : u)
+                if offset != nil { boundaries.append(byte) }
+            }
+            guard closed else { limits.insert("Incomplete JSON string"); break }
+            let value = String(decoding: decoded, as: UTF16.self)
+            guard valid, value.utf16.elementsEqual(decoded) else {
+                limits.insert("Malformed JSON string")
+                continue
+            }
+            if Self.looksLikeJSON(value) {
+                guard depth < 2 else { limits.insert("Nested JSON string limit"); continue }
+                collectJSON(value, encoding: encoding, offset: offset, stride: stride, plistKey: plistKey,
+                            bareHosts: bareHosts, wholeBareLiteral: wholeBareLiteral, truncated: false,
+                            parentBytes: offset == nil ? nil : boundaries, depth: depth + 1)
+                continue
+            }
+            collectTokens(value, encoding: encoding, offset: offset, stride: stride, plistKey: plistKey,
+                          bareHosts: bareHosts, wholeBareLiteral: wholeBareLiteral, jsonString: true,
+                          sourceBytes: offset == nil ? nil : boundaries)
+        }
+    }
+
+    private mutating func collectTokens(_ text: String, encoding: String, offset: Int?, stride: Int, plistKey: String?,
+                                        bareHosts: Bool, wholeBareLiteral: Bool, truncatedEnd: Bool = false,
+                                        documentType: NSRange? = nil, nonHostFields: [NSRange] = [],
+                                        jsonString: Bool = false, sourceBytes: [Int]? = nil) {
         guard text.utf8.contains(46) else { return }
         let ns = text as NSString
-        Self.tokens.enumerateMatches(in: text, range: NSRange(location: 0, length: ns.length)) { match, _, stop in
+        let tokens = jsonString ? Self.jsonTokens : Self.tokens
+        tokens.enumerateMatches(in: text, range: NSRange(location: 0, length: ns.length)) { match, _, stop in
             guard let match, !truncatedEnd || NSMaxRange(match.range) < ns.length else { return }
             let token = ns.substring(with: match.range)
             let rawHost: String
@@ -733,8 +848,12 @@ struct HostnameSample: Hashable, Sendable {
                 // Parse only the authority. Escaped payloads still belong to the URL token
                 // even when their spelling would be rejected by URLComponents.
                 guard let start = url.range(of: "//")?.upperBound else { return }
-                let end = url[start...].firstIndex { "/?#\\".contains($0) } ?? url.endIndex
-                let address = String(url[..<end]).trimmingCharacters(in: Self.urlTerminators)
+                let end = url[start...].firstIndex { (jsonString ? "/?#" : "/?#\\").contains($0) } ?? url.endIndex
+                var address = String(url[..<end]).trimmingCharacters(in: Self.urlTerminators)
+                if jsonString {
+                    guard !address.contains("\\") else { return }
+                    address = address.trimmingCharacters(in: CharacterSet(charactersIn: "\"'<>"))
+                }
                 guard let parts = URLComponents(string: address), let name = parts.encodedHost else { return }
                 if !url.hasPrefix("//"), !Self.networkSchemes.contains(parts.scheme?.lowercased() ?? "") {
                     if parts.scheme?.lowercased() != "file", DomainValidator.isRegisteredHostname(name.lowercased()) {
@@ -765,13 +884,14 @@ struct HostnameSample: Hashable, Sendable {
             let host = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
             guard host.utf8.contains(46), explicit ? DomainValidator.isRegisteredHostname(host) : DomainValidator.isLikelyDomain(host) else { return }
             let location = offset.flatMap { base -> Int? in
+                if let sourceBytes { return sourceBytes[match.range.location] }
                 if encoding == "Text" {
                     guard hits[host] == nil, let start = Range(match.range, in: text)?.lowerBound else { return nil }
                     return base + text.utf8.distance(from: text.utf8.startIndex, to: start)
                 }
                 return base + match.range.location * stride
             }
-            let length = token.utf8.count * stride
+            let length = sourceBytes.map { $0[NSMaxRange(match.range)] - $0[match.range.location] } ?? (token.utf8.count * stride)
             var slice: HostnameEvidence.Slice?
             var region: String?
             if let location, !binarySlices.isEmpty {

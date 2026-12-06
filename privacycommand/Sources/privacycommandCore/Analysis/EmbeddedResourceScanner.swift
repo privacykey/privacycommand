@@ -123,6 +123,12 @@ public enum EmbeddedResourceScanner {
         if ext != "strings" && !bareHosts { sample.limits.insert("Bare-host text limit") }
         let mode = (wideText ? "UTF-16" : "UTF-8") + (bareHosts ? " hostnames and URLs" : " URLs")
         sample.coverage = [.init(mode: mode, offset: 0, length: bytes.count)]
+        if ext == "json" {
+            let start = wideText ? 2 : (bytes.starts(with: [0xef, 0xbb, 0xbf]) ? 3 : 0)
+            sample.collect(text, encoding: wideText ? "UTF-16 text" : "Text", offset: start, stride: wideText ? 2 : 1,
+                           bareHosts: bareHosts, truncatedEnd: truncated, jsonResource: true)
+            return
+        }
         let declaration = (isPlist || ext == "xml") ? text.range(of: #"(?s)^\s*(?:<\?xml[^?]*\?>\s*)?<!DOCTYPE\s+[\w.-]+\s+(?:SYSTEM\s+|PUBLIC\s+["'][^"'<>]*["']\s+)["'][^"'<>\[\]]+["']\s*>"#, options: .regularExpression) : nil
         let typeValues = manifest ? xmlTypeValues.matches(in: text, range: NSRange(text.startIndex..., in: text)).map(\.range) : []
         sample.collect(text, encoding: wideText ? "UTF-16 text" : "Text", offset: wideText ? nil : 0,

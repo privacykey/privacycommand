@@ -103,12 +103,22 @@ public enum BinaryStringScanner {
             var packed = next.next()
             var position = 0
             var start = 0
+            var jsonEnd = 0, checkedThrough = 0
+            var pendingJSON: (start: Int, text: String)?
+            func finishJSON() {
+                if let pendingJSON, position == jsonEnd {
+                    result.sample.collect(pendingJSON.text, encoding: "UTF-8", offset: pendingJSON.start, wholeBareLiteral: true,
+                                          truncatedEnd: truncatedEnd && jsonEnd == data.count, jsonResource: true)
+                }
+                pendingJSON = nil
+            }
             while position < data.count {
                 if expired?() == true { result.sample.limits.insert("Scan deadline"); break }
+                if pendingJSON != nil, position == jsonEnd { finishJSON() }
                 if let literal = packed, position == literal.lowerBound {
                     if position - start >= 4 {
                         ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolSet,
-                               into: &result, encoding: "ASCII", offset: start)
+                               into: &result, encoding: "ASCII", offset: start, collectEvidence: start >= jsonEnd)
                     }
                     ingest(String(decoding: data[literal], as: UTF8.self), symbols: symbolSet,
                            into: &result, encoding: "ASCII", offset: position)
@@ -119,17 +129,34 @@ public enum BinaryStringScanner {
                 }
                 let byte = data[position]
                 if byte < 0x20 || byte >= 0x7f {
+                    // JSON strings may contain literal UTF-8, and JSON containers may span lines.
+                    // Read this bounded record as one value for hostname evidence, while retaining
+                    // the original ASCII runs for the other scanners.
+                    if start >= checkedThrough, position > start, position - start < 4 * 1024 * 1024,
+                       byte >= 0x80 || [9, 10, 13].contains(byte),
+                       data[start] == 123 || data[start] == 91 {
+                        let bound = min(start + 4 * 1024 * 1024, packed?.lowerBound ?? data.count)
+                        let end = data[position..<bound].firstIndex { $0 < 32 && $0 != 9 && $0 != 10 && $0 != 13 } ?? bound
+                        checkedThrough = end
+                        if end < bound || end == data.count || end == packed?.lowerBound,
+                           let json = String(bytes: data[start..<end], encoding: .utf8), HostnameSample.looksLikeJSON(json) {
+                            pendingJSON = (start, json)
+                            jsonEnd = end
+                        }
+                    }
                     if position - start >= 4 {
                         ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolSet,
-                               into: &result, encoding: "ASCII", offset: start)
+                               into: &result, encoding: "ASCII", offset: start, collectEvidence: start >= jsonEnd)
                     }
                     start = position + 1
                 }
                 position += 1
             }
+            if pendingJSON != nil { finishJSON() }
             if position - start >= 4 {
                 ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolSet,
-                       into: &result, encoding: "ASCII", offset: start, truncatedEnd: truncatedEnd || position < data.count)
+                       into: &result, encoding: "ASCII", offset: start, truncatedEnd: truncatedEnd || position < data.count,
+                       collectEvidence: start >= jsonEnd)
             }
             result.sample.coverage.append(.init(mode: "ASCII", offset: 0, length: position))
 

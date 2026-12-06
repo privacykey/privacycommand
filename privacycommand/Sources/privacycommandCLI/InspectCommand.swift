@@ -29,6 +29,7 @@ enum InspectCommand {
         let file: String
         let side: String
         let architecture: String
+        let recordedArchitectures: [String]
         let fileSHA256: String
         let sliceSHA256: String
         let verifiedArchiveSHA256: String?
@@ -120,6 +121,7 @@ enum InspectCommand {
                 print(match.locationSummary)
                 print(result.coverage)
                 print("File SHA-256 · " + digest)
+                if let main = result.verifiedMainExecutableSHA256 { print("Main executable SHA-256 · " + main) }
                 if let archive = result.verifiedArchiveSHA256 { print("Incoming artifact SHA-256 · " + archive) }
             }
             return
@@ -128,6 +130,7 @@ enum InspectCommand {
             die("The saved review has no unique occurrence slice for this selection. Use --arch with a recorded architecture.")
         }
 
+        let architectures = match.recordedSlices(in: file).map(\.architecture).sorted()
         let result = try await withBuild { bundle, archiveDigest in
             let snapshot = try file.verifiedSnapshot(in: bundle, slice: slice)
             defer { withExtendedLifetime(snapshot) {} }
@@ -137,7 +140,7 @@ enum InspectCommand {
             let functions = DisassemblyAnalyzer.analyse(disassembly: listing).networkCallSites
                 .filter { $0.nearbyHostnames.contains(host) && $0.ambiguousSymbol != true }
                 .map(\.function)
-            return Result(host: host, file: path, side: side, architecture: slice.architecture,
+            return Result(host: host, file: path, side: side, architecture: slice.architecture, recordedArchitectures: architectures,
                           fileSHA256: digest, sliceSHA256: snapshot.digest, verifiedArchiveSHA256: archiveDigest,
                           verifiedMainExecutableSHA256: archiveDigest == nil ? main?.verifiedDigest : nil,
                           instructionReferences: references, nearbyFunctions: functions.sorted(),
@@ -151,6 +154,9 @@ enum InspectCommand {
             try printJSON(result)
         } else {
             print("\(result.host) · \(side) · \(path) · \(result.architecture)")
+            if result.recordedArchitectures.count > 1 {
+                print("Recorded architectures · " + result.recordedArchitectures.joined(separator: ", ") + " · select with --arch")
+            }
             print("Component SHA-256 · " + result.fileSHA256)
             print("Slice SHA-256 · " + result.sliceSHA256)
             if let digest = result.verifiedMainExecutableSHA256 { print("Main executable SHA-256 · " + digest) }

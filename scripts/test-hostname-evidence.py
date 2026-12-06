@@ -37,6 +37,16 @@ def check(binary, root):
                    "backup": 'https://fallback.example.org/search?q="a"&token=secret.example.org'}
         for name, escape in (("Literal", False), ("Escaped", True)):
             (app / f"Contents/Resources/{name}.json").write_text(json.dumps(payload, ensure_ascii=escape))
+        # These two JSON spellings decode to the same URL, including its userinfo delimiters.
+        escaped_authority = r'{"url":"https://name.example.org\u003apass.example.org\u0040login\u002eexample.org/x?q=private.example.org"}'
+        literal_authority = json.dumps(json.loads(escaped_authority))
+        for filename, text in (("EscapedAuthority.json", escaped_authority), ("LiteralAuthority.json", literal_authority)):
+            (app / "Contents/Resources" / filename).write_text(text)
+        uri = "https://user.example.org:pass.example.org@login.example.org:443/path.example.net?q=secret.example.org#private.example.net"
+        # Every single-character escape is a different source spelling of the same JSON string.
+        values = [json.dumps(uri[:i])[1:-1] + f"\\u{ord(ch):04X}" + json.dumps(uri[i + 1:])[1:-1]
+                  for i, ch in enumerate(uri)]
+        (app / "Contents/Resources/AuthoritySpellings.json").write_text('["' + '","'.join(values) + '"]')
     # The incoming Intel slice is byte-for-byte identical to the one in the installed universal app.
     source = root / "fixture.c"
     source.write_text('#include <netdb.h>\n__attribute__((used)) static const char shared[] = "shared.example.net";\nint main(void) { struct addrinfo *a = 0; return getaddrinfo(HOST, "443", 0, &a); }')
@@ -130,6 +140,17 @@ esac
             assert {m["host"] for m in doc["matches"]} == {"real.example.org", "fallback.example.org"}, doc
             data = (new / doc["path"]).read_bytes()
             assert all(data[m["offset"]:].startswith(("https://" + m["host"]).encode()) for m in doc["matches"])
+        for filename in ("EscapedAuthority.json", "LiteralAuthority.json"):
+            doc = next(f for f in evidence["files"] if f["path"] == "Contents/Resources/" + filename)
+            assert [(m["host"], m["inURL"]) for m in doc["matches"]] == [("login.example.org", True)]
+            assert (new / doc["path"]).read_bytes()[doc["matches"][0]["offset"]:].startswith(b"https://")
+        equivalent = next(f for f in evidence["files"] if f["path"].endswith("/AuthoritySpellings.json"))
+        assert len(equivalent["matches"]) == 1, equivalent
+        hit = equivalent["matches"][0]
+        assert hit["host"] == "login.example.org" and hit["inURL"] and hit["count"] == len(values), hit
+        original = (new / equivalent["path"]).read_bytes()
+        literal = original[hit["offset"]:hit["offset"] + hit["byteLength"]]
+        assert json.loads(b'"' + literal + b'"') == uri
     changes = next(s for s in fetched["changedSections"] if s["title"] == "Hostname sources")
     assert all(s["title"] != "Main executable code hints" for s in fetched["changedSections"])
     assert len(changes["added"]) == 1 and "new-api.example.org" in changes["added"][0], changes
@@ -138,6 +159,7 @@ esac
     shared_slice = next(r for r in records if r["host"] == "shared.example.net" and r["kind"] == "sliceChanged")
     assert shared_slice["architecture"] == "arm64" and shared_slice["sliceChange"] == "sliceDropped"
     shared = json.loads(run("inspect", saved, "fixture", "installed", "shared.example.net", component, "--arch", "arm64", "--app", old, "--json"))
+    assert shared["recordedArchitectures"] == ["arm64", "x86_64"]
     assert shared["architecture"] == "arm64" and shared["sliceSHA256"] == installed_context["sliceSHA256"]
     removal = next(r for r in records if r["kind"] == "removed" and r["host"] == "arm.example.org")
     assert removal["path"] == "Contents/MacOS/Example" and removal["laterOtherFileCount"] == 1 and removal["laterScanComplete"]
