@@ -47,9 +47,9 @@ public enum BinaryStringScanner {
             let data = try handle.read(upToCount: max(0, maxBytes)) ?? Data()
             let fileSize = Int(clamping: size)
             var result = scan(data: data, symbols: symbols, truncatedEnd: data.count < fileSize,
-                              expired: expiration(after: timeoutSeconds))
+                              expired: expiration(after: timeoutSeconds),
+                              slices: MachOInspector.evidenceSlices(in: data, fileSize: fileSize))
             result.sample.finish(data: data, fileSize: fileSize)
-            result.sample.applySlices(MachOInspector.evidenceSlices(in: data, fileSize: fileSize))
             let tailLength = fileSize - data.count
             if !result.sample.hits.isEmpty, let identity, identity.size == fileSize,
                tailLength > 0, tailLength <= remainingIdentityBytes {
@@ -85,8 +85,10 @@ public enum BinaryStringScanner {
     }
 
     static func scan(data bytes: some DataProtocol, symbols: [String] = defaultPrivacySymbols,
-                     truncatedEnd: Bool = false, expired: () -> Bool) -> Result {
+                     truncatedEnd: Bool = false, expired: () -> Bool, slices: [MachOInspector.EvidenceSlice] = []) -> Result {
         var result = Result()
+        result.sample.binarySlices = slices
+        result.sample.slices = slices.map(\.slice)
         let symbolSet = Set(symbols)
 
         // Pass 1 -- ASCII printable runs.

@@ -105,8 +105,9 @@ public enum EmbeddedResourceScanner {
         if !bareHosts { sample.limits.insert("Bare-host text limit") }
         let mode = (wideText ? "UTF-16" : "UTF-8") + (bareHosts ? " hostnames and URLs" : " URLs")
         sample.coverage = [.init(mode: mode, offset: 0, length: bytes.count)]
+        let declaration = (isPlist || ext == "xml") ? text.range(of: #"<!DOCTYPE\s+[^>]*>"#, options: .regularExpression) : nil
         sample.collect(text, encoding: wideText ? "UTF-16 text" : "Text", offset: wideText ? nil : 0,
-                       bareHosts: bareHosts, truncatedEnd: truncated)
+                       bareHosts: bareHosts, truncatedEnd: truncated, documentType: declaration.map { NSRange($0, in: text) })
     }
 
     private static func walkPlist(_ obj: Any, into r: inout Result, sample: inout HostnameSample,

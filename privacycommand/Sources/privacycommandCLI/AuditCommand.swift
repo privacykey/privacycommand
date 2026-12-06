@@ -375,6 +375,16 @@ enum AuditCommand {
         let components: Components
         let signals: [String]
         let hostnameEvidence: HostnameEvidence?
+        let nearbyCodeHints: [CodeHint]
+        let codeCoverageLimit: String?
+
+        struct CodeHint: Codable {
+            let function: String
+            let architecture: String?
+            let nearbyHostnames: [String]
+            let networkSymbols: [String]
+            let incompleteBody: Bool?
+        }
         let findings: [FindingJSON]
 
         struct Capability: Codable {
@@ -418,6 +428,13 @@ enum AuditCommand {
                               helpers: r.helpers.count, loginItems: r.loginItems.count),
             signals: s.signals,
             hostnameEvidence: r.hostnameEvidence,
+            nearbyCodeHints: r.comparisonCallSites.compactMap { site in
+                let names = site.nearbyHostnames
+                guard !names.isEmpty else { return nil }
+                return .init(function: site.function, architecture: site.architecture, nearbyHostnames: names,
+                             networkSymbols: site.calls.map(\.symbol), incompleteBody: site.incompleteBody)
+            },
+            codeCoverageLimit: r.networkCallSiteLimit,
             findings: r.warnings.map {
                 .init(severity: $0.severity.rawValue, message: $0.message, evidence: $0.evidence)
             })

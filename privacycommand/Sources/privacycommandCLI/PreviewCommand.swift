@@ -524,13 +524,9 @@ enum PreviewCommand {
                          analyzing: ((String) -> Void)? = nil) async -> FetchOutcome {
         guard let installed else { return .skipped("installed build couldn't be analyzed") }
         do {
-            var sourceArtifact: URL?
             let incoming = try await CaskArtifactFetcher.withDownloadedApp(
-                token: token, preferredAppName: appName, pkgPath: pkgPath, progress: { phase in
-                    if case .downloading(let cacheFile) = phase { sourceArtifact = cacheFile }
-                    progress?(phase)
-                }
-            ) { app in
+                token: token, preferredAppName: appName, pkgPath: pkgPath, progress: progress
+            ) { app, sourceArtifact in
                 analyzing?("Reading the app")
                 return try StaticAnalyzer().analyze(bundleAt: app, sourceArtifact: sourceArtifact) { analyzing?($0) }
             }
@@ -814,6 +810,10 @@ enum PreviewCommand {
                 print("      " + ansi.paint(d.diff.coverageNotes.isEmpty ? "no privacy-relevant changes" : "no differences recorded within available coverage", .green))
             } else {
                 for sec in changed {
+                    if sec.title == "Signing and document metadata" {
+                        print("      Signing and document metadata · \(sec.totalChanges) changed hostname rows. See --json for details.")
+                        continue
+                    }
                     if sec.title == "Hostname sources" {
                         let rows = sec.added.map { ansi.paint("+ \($0)", .yellow) }
                             + sec.removed.map { ansi.paint("− \($0)", .dim) }

@@ -91,6 +91,7 @@ public enum DisassemblyAnalyzer {
         public let hostHints: [String]
         /// Architecture explicitly requested from the disassembler.
         public var architecture: String? = nil
+        public var incompleteBody: Bool? = nil
         /// The disassembly contained multiple labels with this name.
         public let ambiguousSymbol: Bool?
 
@@ -194,7 +195,7 @@ public enum DisassemblyAnalyzer {
     /// run on a few hundred kilobytes of objdump output on the main thread
     /// without locking the UI noticeably; for whole-binary dumps the caller
     /// should run this on a background queue.
-    public static func analyse(disassembly text: String, maxLines: Int = 200_000) -> Summary {
+    public static func analyse(disassembly text: String, maxLines: Int = 200_000, truncated: Bool = false) -> Summary {
         // Hard cap: enormous binaries (Chrome's framework is ~600 MB of
         // text when fully disassembled) would otherwise dominate the run.
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
@@ -335,8 +336,14 @@ public enum DisassemblyAnalyzer {
                     if $0.callCount != $1.callCount { return $0.callCount > $1.callCount }
                     return $0.symbol < $1.symbol
                 }
-            return NetworkCallSite(function: fn, address: fnAddress[fn], calls: fnCalls,
-                                   hostHints: fnHostHints[fn] ?? [], ambiguousSymbol: repeatedFunctions.contains(fn) ? true : nil)
+            var hostSample = HostnameSample()
+            for hint in fnHostHints[fn] ?? [] { hostSample.collect(hint, encoding: "Code hint") }
+            var site = NetworkCallSite(function: fn, address: fnAddress[fn], calls: fnCalls,
+                                       hostHints: hostSample.hits.keys.sorted(), ambiguousSymbol: repeatedFunctions.contains(fn) ? true : nil)
+            if !hostSample.limits.isEmpty || ((truncated || lines.count > maxLines) && fn == currentFunction) {
+                site.incompleteBody = true
+            }
+            return site
         }
         .sorted {
             if $0.totalCallCount != $1.totalCallCount { return $0.totalCallCount > $1.totalCallCount }

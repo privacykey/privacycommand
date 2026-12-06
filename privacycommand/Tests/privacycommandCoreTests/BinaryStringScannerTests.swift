@@ -85,6 +85,36 @@ final class BinaryStringScannerTests: XCTestCase {
         XCTAssertEqual(match.offset, 48)
         XCTAssertEqual(match.slice?.architecture, "arm64")
         XCTAssertEqual(match.region, "Code signature")
+        XCTAssertEqual(match.metadataOnly, true)
+    }
+
+    func testVerifiedThinSnapshotPreservesSelectedOccurrenceAndRejectsWrongSlice() throws {
+        let url = makeFixture(named: "fat", contents: "")
+        let root = url.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let table: [UInt32] = [0xcafebabe, 2, 0x0100000c, 0, 64, 64, 0, 0x01000007, 3, 128, 64, 0]
+        var bytes = Data(table.flatMap { word in withUnsafeBytes(of: word.bigEndian) { Array($0) } })
+        bytes.append(Data(count: 64 - bytes.count))
+        for (cpu, subtype) in [(UInt32(0x0100000c), UInt32(0)), (UInt32(0x01000007), UInt32(3))] {
+            let header: [UInt32] = [0xfeedfacf, cpu, subtype, 2, 0, 0, 0, 0]
+            let start = bytes.count
+            bytes.append(contentsOf: header.flatMap { word in withUnsafeBytes(of: word.littleEndian) { Array($0) } })
+            bytes.append(contentsOf: "api.example.com".utf8)
+            bytes.append(Data(count: 64 - (bytes.count - start)))
+        }
+        try bytes.write(to: url)
+        var index = HostnameEvidence()
+        index.record(url, in: root, executable: true, sample: BinaryStringScanner.scan(executable: url).sample)
+        let file = try XCTUnwrap(index.files.first)
+        let match = try XCTUnwrap(file.matches.first { $0.host == "api.example.com" })
+        XCTAssertEqual(match.otherArchitectures, ["x86_64"])
+        let selected = try XCTUnwrap(file.slices?.last)
+        let snapshot = try file.verifiedSnapshot(in: root, slice: selected)
+        XCTAssertEqual(try Data(contentsOf: snapshot.url), bytes[128..<192])
+        XCTAssertEqual(snapshot.digest, try ProvenanceReader.sha256(of: snapshot.url))
+        let invalid = HostnameEvidence.Slice(architecture: "x86_64", cpuType: 0x01000007, cpuSubtype: 3,
+                                             offset: 64, length: 64, headerRead: true)
+        XCTAssertThrowsError(try file.verifiedSnapshot(in: root, slice: invalid))
     }
 
     func testFatEvidenceKeepsSliceBeyondReadPrefix() throws {

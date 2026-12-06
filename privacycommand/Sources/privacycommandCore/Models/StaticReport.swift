@@ -17,6 +17,11 @@ public struct StaticReport: Codable, Hashable, Sendable {
     public let hardcodedDomains: [String]
     public let hostnameEvidence: HostnameEvidence?
     public let networkCallSiteLimit: String?
+    /// Additional disassembly passes for upgrade comparisons. The primary map still drives scoring.
+    public let additionalSliceCallSites: [String: [DisassemblyAnalyzer.NetworkCallSite]]?
+    public var comparisonCallSites: [DisassemblyAnalyzer.NetworkCallSite] {
+        networkCallSites + (additionalSliceCallSites?.values.flatMap { $0 } ?? [])
+    }
     public let hardcodedPaths: [String]
     public let warnings: [Finding]
     public let atsConfig: ATSConfig?
@@ -91,6 +96,7 @@ public struct StaticReport: Codable, Hashable, Sendable {
         networkCallSites: [DisassemblyAnalyzer.NetworkCallSite] = [],
         hostnameEvidence: HostnameEvidence? = nil,
         networkCallSiteLimit: String? = nil,
+        additionalSliceCallSites: [String: [DisassemblyAnalyzer.NetworkCallSite]]? = nil,
         appStoreInfo: AppStoreInfo = .notMAS,
         analyzedAt: Date = .init()
     ) {
@@ -122,6 +128,7 @@ public struct StaticReport: Codable, Hashable, Sendable {
         self.privacyManifest = privacyManifest
         self.notarizationDeepDive = notarizationDeepDive
         self.flagFindings = flagFindings
+        self.additionalSliceCallSites = additionalSliceCallSites
         self.networkCallSiteLimit = networkCallSiteLimit
         self.hostnameEvidence = hostnameEvidence
         self.networkCallSites = networkCallSites
@@ -130,7 +137,7 @@ public struct StaticReport: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case networkCallSiteLimit
+        case networkCallSiteLimit, additionalSliceCallSites
         case bundle, declaredPrivacyKeys, entitlements, codeSigning, notarization
         case urlSchemes, documentTypes, loginItems, xpcServices, helpers, frameworks
         case inferredCapabilities, hardcodedURLs, hardcodedDomains, hardcodedPaths, warnings
@@ -171,6 +178,7 @@ public struct StaticReport: Codable, Hashable, Sendable {
         self.privacyManifest = try c.decodeIfPresent(PrivacyManifest.self, forKey: .privacyManifest)
         self.notarizationDeepDive = try c.decodeIfPresent(NotarizationDeepDiveReport.self, forKey: .notarizationDeepDive) ?? .empty
         self.flagFindings = try c.decodeIfPresent([FlagFinding].self, forKey: .flagFindings) ?? []
+        self.additionalSliceCallSites = try c.decodeIfPresent([String: [DisassemblyAnalyzer.NetworkCallSite]].self, forKey: .additionalSliceCallSites)
         self.networkCallSiteLimit = try c.decodeIfPresent(String.self, forKey: .networkCallSiteLimit)
         self.hostnameEvidence = try c.decodeIfPresent(HostnameEvidence.self, forKey: .hostnameEvidence)
         self.networkCallSites = try c.decodeIfPresent([DisassemblyAnalyzer.NetworkCallSite].self, forKey: .networkCallSites) ?? []

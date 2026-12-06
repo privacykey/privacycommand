@@ -122,7 +122,7 @@ public enum MachOInspector {
         return out
     }
 
-    struct EvidenceSlice {
+    struct EvidenceSlice: Hashable, Sendable {
         let slice: HostnameEvidence.Slice
         let signatureRange: Range<Int>?
     }

@@ -618,7 +618,6 @@ struct HostnameEvidenceView: View {
         let snapshot: HostnameEvidence.VerifiedSnapshot
         let sourceLabel: String
         let host: String
-        let digest: String?
     }
 
     private struct Occurrence: Identifiable {
@@ -656,10 +655,11 @@ struct HostnameEvidenceView: View {
             let file = request.file, bundle = report.bundle.url
             do {
                 let snapshot = try await Task.detached(priority: .userInitiated) {
-                    try file.verifiedSnapshot(in: bundle)
+                    try file.verifiedSnapshot(in: bundle, slice: request.match.slice)
                 }.value
                 try Task.checkCancellation()
-                verified = VerifiedTarget(snapshot: snapshot, sourceLabel: file.path, host: request.match.host, digest: file.verifiedDigest)
+                let arch = request.match.slice?.architecture ?? "occurrence architecture unknown"
+                verified = VerifiedTarget(snapshot: snapshot, sourceLabel: file.path + " · " + arch, host: request.match.host)
             } catch {
                 guard !Task.isCancelled else { return }
                 verificationError = "\(file.path) · \(HostnameEvidence.VerificationError.unverified.localizedDescription)"
@@ -668,7 +668,7 @@ struct HostnameEvidenceView: View {
         }
         .sheet(item: $verified) { target in
             DisassemblySummaryView(executableURL: target.snapshot.url, onClose: { verified = nil },
-                                   selectedHostname: target.host, verifiedSHA256: target.digest, sourceLabel: target.sourceLabel)
+                                   selectedHostname: target.host, verifiedSHA256: target.snapshot.digest, sourceLabel: target.sourceLabel)
         }
     }
 
@@ -681,7 +681,8 @@ struct HostnameEvidenceView: View {
             query.isEmpty || occurrence.match.host.localizedCaseInsensitiveContains(query)
                 || occurrence.file.path.localizedCaseInsensitiveContains(query)
         }.sorted {
-            ($0.match.host, $0.file.path) < ($1.match.host, $1.file.path)
+            if ($0.match.metadataOnly == true) != ($1.match.metadataOnly == true) { return $1.match.metadataOnly == true }
+            return ($0.match.host, $0.file.path) < ($1.match.host, $1.file.path)
         }
         Text([report.bundle.bundleID ?? report.bundle.url.lastPathComponent,
               report.bundle.bundleVersion.map { "v\($0)" }, report.bundle.buildNumber.map { "build \($0)" }].compactMap { $0 }.joined(separator: " · "))

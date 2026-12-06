@@ -29,6 +29,9 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
         public var slice: Slice? = nil
         public var region: String? = nil
         public var byteLength: Int? = nil
+        public var otherArchitectures: [String]? = nil
+        /// True only when every retained detection was in a signature or XML declaration.
+        public var metadataOnly: Bool? = nil
         var sliceIndex: Int? = nil
     }
 
@@ -66,13 +69,24 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
             try checkedExecutable(in: bundle, copyingTo: nil)
         }
 
-        public func verifiedSnapshot(in bundle: URL) throws -> VerifiedSnapshot {
-            let snapshot = try VerifiedSnapshot()
+        public func verifiedSnapshot(in bundle: URL, slice: Slice? = nil) throws -> VerifiedSnapshot {
+            guard let digest = verifiedDigest else { throw VerificationError.unverified }
+            let snapshot = try VerifiedSnapshot(digest: digest)
             let output = try FileHandle(forWritingTo: snapshot.url)
             defer { try? output.close() }
             _ = try checkedExecutable(in: bundle, copyingTo: output)
             try output.synchronize()
-            return snapshot
+            guard let slice else { return snapshot }
+            let bytes = try Data(contentsOf: snapshot.url, options: .mappedIfSafe)
+            guard slice.headerRead == true,
+                  MachOInspector.evidenceSlices(in: bytes, fileSize: bytes.count).contains(where: { $0.slice == slice })
+            else { throw VerificationError.unverified }
+            if slice.offset == 0 && slice.length == bytes.count { return snapshot }
+            let thinBytes = bytes[slice.offset..<(slice.offset + slice.length)]
+            let thinDigest = SHA256.hash(data: thinBytes).map { String(format: "%02x", $0) }.joined()
+            let thin = try VerifiedSnapshot(digest: thinDigest)
+            try thinBytes.write(to: thin.url)
+            return thin
         }
 
         private func checkedExecutable(in bundle: URL, copyingTo output: FileHandle?) throws -> URL {
@@ -99,9 +113,11 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
     /// The inspector retains this private copy for the lifetime of its sheet.
     public final class VerifiedSnapshot: Sendable {
         public let url: URL
+        public let digest: String
         private let directory: URL
 
-        fileprivate init() throws {
+        fileprivate init(digest: String) throws {
+            self.digest = digest
             let fm = FileManager.default
             directory = fm.temporaryDirectory.appendingPathComponent("pc-inspect-" + UUID().uuidString)
             try fm.createDirectory(at: directory, withIntermediateDirectories: false,
@@ -123,7 +139,7 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
 
     public static let currentVersion = 1
     /// Extraction and retention rules used to compare saved scans.
-    public internal(set) var scannerRevision: Int? = 2
+    public internal(set) var scannerRevision: Int? = 3
     public private(set) var resourceExtensions: [String]? = EmbeddedResourceScanner.supportedExtensions.sorted()
     public let version: Int
     public internal(set) var artifactSHA256: String? = nil
@@ -335,6 +351,7 @@ struct HostnameSample: Hashable, Sendable {
     var fullSHA256: String?
     var coverage: [HostnameEvidence.Coverage] = []
     var slices: [HostnameEvidence.Slice] = []
+    var binarySlices = [MachOInspector.EvidenceSlice]()
     var limits: Set<String> = []
     var hits: [String: HostnameEvidence.Match] = [:]
     let matchLimit: Int
@@ -353,26 +370,6 @@ struct HostnameSample: Hashable, Sendable {
         }
     }
 
-    mutating func applySlices(_ slices: [MachOInspector.EvidenceSlice]) {
-        self.slices = slices.map(\.slice)
-        for (host, var match) in hits {
-            guard let offset = match.offset, let count = match.byteLength else { continue }
-            let end = offset + count
-            let candidates = slices.filter {
-                $0.slice.headerRead == true && offset >= $0.slice.offset
-                    && end <= $0.slice.offset + $0.slice.length
-            }
-            guard candidates.count == 1, let candidate = candidates.first else { continue }
-            match.slice = candidate.slice
-            if let signature = candidate.signatureRange, offset >= signature.lowerBound, end <= signature.upperBound {
-                match.region = "Code signature"
-            } else {
-                match.region = "Mach-O slice"
-            }
-            hits[host] = match
-        }
-    }
-
     // Treat an entire URL as one token. A hostname-shaped credential, query value
     // or path segment inside it must never become independent destination evidence.
     private static let pathOrEmailDelimiters: Set<unichar> = [47, 92, 64] // slash, backslash, at sign
@@ -382,7 +379,7 @@ struct HostnameSample: Hashable, Sendable {
 
     mutating func collect(_ text: String, encoding: String, offset: Int? = nil,
                           stride: Int = 1, plistKey: String? = nil, bareHosts: Bool = true,
-                          truncatedEnd: Bool = false) {
+                          truncatedEnd: Bool = false, documentType: NSRange? = nil) {
         guard text.utf8.contains(46) else { return }
         let ns = text as NSString
         Self.tokens.enumerateMatches(in: text, range: NSRange(location: 0, length: ns.length)) { match, _, stop in
@@ -406,24 +403,47 @@ struct HostnameSample: Hashable, Sendable {
             }
             let host = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
             guard host.utf8.contains(46), DomainValidator.isLikelyDomain(host) else { return }
-            if hits[host] != nil {
-                hits[host]?.count += 1
-            } else if hits.count < matchLimit {
-                // Binary runs are ASCII (including the supported UTF-16LE subset).
-                // Resource text may have variable-width UTF-8.
-                let location = offset.flatMap { base -> Int? in
-                    if encoding == "Text" {
-                        guard let start = Range(match.range, in: text)?.lowerBound else { return nil }
-                        return base + text.utf8.distance(from: text.utf8.startIndex, to: start)
-                    }
-                    return base + match.range.location * stride
-                }
-                let length = location == nil ? nil : token.utf8.count * stride
-                hits[host] = .init(host: host, encoding: encoding, offset: location, plistKey: plistKey,
-                                  count: 1, byteLength: length)
-            } else {
+            guard hits[host] != nil || hits.count < matchLimit else {
                 limits.insert("Occurrence limit")
                 stop.pointee = true
+                return
+            }
+            let location = offset.flatMap { base -> Int? in
+                if encoding == "Text" {
+                    guard hits[host] == nil, let start = Range(match.range, in: text)?.lowerBound else { return nil }
+                    return base + text.utf8.distance(from: text.utf8.startIndex, to: start)
+                }
+                return base + match.range.location * stride
+            }
+            let length = token.utf8.count * stride
+            var slice: HostnameEvidence.Slice?
+            var region: String?
+            if let location, !binarySlices.isEmpty {
+                let candidates = binarySlices.filter {
+                    $0.slice.headerRead == true && location >= $0.slice.offset
+                        && location + length <= $0.slice.offset + $0.slice.length
+                }
+                if candidates.count == 1, let one = candidates.first {
+                    slice = one.slice
+                    region = one.signatureRange.map { $0.contains(location) && $0.contains(location + length - 1) } == true
+                        ? "Code signature" : "Mach-O slice"
+                }
+            } else if let documentType, NSIntersectionRange(documentType, match.range) == match.range {
+                region = "XML document type"
+            }
+            let metadata = region == "Code signature" || region == "XML document type"
+            if var existing = hits[host] {
+                existing.count += 1
+                existing.metadataOnly = existing.metadataOnly == true && metadata
+                if let arch = slice?.architecture, existing.slice?.architecture != arch,
+                   !(existing.otherArchitectures ?? []).contains(arch) {
+                    existing.otherArchitectures = ((existing.otherArchitectures ?? []) + [arch]).sorted()
+                }
+                hits[host] = existing
+            } else {
+                hits[host] = .init(host: host, encoding: encoding, offset: location, plistKey: plistKey,
+                                  count: 1, slice: slice, region: region, byteLength: location == nil ? nil : length,
+                                  metadataOnly: metadata)
             }
         }
     }
@@ -437,7 +457,11 @@ public extension HostnameEvidence.Match {
         else if let plistKey { parts.append("key \(plistKey)") }
         else { parts.append("original byte location unavailable") }
         if let slice { parts.append(slice.architecture) }
+        if let otherArchitectures { parts.append("also found in " + otherArchitectures.joined(separator: ", ")) }
         if let region { parts.append(region) }
+        if metadataOnly == false, region == "Code signature" || region == "XML document type" {
+            parts.append("also found outside metadata")
+        }
         if encoding.hasPrefix("Decoded") { parts.append("no direct literal reference") }
         parts.append(count == 1 ? "1 occurrence" : "\(count) occurrences")
         return parts.joined(separator: " · ")

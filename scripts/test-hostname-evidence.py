@@ -26,6 +26,13 @@ def make_app(parent, version, config):
 def check(binary, root):
     old = make_app(root / "before", 1, "https://stable.example.net, wss://socket.example.org/?to=old.example.net")
     new = make_app(root / "after", 2, "https://stable.example.net wss://socket.example.org/?to=new.example.net new-api.example.org")
+    # The incoming Intel slice is byte-for-byte identical to the one in the installed universal app.
+    source = root / "fixture.c"
+    source.write_text('#include <netdb.h>\nint main(void) { struct addrinfo *a = 0; return getaddrinfo(HOST, "443", 0, &a); }')
+    for arch, host in [("arm64", "arm.example.org"), ("x86_64", "intel.example.org")]:
+        subprocess.run(["xcrun", "clang", "-arch", arch, "-O0", f'-DHOST="{host}"', source, "-o", root / arch], check=True)
+    subprocess.run(["lipo", "-create", root / "arm64", root / "x86_64", "-output", old / "Contents/MacOS/Example"], check=True)
+    shutil.copyfile(root / "x86_64", new / "Contents/MacOS/Example")
     archive = root / "incoming.zip"
     subprocess.run(["ditto", "-c", "-k", "--keepParent", new, archive], check=True)
     brew = root / "bin" / "brew"
@@ -47,6 +54,9 @@ esac
         return subprocess.check_output([binary, *args], env=env, text=True)
 
     audit = json.loads(run("audit", new, "--json"))
+    installed = json.loads(run("audit", old, "--json"))
+    hints = {h["architecture"]: h["nearbyHostnames"] for h in installed["nearbyCodeHints"] if h["function"] == "_main"}
+    assert hints == {"arm64": ["arm.example.org"], "x86_64": ["intel.example.org"]}, hints
     fetched = json.loads(run("preview", "--fetch", "--json"))[0]["fetched"]
     assert fetched["status"] == "analyzed", fetched.get("reason")
     assert fetched["incomingArtifactSHA256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -55,8 +65,9 @@ esac
         assert {m["host"] for m in source["matches"]} == {"stable.example.net", "socket.example.org", "new-api.example.org"}
         assert all(m["offset"] >= 0 for m in source["matches"])
     changes = next(s for s in fetched["changedSections"] if s["title"] == "Hostname sources")
+    assert all(s["title"] != "Main executable code hints" for s in fetched["changedSections"])
     assert len(changes["added"]) == 1 and "new-api.example.org" in changes["added"][0], changes
-    assert not changes["removed"] and not changes["modified"], changes
+    assert all("Contents/Resources/Settings.txt" not in row for row in changes["removed"] + changes["modified"]), changes
     assert "new.example.net" not in json.dumps(fetched["incomingHostnameEvidence"])
     human = run("preview", "--fetch", "--no-color")
     assert "Contents/Resources/Settings.txt" in human and fetched["incomingArtifactSHA256"] in human

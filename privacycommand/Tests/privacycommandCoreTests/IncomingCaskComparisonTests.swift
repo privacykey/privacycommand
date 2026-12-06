@@ -114,6 +114,34 @@ extension IncomingCaskComparisonTests {
         XCTAssertFalse(result.resourceExtensions?.contains("asar") == true)
     }
 
+    func testDocumentTypeHostIsSeparateUntilReferencedInContents() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("Info.plist")
+        func scan(_ text: String) throws -> HostnameEvidence {
+            try Data(text.utf8).write(to: url)
+            return EmbeddedResourceScanner.scan(root: root).evidence
+        }
+        let empty = try scan("<plist/>")
+        let xml = "<!DOCTYPE plist SYSTEM \"https://schema.example.org/format.dtd\">"
+        let meta = try scan(xml + "<plist/>")
+        let mixed = try scan(xml + "<plist><string>schema.example.org</string></plist>")
+        let first = compare(empty, meta)
+        XCTAssertEqual(first.changedSections.map(\.title), ["Signing and document metadata"])
+        let changed = compare(meta, mixed)
+        XCTAssertTrue(changed.changedSections.first?.modified.first?.display.contains("recorded outside metadata") == true)
+    }
+
+    func testDisassemblyTargetsPreserveCPUSubtypeAndSkipAmbiguousSlices() {
+        func slice(_ arch: String, _ subtype: UInt32) -> HostnameEvidence.Slice {
+            .init(architecture: arch, cpuType: 0, cpuSubtype: subtype, offset: 0, length: 1024, headerRead: true)
+        }
+        let arm = slice("arm64", 0), armE = slice("arm64", 0x80000002), intel = slice("x86_64", 8)
+        XCTAssertEqual(StaticAnalyzer.disassemblyTargets([intel, armE, arm]), ["arm64", "arm64e", "x86_64h"])
+        XCTAssertEqual(StaticAnalyzer.disassemblyTargets([arm, arm, intel]), ["x86_64h"])
+    }
+
     func testURLPunctuationAndWebSocketMetadata() {
         var sample = HostnameSample()
         sample.collect("See https://updates.example.com, then wss://socket.example.org/?next=private.example.io or custom://service.example.net/path?q=secret.example.net", encoding: "ASCII")

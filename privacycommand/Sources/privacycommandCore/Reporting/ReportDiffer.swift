@@ -104,6 +104,7 @@ public struct ReportDiffer: Sendable {
             diffEmbeddedBundles(left.staticReport.helpers,     right.staticReport.helpers,     title: "Helpers"),
             diffEmbeddedBundles(left.staticReport.loginItems,  right.staticReport.loginItems,  title: "Login items"),
             sources.section,
+            sources.metadata,
             hints.section,
             diffStringSet(Set(left.staticReport.hardcodedPaths),   Set(right.staticReport.hardcodedPaths),   title: "Hard-coded paths"),
             diffFindings(left, right),
@@ -169,12 +170,22 @@ public struct ReportDiffer: Sendable {
 
     private typealias Comparison = (section: ReportDiff.DiffSection, notes: [String])
 
-    private func hostnameComparison(_ left: StaticReport, _ right: StaticReport) -> Comparison {
+    private struct HostRows {
+        var newHosts = [String](), newSources = [String](), knownHosts = [String](), removed = [String]()
+        var modified = [ReportDiff.DiffSection.Change]()
+        func section(_ title: String) -> ReportDiff.DiffSection {
+            .init(title: title, added: newHosts + newSources + knownHosts, removed: removed, modified: modified)
+        }
+    }
+
+    private func hostnameComparison(_ left: StaticReport, _ right: StaticReport)
+        -> (section: ReportDiff.DiffSection, metadata: ReportDiff.DiffSection, notes: [String]) {
+        let metadataTitle = "Signing and document metadata"
         let old = left.hostnameEvidence
         let new = right.hostnameEvidence
         if old == nil, new == nil {
             return (diffStringSet(Set(left.hardcodedDomains), Set(right.hardcodedDomains), title: "Hard-coded domains"),
-                    ["Hostname sources unavailable in both reports. Only the saved aggregate lists can be compared."])
+                    HostRows().section(metadataTitle), ["Hostname sources unavailable in both reports. Only the saved aggregate lists can be compared."])
         }
         func coverage(_ evidence: HostnameEvidence?, side: String) -> String? {
             guard let evidence else { return "\(side) hostname sources unavailable in this report." }
@@ -194,9 +205,10 @@ public struct ReportDiffer: Sendable {
         }
         let before = index(old), after = index(new)
         let oldHosts = Set(before.values.joined().flatMap { $0.matches.map(\.host) })
-        var added = [String](), removed = [String](), modified = [ReportDiff.DiffSection.Change]()
+        var groups = [false: HostRows(), true: HostRows()]
         let moves = componentMoves(left, right, before: before, after: after)
-        modified.append(contentsOf: moves.changes)
+        groups[false]?.modified = moves.changes
+        groups[true]?.modified = moves.metadata
         for path in Set(before.keys).union(after.keys).sorted() {
             let a = before[path] ?? [], b = after[path] ?? []
             // A time or retention limit can produce different samples of identical bytes.
@@ -217,24 +229,39 @@ public struct ReportDiffer: Sendable {
                 return file.limits.isEmpty
             }
             let comparable = covered(a, in: old) && covered(b, in: new)
+            if a.count == 1, b.count == 1 {
+                let previous = Dictionary(a[0].matches.map { ($0.host, $0) }, uniquingKeysWith: { first, _ in first })
+                for match in b[0].matches {
+                    guard let earlier = previous[match.host], let wasMetadata = earlier.metadataOnly,
+                          let isMetadata = match.metadataOnly, wasMetadata != isMetadata else { continue }
+                    let row = "Found in file · \(match.host) · \(b[0].sourceLabel)"
+                    let from = wasMetadata ? "only in recorded metadata" : "recorded outside metadata"
+                    let to = isMetadata ? "only in recorded metadata" : "recorded outside metadata"
+                    groups[false]?.modified.append(.init(before: row + " · " + from, after: row + " · " + to,
+                        display: row + " · " + from + " → " + to + (comparable ? "" : " · coverage incomplete")))
+                }
+            }
             for host in prior.symmetricDifference(later).subtracting(moves.paired[path] ?? []).sorted() {
                 let incoming = later.contains(host)
                 guard let source = (incoming ? b : a).first else { continue }
-                let row = "Found in file · \(host) · \(source.sourceLabel)"
+                guard let match = source.matches.first(where: { $0.host == host }) else { continue }
+                let metadata = match.metadataOnly == true
+                let row = "Found in file · \(host) · \(source.sourceLabel) · \(match.locationSummary)"
                 if comparable {
                     if incoming {
-                        let context = oldHosts.contains(host) ? "also recorded elsewhere in earlier build"
-                            : old?.complete == true ? "new hostname in scanned files" : "new in this file"
-                        added.append("\(row) · \(context)")
-                    } else { removed.append(row) }
+                        if oldHosts.contains(host) { groups[metadata]?.knownHosts.append(row + " · also recorded elsewhere in earlier build") }
+                        else if old?.complete == true { groups[metadata]?.newHosts.append(row + " · new hostname in scanned files") }
+                        else { groups[metadata]?.newSources.append(row + " · new in this file") }
+                    } else { groups[metadata]?.removed.append(row) }
                 } else {
                     let missing = "File comparison inconclusive"
-                    modified.append(.init(before: incoming ? missing : row, after: incoming ? row : missing,
+                    groups[metadata]?.modified.append(.init(before: incoming ? missing : row, after: incoming ? row : missing,
                                           display: "\(row) · \(incoming ? "later" : "earlier") scan only · coverage incomplete"))
                 }
             }
         }
-        return (.init(title: "Hostname sources", added: added, removed: removed, modified: modified), notes)
+        return (groups[false, default: HostRows()].section("Hostname sources"),
+                groups[true, default: HostRows()].section(metadataTitle), notes)
     }
 
     // A valid signature and unique team and signing identifier on both sides
@@ -254,9 +281,9 @@ public struct ReportDiffer: Sendable {
 
     private func componentMoves(_ left: StaticReport, _ right: StaticReport,
                                 before: [String: [HostnameEvidence.File]], after: [String: [HostnameEvidence.File]])
-        -> (changes: [ReportDiff.DiffSection.Change], paired: [String: Set<String>]) {
+        -> (changes: [ReportDiff.DiffSection.Change], metadata: [ReportDiff.DiffSection.Change], paired: [String: Set<String>]) {
         let leftIDs = signedPaths(left), rightIDs = signedPaths(right)
-        var changes = [ReportDiff.DiffSection.Change]()
+        var changes = [ReportDiff.DiffSection.Change](), metadata = [ReportDiff.DiffSection.Change]()
         var paired = [String: Set<String>]()
         for id in Set(leftIDs.keys).intersection(rightIDs.keys).sorted() {
             guard let from = leftIDs[id], let to = rightIDs[id], from != to,
@@ -265,65 +292,72 @@ public struct ReportDiffer: Sendable {
             let shared = Set(a.matches.map(\.host)).intersection(b.matches.map(\.host))
             for host in shared.sorted() {
                 let prefix = "Found in file · \(host) · "
-                changes.append(.init(before: "Possible component move · " + prefix + a.sourceLabel,
+                let change = ReportDiff.DiffSection.Change(before: "Possible component move · " + prefix + a.sourceLabel,
                                      after: prefix + b.sourceLabel,
-                                      display: "\(prefix)possible component move · \(from) → \(to) (\(id))"))
+                                      display: "\(prefix)possible component move · \(from) → \(to) (\(id))")
+                if a.matches.first(where: { $0.host == host })?.metadataOnly == true,
+                   b.matches.first(where: { $0.host == host })?.metadataOnly == true {
+                    metadata.append(change)
+                } else { changes.append(change) }
             }
             paired[from] = shared
             paired[to] = shared
         }
-        return (changes, paired)
+        return (changes, metadata, paired)
     }
 
     private func compareHostHints(_ left: StaticReport, _ right: StaticReport) -> Comparison {
-        let before = Dictionary(grouping: left.networkCallSites, by: \.function)
-        let after = Dictionary(grouping: right.networkCallSites, by: \.function)
-        var changes = [ReportDiff.DiffSection.Change]()
-        var ambiguous = 0
-        var unpairedSlices = 0
+        let before = Dictionary(grouping: left.comparisonCallSites, by: \.function)
+        let after = Dictionary(grouping: right.comparisonCallSites, by: \.function)
         let names = Set(before.keys).intersection(after.keys)
-        let differentApp = left.bundle.bundleID != nil && right.bundle.bundleID != nil
-            && left.bundle.bundleID != right.bundle.bundleID
-        let differentArchitecture = Set(left.bundle.architectures).isDisjoint(with: right.bundle.architectures)
-            && !left.bundle.architectures.isEmpty && !right.bundle.architectures.isEmpty
-        for name in names.sorted() {
-            guard !differentApp, !differentArchitecture else { continue }
-            guard let a = before[name], let b = after[name] else { continue }
-            guard a.count == 1, b.count == 1, a[0].ambiguousSymbol != true, b[0].ambiguousSymbol != true,
-                  name.range(of: #"^(?:_*sub_|_*fun_|_*fn_|_*func_|_*0x|_*lldb_unnamed_symbol|_*unnamed_)"#,
-                             options: [.regularExpression, .caseInsensitive]) == nil else {
-                ambiguous += 1
-                continue
+        var changes = [ReportDiff.DiffSection.Change](), notes = [String]()
+        var ambiguous = 0, partial = 0, unpairedSlices = 0
+        let sameApp = left.bundle.bundleID != nil && left.bundle.bundleID == right.bundle.bundleID
+        for name in names.sorted() where sameApp {
+            let a = Dictionary(grouping: before[name] ?? [], by: \.architecture)
+            let b = Dictionary(grouping: after[name] ?? [], by: \.architecture)
+            let shared = Set(a.keys.compactMap { $0 }).intersection(b.keys.compactMap { $0 })
+            if shared.isEmpty { unpairedSlices += 1 }
+            for arch in shared.sorted() {
+                guard let old = a[arch], let new = b[arch], old.count == 1, new.count == 1,
+                      old[0].ambiguousSymbol != true, new[0].ambiguousSymbol != true,
+                      name.range(of: #"^(?:_*sub_|_*fun_|_*fn_|_*func_|_*0x|_*lldb_unnamed_symbol|_*unnamed_)"#,
+                                 options: [.regularExpression, .caseInsensitive]) == nil else {
+                    ambiguous += 1
+                    continue
+                }
+                guard old[0].incompleteBody != true, new[0].incompleteBody != true else { partial += 1; continue }
+                let earlier = old[0].nearbyHostnames, later = new[0].nearbyHostnames
+                guard earlier != later else { continue }
+                func label(_ values: [String]) -> String {
+                    "Code evidence · \(name) · \(arch) · nearby hostname hints · " + (values.isEmpty ? "none recorded" : values.joined(separator: ", "))
+                }
+                changes.append(.init(before: label(earlier), after: label(later), display: "\(label(earlier)) → \(label(later))"))
             }
-            guard let architecture = a[0].architecture, architecture == b[0].architecture else {
-                unpairedSlices += 1
-                continue
-            }
-            let earlier = a[0].nearbyHostnames, later = b[0].nearbyHostnames
-            guard earlier != later else { continue }
-            func label(_ values: [String]) -> String {
-                "Code evidence · \(name) · nearby hostname hints · " + (values.isEmpty ? "none recorded" : values.joined(separator: ", "))
-            }
-            changes.append(.init(before: label(earlier), after: label(later), display: "\(label(earlier)) → \(label(later))"))
         }
-        var notes = ambiguous == 0 ? [] : ["Skipped hostname-hint comparison for \(ambiguous) ambiguous function name(s)."]
+        if ambiguous > 0 { notes.append("Skipped hostname-hint comparison for \(ambiguous) ambiguous function name(s).") }
+        if partial > 0 { notes.append("Skipped hostname-hint comparison for \(partial) incomplete function body/bodies.") }
         if unpairedSlices > 0 { notes.append("Named code hints require matching recorded architecture slices.") }
-        if !names.isEmpty, differentApp || differentArchitecture {
-            notes.append("Named code hints were not paired across different app identities or architectures.")
-        }
+        if !names.isEmpty, !sameApp { notes.append("Named code hints were not paired across missing or different app identities.") }
         if let limit = left.networkCallSiteLimit { notes.append("Earlier main-executable code coverage · " + limit) }
         if let limit = right.networkCallSiteLimit { notes.append("Later main-executable code coverage · " + limit) }
         return (.init(title: "Main executable code hints", added: [], removed: [], modified: changes), notes)
     }
 
     private func diffNetworkCallSites(_ left: RunReport, _ right: RunReport) -> ReportDiff.DiffSection {
-        func keys(_ r: RunReport) -> Set<String> {
-            Set(r.staticReport.networkCallSites.map { site in
+        let before = left.staticReport.comparisonCallSites, after = right.staticReport.comparisonCallSites
+        let a = Set(before.compactMap(\.architecture)), b = Set(after.compactMap(\.architecture))
+        let shared = a.intersection(b)
+        let legacy = a.isEmpty && b.isEmpty
+        func keys(_ sites: [DisassemblyAnalyzer.NetworkCallSite]) -> Set<String> {
+            Set(sites.compactMap { site in
+                guard legacy || site.architecture.map(shared.contains) == true else { return nil }
                 let syms = site.calls.map(\.symbol).sorted().joined(separator: ", ")
-                return "\(site.function) [\(syms)]"
+                let slice = site.architecture.map { " · " + $0 } ?? ""
+                return "\(site.function) [\(syms)]\(slice)"
             })
         }
-        return diffStringSet(keys(left), keys(right), title: "Network call sites")
+        return diffStringSet(keys(before), keys(after), title: "Network call sites")
     }
 
     private func diffEntitlements(_ left: RunReport, _ right: RunReport) -> ReportDiff.DiffSection {

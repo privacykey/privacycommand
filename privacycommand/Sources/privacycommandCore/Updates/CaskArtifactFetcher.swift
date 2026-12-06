@@ -130,6 +130,15 @@ public enum CaskArtifactFetcher {
         progress: ((Phase) -> Void)? = nil,
         _ body: (URL) throws -> T
     ) async throws -> T {
+        try await withDownloadedApp(token: token, preferredAppName: preferredAppName, pkgPath: pkgPath,
+                                    progress: progress) { app, _ in try body(app) }
+    }
+
+    /// The second URL is the private artifact snapshot used to acquire this app.
+    public static func withDownloadedApp<T>(
+        token: String, preferredAppName: String? = nil, pkgPath: String? = nil,
+        progress: ((Phase) -> Void)? = nil, _ body: (URL, URL) throws -> T
+    ) async throws -> T {
         guard let brew = HomebrewCaskInventory.brewExecutable() else { throw FetchError.brewNotFound }
 
         // 1. Resolve the cache path (no download) and decide if we can open it.
@@ -163,12 +172,23 @@ public enum CaskArtifactFetcher {
         //    cleanup. `defer` can't `await` (DMGMounter.detach is async), so the
         //    do/catch invokes cleanup explicitly on both paths.
         progress?(.unpacking)
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent("privacycommand-artifact-" + UUID().uuidString)
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: directory) }
+        let artifact = directory.appendingPathComponent("download").appendingPathExtension(cacheURL.pathExtension)
+        try fm.copyItem(at: cacheURL.resolvingSymlinksInPath(), to: artifact)
+        let attributes = try artifact.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard attributes.isRegularFile == true, attributes.isSymbolicLink != true else {
+            throw FetchError.fetchFailed("Expected a regular file in the Homebrew cache.")
+        }
+        func analyze(_ app: URL) throws -> T { try body(app, artifact) }
         switch format {
         case .dmg:
-            let mount = try await mount(cacheURL)
+            let mount = try await mount(artifact)
             return try await withCleanup({ try? await DMGMounter.detach(mount) }) {
                 try withApp(in: mount.allMountPoints, preferredAppName: preferredAppName,
-                            pkgPath: pkgPath, body)
+                            pkgPath: pkgPath, analyze)
             }
         case .zip:
             guard FileManager.default.isExecutableFile(atPath: "/usr/bin/ditto") else {
@@ -176,12 +196,12 @@ public enum CaskArtifactFetcher {
             }
             let dir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("privacycommand-fetch-\(UUID().uuidString)", isDirectory: true)
-            try extractZip(cacheURL, into: dir)
+            try extractZip(artifact, into: dir)
             return try await withCleanup({ try? FileManager.default.removeItem(at: dir) }) {
-                try withApp(in: [dir], preferredAppName: preferredAppName, pkgPath: pkgPath, body)
+                try withApp(in: [dir], preferredAppName: preferredAppName, pkgPath: pkgPath, analyze)
             }
         case .pkg:
-            return try withExpandedPkg(cacheURL, preferredAppName: preferredAppName, body)
+            return try withExpandedPkg(artifact, preferredAppName: preferredAppName, analyze)
         case .unknown:
             throw FetchError.unsupportedFormat(format)   // unreachable — guarded above
         }
