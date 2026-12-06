@@ -237,9 +237,17 @@ enum AuditCommand {
                 print("  " + evidence.scopeSummary)
                 let reasons = Set(evidence.limits + evidence.files.flatMap(\.limits)).sorted()
                 if !reasons.isEmpty { print("  Coverage limits · " + reasons.joined(separator: ", ")) }
-                let rows = sources.flatMap { file in file.matches.map { (file, $0) } }
-                    .sorted { ($0.1.metadataOnly == true ? 1 : 0, $0.0.path, $0.1.host)
-                            < ($1.1.metadataOnly == true ? 1 : 0, $1.0.path, $1.1.host) }
+                var rows: [(file: HostnameEvidence.File, match: HostnameEvidence.Match)] = []
+                for file in sources {
+                    rows.append(contentsOf: file.matches.map { (file, $0) })
+                }
+                rows.sort { lhs, rhs in
+                    let leftMetadata = lhs.match.metadataOnly == true
+                    let rightMetadata = rhs.match.metadataOnly == true
+                    if leftMetadata != rightMetadata { return rightMetadata }
+                    if lhs.file.path != rhs.file.path { return lhs.file.path < rhs.file.path }
+                    return lhs.match.host < rhs.match.host
+                }
                 for (file, match) in rows.prefix(40) {
                     print("  Found in file · \(match.host) · \(file.sourceLabel) · \(match.locationSummary)")
                 }
