@@ -22,7 +22,10 @@ import Foundation
 public enum BundleSigningAuditor {
 
     public static func audit(bundle: AppBundle) -> BundleSigningAudit {
-        let executables = enumerateExecutables(in: bundle.url)
+        audit(bundle: bundle, executables: enumerateExecutables(in: bundle.url))
+    }
+
+    static func audit(bundle: AppBundle, executables: [URL]) -> BundleSigningAudit {
         var entries: [BundleSigningAudit.Entry] = []
         for url in executables {
             let info = CodesignWrapper.info(for: AppBundle.surrogate(executableURL: url))

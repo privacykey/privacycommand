@@ -1,4 +1,5 @@
 """Exercise the packaged CLI with two local builds and an offline cask inventory."""
+import argparse
 import hashlib
 import json
 import os
@@ -24,7 +25,90 @@ def make_app(parent, version, config):
     return app
 
 
-def check(binary, root):
+def check_upgrade_baseline_reuse(binary, root, env):
+    # The staged incoming v2 is unpacked at a temporary path that disappears
+    # when the first command exits. An installed v2 then has local edits.
+    work = root / "baseline-reuse"
+    v1 = make_app(work / "installed-v1", 1, "https://first.example.org/")
+    v2 = make_app(work / "shipped-v2", 2, "https://shipped.example.org/")
+    v3 = make_app(work / "shipped-v3", 3, "https://shipped.example.org/")
+    main = Path("Contents/MacOS/Example")
+    helper = Path("Contents/Helpers/Worker")
+    resource = Path("Contents/Resources/Settings.txt")
+    shutil.copyfile("/usr/bin/true", v2 / main)
+    for app in (v2, v3):
+        (app / helper).parent.mkdir()
+        shutil.copyfile(root / "arm64", app / helper)
+
+    def archive(app, version):
+        path = work / f"v{version}.zip"
+        subprocess.run(["ditto", "-c", "-k", "--keepParent", app, path], check=True)
+        return path
+
+    def run_gate(installed, incoming, version, cache, *, fetch=True):
+        declared = hashlib.sha256(incoming.read_bytes()).hexdigest()
+        info = {"token": "fixture", "sha256": declared,
+                "artifacts": [{"app": ["Example.app"], "target": str(installed)}]}
+        outdated = {"name": "fixture", "installed_versions": [str(version)], "current_version": str(version + 1)}
+        settings = dict(env, FIXTURE_ARCHIVE=str(incoming), FIXTURE_CASK_INFO=json.dumps({"casks": [info]}),
+                        FIXTURE_OUTDATED=json.dumps({"casks": [outdated]}), PRIVACYCOMMAND_UPGRADE_TRACE="1",
+                        PRIVACYCOMMAND_UPGRADE_CACHE_DIR=str(cache))
+        command = ["upgrade", "--dry-run", "--max-risk", "medium"] if fetch else ["preview", "--max-risk", "9"]
+        result = subprocess.run([binary, *command, "--json"], env=settings, capture_output=True, text=True)
+        assert result.returncode in (0, 3), result.stderr
+        report = json.loads(result.stdout)
+        row, = report
+        assert row["path"] == str(installed), row
+        assert (row["installedVersion"], row["availableVersion"]) == (str(version), str(version + 1))
+        if fetch:
+            assert row["gate"]["basis"] == "incoming" and row["fetched"]["status"] == "analyzed", row
+            assert row["fetched"]["incomingArtifactSHA256"] == declared and row["fetched"]["matchesDeclaredSHA256"]
+        else:
+            assert "fetched" not in row and row["gate"]["basis"] == "installed" and row["gate"]["maxRisk"] == 9
+            assert row["gate"]["score"] == row["summary"]["riskScore"]
+        events = [json.loads(line.removeprefix("upgrade-trace ")) for line in result.stderr.splitlines()
+                  if line.startswith("upgrade-trace ")]
+        return report, events, result.returncode
+
+    cache = work / "isolated-cache"
+    first, _, _ = run_gate(v1, archive(v2, 2), 1, cache)
+    installed = work / "installed-v2" / "Example.app"
+    shutil.copytree(v2, installed)
+    (installed / resource).write_text("https://localchange.example.org/")
+    shutil.copyfile(root / "x86_64", installed / helper)
+    incoming = archive(v3, 3)
+    warm, events, status = run_gate(installed, incoming, 2, cache)
+    repeat, repeat_events, repeat_status = run_gate(installed, incoming, 2, cache)
+    uncached, disabled_events, disabled_status = run_gate(installed, incoming, 2, "")
+    assert (warm, status) == (repeat, repeat_status) == (uncached, disabled_status), "cache changed the v2-to-v3 report"
+    for traced in (events, repeat_events):
+        hits = [(e["token"], e["side"]) for e in traced if e["event"] == "cache-hit"]
+        assert set(hits) == {("fixture", "installed")}, traced
+        assert [e["event"] for e in traced if e["event"] in ("scan-start", "scan-end")] == ["scan-start", "scan-end"]
+    assert all(e["event"] != "cache-hit" for e in disabled_events), disabled_events
+
+    # Without --fetch the numeric gate judges the installed build itself.
+    preview, preview_events, preview_status = run_gate(installed, incoming, 2, cache, fetch=False)
+    assert preview[0]["summary"] == uncached[0]["summary"]
+    assert preview_status == (3 if preview[0]["summary"]["riskScore"] > 9 else 0)
+    assert all(e["event"] not in ("cache-hit", "scan-start", "scan-end") for e in preview_events), preview_events
+
+    def file(index, relative):
+        return next(item for item in index["files"] if item["path"] == str(relative))
+
+    shipped = first[0]["fetched"]["incomingHostnameEvidence"]
+    local = warm[0]["fetched"]["installedHostnameEvidence"]
+    assert file(shipped, main)["sha256"] == file(local, main)["sha256"] == hashlib.sha256((v2 / main).read_bytes()).hexdigest()
+    for relative, original, changed in ((resource, "shipped.example.org", "localchange.example.org"),
+                                        (helper, "arm.example.org", "intel.example.org")):
+        before = {m["host"] for m in file(shipped, relative)["matches"]}
+        after = {m["host"] for m in file(local, relative)["matches"]}
+        assert original in before - after and changed in after - before, (relative, before, after)
+        assert any(d["path"] == str(relative) and d["host"] == changed
+                   for d in warm[0]["fetched"]["hostnameChanges"]), relative
+
+
+def check(binary, root, cache_only=False):
     old = make_app(root / "before 'installed'", 1, "https://stable.example.net, wss://socket.example.org/?to=old.example.net")
     new = make_app(root / "after", 2, "https://stable.example.net wss://socket.example.org/?to=new.example.net new-api.example.org")
     for app in (old, new):
@@ -100,7 +184,10 @@ esac
     inventory = {"casks": [{"token": "fixture", "sha256": declared, "artifacts": [{"app": ["Example.app"], "target": str(old)}]}]}
     outdated = {"name": "fixture", "installed_versions": ["1"], "current_version": "2"}
     env = dict(os.environ, HOMEBREW_PREFIX=str(root), FIXTURE_OUTDATED=json.dumps({"casks": [outdated]}), FIXTURE_ARCHIVE=str(archive),
-               FIXTURE_CASK_INFO=json.dumps(inventory))
+               FIXTURE_CASK_INFO=json.dumps(inventory), PRIVACYCOMMAND_UPGRADE_CACHE_DIR="")
+    check_upgrade_baseline_reuse(binary, root, env)
+    if cache_only:
+        return
     def run(*args):
         return subprocess.check_output([binary, *args], env=env, text=True)
 
@@ -396,6 +483,10 @@ int main(void) {
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--upgrade-cache-only", action="store_true")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        check(Path(sys.argv[1]).resolve(), Path(directory))
-        print("CLI evidence fixture passed")
+        check(args.binary.resolve(), Path(directory), cache_only=args.upgrade_cache_only)
+        print("CLI upgrade cache fixture passed" if args.upgrade_cache_only else "CLI evidence fixture passed")

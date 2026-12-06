@@ -79,6 +79,13 @@ eval "$(privacycommand completion zsh)"
 
 `preview` inspects Homebrew casks *before* you update them. It runs read-only `brew` queries but never `brew upgrade`, never blocks an update, and exits 0 whenever it completes. `upgrade --max-risk <limit>` turns that into a gate: it downloads each incoming build, and a cask whose build scores at or below the limit (`low`, `medium`, `high`, `critical`, or a score 0–100) is upgraded through `brew`, while anything riskier is held for you to review — on a terminal it asks about each held app, and the exit status says whether something is still held. Many people keep it behind an alias, `alias update='privacycommand upgrade --max-risk medium'`, so a routine update only stops for the apps worth a look. To build the CLI from source instead, see [CONTRIBUTING.md](CONTRIBUTING.md#the-privacycommand-cli).
 
+For a batch, the CLI can download and verify the next cask while it inspects
+the current one. When a previously inspected binary becomes the installed
+baseline, the CLI can reuse its string scan after verifying the binary’s full
+SHA-256. It checks helpers independently and refreshes signing, permissions
+and bundle resources for each audit. The incoming build gets a fresh risk assessment. Cache settings are described in
+[the privacy guide](docs/PRIVACY.md#local-upgrade-cache).
+
 ### Investigate a hostname change
 
 The fetched upgrade preview names the executable or resource where a hostname changed. To inspect an executable, use the hostname and path from its change row. For example, a Maccy upgrade introduced a reference to `sparkle-project.org` in Sparkle’s updater.

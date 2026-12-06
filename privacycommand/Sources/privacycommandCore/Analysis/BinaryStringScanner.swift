@@ -1,4 +1,7 @@
+import CryptoKit
+import Darwin
 import Foundation
+import MachO
 
 /// Inspects a Mach-O executable (or any data blob) for telltale strings that
 /// suggest the use of privacy-sensitive frameworks, plus collects URLs,
@@ -14,6 +17,8 @@ public enum BinaryStringScanner {
         public var domains: Set<String> = []
         public var paths: Set<String> = []
         var sample = HostnameSample()
+        fileprivate var replayRuns: [UpgradeScanCache.Run]?
+        fileprivate var legacyCount: Int { foundFrameworkSymbols.count + urls.count + domains.count + paths.count }
     }
 
     static let packedGoScopeNote = "Packed Go strings without a supported in-prefix string header may be missed"
@@ -37,26 +42,64 @@ public enum BinaryStringScanner {
     }
 
     static func scan(executable url: URL, symbols: [String], maxBytes: Int,
-                     timeoutSeconds: TimeInterval?, remainingIdentityBytes: inout Int, identifyWithoutHits: Bool = false) -> Result {
+                     timeoutSeconds: TimeInterval?, remainingIdentityBytes: inout Int, identifyWithoutHits: Bool = false,
+                     upgradeCache: UpgradeScanCache? = nil, onFullDigest: ((ExecutableIdentity, String) -> Void)? = nil) -> Result {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return unreadable() }
         defer { try? handle.close() }
         do {
-            let identity = remainingIdentityBytes > 0 ? ExecutableIdentity(handle) : nil
+            let identity = remainingIdentityBytes > 0 || upgradeCache != nil ? ExecutableIdentity(handle) : nil
             let size = try handle.seekToEnd()
             try handle.seek(toOffset: 0)
             let data = maxBytes > 0 ? try handle.read(upToCount: maxBytes) ?? Data() : Data()
             let fileSize = Int(clamping: size)
-            var result = scan(data: data, symbols: symbols, truncatedEnd: data.count < fileSize,
-                              expired: expiration(after: timeoutSeconds),
-                              slices: MachOInspector.evidenceSlices(in: data, fileSize: fileSize))
-            result.sample.finish(data: data, fileSize: fileSize, identifyWithoutHits: identifyWithoutHits)
+            let slices = MachOInspector.evidenceSlices(in: data, fileSize: fileSize)
             let tailLength = fileSize - data.count
-            if result.sample.sha256 != nil, let identity, identity.size == fileSize,
-               tailLength > 0, tailLength <= remainingIdentityBytes {
+            let eligible = upgradeCache != nil && timeoutSeconds == nil && tailLength >= 0 &&
+                tailLength <= remainingIdentityBytes && identity?.size == fileSize &&
+                identity == ExecutableIdentity(handle) && identity?.stillNames(url.resolvingSymlinksInPath()) == true
+            let prefixDigest = eligible ? UpgradeScanCache.digest(data) : nil
+            // Prefix and file length select a candidate. Only the whole-file digest authorizes replay.
+            let key = prefixDigest.flatMap { upgradeCache?.key(digest: $0, size: fileSize, limit: maxBytes, symbols: symbols) }
+            let candidate = key.flatMap { upgradeCache?.load($0) }
+            var tailAttempted = false
+            var fullDigest = tailLength == 0 ? prefixDigest : nil
+            func identifyTail() {
+                guard !tailAttempted, tailLength > 0, tailLength <= remainingIdentityBytes,
+                      let identity, identity.size == fileSize else { return }
+                tailAttempted = true
                 remainingIdentityBytes -= tailLength
-                if let full = try? identity.digest(on: handle, prefix: data), identity.stillNames(url) {
-                    result.sample.fullSHA256 = full
+                if let digest = try? identity.digest(on: handle, prefix: data), identity.stillNames(url) {
+                    fullDigest = digest
                 }
+            }
+            if let candidate, identifyWithoutHits || !candidate.hits.isEmpty {
+                identifyTail()
+            }
+            var result: Result
+            if let candidate, candidate.fullDigest == fullDigest, let restored = replay(candidate, data: data, symbols: symbols) {
+                result = restored
+                result.sample.binarySlices = slices
+                result.sample.slices = slices.map(\.slice)
+                upgradeCache?.onHit?(url)
+            } else {
+                result = scan(data: data, symbols: symbols, truncatedEnd: data.count < fileSize,
+                              expired: expiration(after: timeoutSeconds), slices: slices, captureRuns: key != nil)
+            }
+            result.sample.finish(data: data, fileSize: fileSize, identifyWithoutHits: identifyWithoutHits, digest: prefixDigest)
+            if result.sample.sha256 != nil, tailLength > 0 {
+                identifyTail()
+                result.sample.fullSHA256 = fullDigest
+            }
+            if let key, let fullDigest, let runs = result.replayRuns {
+                upgradeCache?.save(key, fullDigest: fullDigest, sample: result.sample, runs: runs)
+            }
+            result.replayRuns = nil
+            // Bind the digest to the opened file. Only a complete, unchanged
+            // file qualifies; the consumer rechecks the path before reuse.
+            if let onFullDigest, let identity, identity == ExecutableIdentity(handle),
+               identity.size == fileSize,
+               let digest = data.count == fileSize ? result.sample.sha256 : result.sample.fullSHA256 {
+                onFullDigest(identity, digest)
             }
             return result
         } catch { return unreadable() }
@@ -91,11 +134,13 @@ public enum BinaryStringScanner {
     }
 
     static func scan(data bytes: Data, symbols: [String] = defaultPrivacySymbols,
-                     truncatedEnd: Bool = false, expired: (() -> Bool)?, slices: [MachOInspector.EvidenceSlice] = []) -> Result {
+                     truncatedEnd: Bool = false, expired: (() -> Bool)?, slices: [MachOInspector.EvidenceSlice] = [],
+                     captureRuns: Bool = false) -> Result {
         var result = Result()
+        if captureRuns { result.replayRuns = [] }
         result.sample.binarySlices = slices
         result.sample.slices = slices.map(\.slice)
-        let symbolSet = Set(symbols)
+        let symbolMatcher = SymbolMatcher(symbols)
 
         bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             let data = raw.bindMemory(to: UInt8.self)
@@ -133,10 +178,10 @@ public enum BinaryStringScanner {
                 if pendingUTF8 != nil, position == utf8End { finishUTF8() }
                 if let literal = packed, position == literal.lowerBound {
                     if position - start >= 4 {
-                        ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolSet,
+                        ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolMatcher,
                                into: &result, encoding: "ASCII", offset: start, collectEvidence: start >= utf8End)
                     }
-                    ingest(String(decoding: data[literal], as: UTF8.self), symbols: symbolSet,
+                    ingest(String(decoding: data[literal], as: UTF8.self), symbols: symbolMatcher,
                            into: &result, encoding: "ASCII", offset: position, boundedURL: true)
                     position = literal.upperBound
                     start = position
@@ -175,7 +220,7 @@ public enum BinaryStringScanner {
                         }
                     }
                     if position - start >= 4 {
-                        ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolSet,
+                        ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolMatcher,
                                into: &result, encoding: "ASCII", offset: start, collectEvidence: start >= utf8End,
                                boundedURL: boundedString(start, position))
                     }
@@ -185,7 +230,7 @@ public enum BinaryStringScanner {
             }
             if pendingUTF8 != nil { finishUTF8() }
             if position - start >= 4 {
-                ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolSet,
+                ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolMatcher,
                        into: &result, encoding: "ASCII", offset: start, truncatedEnd: truncatedEnd || position < data.count,
                        collectEvidence: start >= utf8End, boundedURL: boundedString(start, position))
             }
@@ -226,7 +271,7 @@ public enum BinaryStringScanner {
                                 wideEnd = end
                             }
                         }
-                        ingest(ascii, symbols: symbolSet, into: &result, encoding: "UTF-16LE", offset: begin,
+                        ingest(ascii, symbols: symbolMatcher, into: &result, encoding: "UTF-16LE", offset: begin,
                                collectEvidence: begin >= wideEnd, boundedURL: boundedString(begin, position, stride: 2))
                     }
                     wide.removeAll(keepingCapacity: true)
@@ -235,7 +280,7 @@ public enum BinaryStringScanner {
             }
             if pendingWide != nil { finishWide() }
             if wide.count >= 4 {
-                ingest(String(decoding: wide, as: UTF8.self), symbols: symbolSet, into: &result,
+                ingest(String(decoding: wide, as: UTF8.self), symbols: symbolMatcher, into: &result,
                        encoding: "UTF-16LE", offset: position - 2 * wide.count,
                        truncatedEnd: truncatedEnd || position < data.count,
                        collectEvidence: position - 2 * wide.count >= wideEnd,
@@ -380,6 +425,7 @@ public enum BinaryStringScanner {
                             timeoutSecondsPerFile: TimeInterval? = nil,
                             maxFiles: Int = 600,
                             maxTotalBytes: Int = 512 * 1024 * 1024,
+                            upgradeCache: UpgradeScanCache? = nil,
                             onFile: ((URL, Result) -> Void)? = nil) -> Result {
         var merged = Result()
         var remainingIdentityBytes = onFile == nil ? 0 : embeddedIdentityTailBudget
@@ -387,7 +433,8 @@ public enum BinaryStringScanner {
         for url in urls.prefix(max(0, maxFiles)) {
             let fileBudget = min(max(0, maxBytesPerFile), remainingScanBytes)
             var r = scan(executable: url, symbols: symbols, maxBytes: fileBudget,
-                         timeoutSeconds: timeoutSecondsPerFile, remainingIdentityBytes: &remainingIdentityBytes)
+                         timeoutSeconds: timeoutSecondsPerFile, remainingIdentityBytes: &remainingIdentityBytes,
+                         upgradeCache: upgradeCache)
             if fileBudget < maxBytesPerFile, r.sample.bytesRead < (r.sample.size ?? 0) {
                 r.sample.limits.insert("Embedded executable byte budget")
             }
@@ -423,17 +470,56 @@ public enum BinaryStringScanner {
         return false
     }
 
-    private static func ingest(_ s: String, symbols: Set<String>, into r: inout Result, depth: Int = 0,
+    private struct SymbolMatcher {
+        let symbols: Set<String>
+        let byFirstByte: [UInt8: [(name: String, bytes: [UInt8])]]
+        let allASCII: Bool
+
+        init(_ names: [String]) {
+            symbols = Set(names.filter { !$0.isEmpty })
+            allASCII = symbols.allSatisfy { $0.utf8.allSatisfy { $0 < 128 } }
+            byFirstByte = Dictionary(grouping: symbols.map { (name: $0, bytes: Array($0.utf8)) },
+                                     by: { $0.bytes[0] })
+        }
+
+        private func isIdentifierByte(_ byte: UInt8) -> Bool {
+            (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte)
+        }
+
+        func collect(in text: String, into hits: inout Set<String>) {
+            guard !symbols.isEmpty else { return }
+            // Non-ASCII strings retain Foundation's canonical matching and
+            // Character-based boundaries. Binary string runs are usually ASCII.
+            if allASCII, text.utf8.withContiguousStorageIfAvailable({ bytes in
+                // A CR/LF pair is a single Swift Character.
+                guard bytes.allSatisfy({ $0 < 128 && $0 != 13 }) else { return false }
+                for index in bytes.indices where index == 0 || !isIdentifierByte(bytes[index - 1]) {
+                    guard let candidates = byFirstByte[bytes[index]] else { continue }
+                    for candidate in candidates {
+                        let end = index + candidate.bytes.count
+                        guard end <= bytes.count, end == bytes.count || !isIdentifierByte(bytes[end]),
+                              bytes[index..<end].elementsEqual(candidate.bytes) else { continue }
+                        hits.insert(candidate.name)
+                    }
+                }
+                return true
+            }) == true { return }
+            for symbol in symbols where BinaryStringScanner.containsToken(text, symbol) {
+                hits.insert(symbol)
+            }
+        }
+    }
+
+    private static func ingest(_ s: String, symbols: SymbolMatcher, into r: inout Result, depth: Int = 0,
                                encoding: String, offset: Int? = nil, truncatedEnd: Bool = false,
                                collectEvidence: Bool = true, boundedURL: Bool = false) {
         if collectEvidence {
             r.sample.collect(s, encoding: encoding, offset: offset, stride: encoding == "UTF-16LE" ? 2 : 1,
                              wholeBareLiteral: true, truncatedEnd: truncatedEnd, boundedURL: boundedURL)
         }
+        let before = r.replayRuns != nil && depth == 0 ? r.legacyCount : nil
         // Symbol hits.
-        for sym in symbols where Self.containsToken(s, sym) {
-            r.foundFrameworkSymbols.insert(sym)
-        }
+        symbols.collect(in: s, into: &r.foundFrameworkSymbols)
         // URLs (very simple: starts with http(s):// or file:// up to whitespace)
         if s.contains("http"), let m = s.range(of: #"https?://[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+"#, options: .regularExpression) {
             r.urls.insert(String(s[m]))
@@ -453,25 +539,98 @@ public enum BinaryStringScanner {
         // Lightly-obfuscated endpoints: decode an embedded base64/hex blob one
         // level deep and re-ingest if it's mostly-printable ASCII.
         if depth == 0 { decodeBlobs(in: s, symbols: symbols, into: &r, truncatedEnd: truncatedEnd) }
+        // Record the source run for any new legacy value, including a decoded blob.
+        // Replaying those runs recreates URLs, paths and symbols without storing their text.
+        if let before, before != r.legacyCount, let offset {
+            if (r.replayRuns?.count ?? 0) < UpgradeScanCache.maxRuns {
+                r.replayRuns?.append(.init(offset: offset, length: s.utf8.count, wide: encoding == "UTF-16LE"))
+            } else {
+                r.replayRuns = nil
+            }
+        }
+    }
+
+    // ICU returns the first qualifying run even if decoding it later fails.
+    // Hex consumes pairs and base64 accepts at most two trailing padding bytes.
+    static func encodedBlobRanges(in text: String) -> (base64: Range<String.Index>?, hex: Range<String.Index>?) {
+        if let ranges = text.utf8.withContiguousStorageIfAvailable({ bytes -> (Range<Int>?, Range<Int>?)? in
+            guard bytes.allSatisfy({ $0 < 128 }) else { return nil }
+            var base64: Range<Int>?, hex: Range<Int>?
+            var base64Length = 0, hexLength = 0
+            // A sentinel ends a qualifying run at EOF just like a delimiter.
+            for index in 0...bytes.count {
+                let byte = index < bytes.count ? bytes[index] : 0
+                let digit = (48...57).contains(byte)
+                if base64 == nil {
+                    if digit || (65...90).contains(byte) || (97...122).contains(byte) || byte == 43 || byte == 47 {
+                        base64Length += 1
+                    } else {
+                        if base64Length >= 24 {
+                            var end = index
+                            while end < bytes.count, end - index < 2, bytes[end] == 61 { end += 1 }
+                            base64 = (index - base64Length)..<end
+                        }
+                        base64Length = 0
+                    }
+                }
+                if hex == nil {
+                    if digit || (65...70).contains(byte) || (97...102).contains(byte) {
+                        hexLength += 1
+                    } else {
+                        if hexLength >= 40 { hex = (index - hexLength)..<(index - hexLength % 2) }
+                        hexLength = 0
+                    }
+                }
+                if base64 != nil && hex != nil { break }
+            }
+            return (base64, hex)
+        }) ?? nil {
+            func indices(_ range: Range<Int>) -> Range<String.Index> {
+                text.utf8.index(text.startIndex, offsetBy: range.lowerBound)..<text.utf8.index(text.startIndex, offsetBy: range.upperBound)
+            }
+            return (ranges.0.map(indices), ranges.1.map(indices))
+        }
+        // Foundation adjusts regex ranges that cut a Unicode grapheme cluster.
+        return (text.range(of: #"[A-Za-z0-9+/]{24,}={0,2}"#, options: .regularExpression),
+                text.range(of: #"(?:[0-9a-fA-F]{2}){20,}"#, options: .regularExpression))
     }
 
     /// Decode a base64 or hex run embedded in `s`; if it decodes to
     /// overwhelmingly printable ASCII, re-ingest it (depth 1 -- recursion-
     /// guarded so a decoded blob can't trigger another decode pass).
-    private static func decodeBlobs(in s: String, symbols: Set<String>, into r: inout Result, truncatedEnd: Bool) {
+    private static func decodeBlobs(in s: String, symbols: SymbolMatcher, into r: inout Result, truncatedEnd: Bool) {
         guard s.utf8.count >= 24 else { return }
-        if let m = s.range(of: #"[A-Za-z0-9+/]{24,}={0,2}"#, options: .regularExpression),
+        let ranges = encodedBlobRanges(in: s)
+        if let m = ranges.base64,
            let data = Data(base64Encoded: String(s[m])),
            let decoded = printableASCII(data) {
             ingest(decoded, symbols: symbols, into: &r, depth: 1, encoding: "Decoded base64",
                    collectEvidence: !truncatedEnd || m.upperBound < s.endIndex)
         }
-        if let m = s.range(of: #"(?:[0-9a-fA-F]{2}){20,}"#, options: .regularExpression),
+        if let m = ranges.hex,
            let data = hexDecode(String(s[m])),
            let decoded = printableASCII(data) {
             ingest(decoded, symbols: symbols, into: &r, depth: 1, encoding: "Decoded hex",
                    collectEvidence: !truncatedEnd || m.upperBound < s.endIndex)
         }
+    }
+
+    private static func replay(_ facts: UpgradeScanCache.Facts, data: Data, symbols: [String]) -> Result? {
+        guard facts.runs.count <= UpgradeScanCache.maxRuns else { return nil }
+        let matcher = SymbolMatcher(symbols)
+        var result = Result()
+        for run in facts.runs {
+            let stride = run.wide ? 2 : 1
+            guard run.offset >= 0, run.offset <= data.count, run.length > 0,
+                  run.length <= (data.count - run.offset) / stride else { return nil }
+            let bytes = data[run.offset..<(run.offset + run.length * stride)]
+            guard let text = String(data: bytes, encoding: run.wide ? .utf16LittleEndian : .ascii) else { return nil }
+            ingest(text, symbols: matcher, into: &result, encoding: run.wide ? "UTF-16LE" : "ASCII", collectEvidence: false)
+        }
+        result.sample.hits = facts.hits
+        result.sample.coverage = facts.coverage
+        result.sample.limits = facts.limits
+        return result
     }
 
     /// Bytes as a String only when they're overwhelmingly printable ASCII /
@@ -557,4 +716,136 @@ public enum BinaryStringScanner {
         // Endpoint Security (target itself is an ES client?)
         "es_new_client"
     ]
+}
+
+/// Private cache for the upgrade CLI's deterministic string scan of digest-verified executables.
+/// Signing, policy, resources, component names, provenance and file identities stay live.
+/// One slot per first digest byte bounds retained entries to 256 and their total to 128 MiB.
+public final class UpgradeScanCache {
+    fileprivate static let maxRuns = 8192
+    private static let maxEntry = 512 * 1024
+    private let directoryHandle: FileHandle
+    private let revision: String
+    private let allowRead: Bool
+    fileprivate let onHit: ((URL) -> Void)?
+
+    fileprivate struct Run: Codable, Hashable, Sendable {
+        let offset: Int
+        let length: Int
+        let wide: Bool
+    }
+
+    fileprivate struct Facts: Codable {
+        let key: String
+        let fullDigest: String
+        let hits: [String: HostnameEvidence.Match]
+        let coverage: [HostnameEvidence.Coverage]
+        let limits: Set<String>
+        let runs: [Run]
+    }
+
+    public static func forCLI(allowRead: Bool, onHit: ((URL) -> Void)? = nil) -> UpgradeScanCache? {
+        let directory: URL
+        if let override = ProcessInfo.processInfo.environment["PRIVACYCOMMAND_UPGRADE_CACHE_DIR"] {
+            guard override.hasPrefix("/") else { return nil }
+            directory = URL(fileURLWithPath: override, isDirectory: true)
+        } else {
+            guard let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+            directory = base.appendingPathComponent("privacycommand/upgrade-audit", isDirectory: true)
+        }
+        guard let build = analyzerBuild else { return nil }
+        return UpgradeScanCache(directory: directory, revision: build, allowRead: allowRead, onHit: onHit)
+    }
+
+    // The CLI statically links Core. Its loaded Mach-O UUID changes with the build,
+    // including development builds without a marketing version.
+    private static let analyzerBuild: String? = {
+        guard let header = _dyld_get_image_header(0), header.pointee.magic == MH_MAGIC_64 else { return nil }
+        var address = UnsafeRawPointer(header).advanced(by: MemoryLayout<mach_header_64>.size)
+        for _ in 0..<header.pointee.ncmds {
+            let command = address.load(as: load_command.self)
+            if command.cmd == LC_UUID {
+                let uuid = UUID(uuid: address.load(as: uuid_command.self).uuid)
+                return "\(uuid)-\(ProcessInfo.processInfo.operatingSystemVersionString)-\(HostnameEvidence.currentScannerRevision)"
+            }
+            address = address.advanced(by: Int(command.cmdsize))
+        }
+        return nil
+    }()
+
+    init?(directory: URL, revision: String, allowRead: Bool = true, onHit: ((URL) -> Void)? = nil) {
+        let parent = directory.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let parentFD = open(parent.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard parentFD >= 0 else { return nil }
+        defer { close(parentFD) }
+        // FileManager applies custom attributes after creating the directory. Other
+        // workers can observe the default mode in between. Publish it private at mkdir.
+        let name = directory.lastPathComponent
+        guard mkdirat(parentFD, name, 0o700) == 0 || errno == EEXIST else { return nil }
+        let fd = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(),
+              info.st_mode & S_IFMT == S_IFDIR, info.st_mode & 0o777 == 0o700 else { return nil }
+        self.directoryHandle = handle
+        self.revision = revision
+        self.allowRead = allowRead
+        self.onHit = onHit
+    }
+
+    fileprivate static func digest(_ bytes: Data) -> String {
+        SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    fileprivate func key(digest: String, size: Int, limit: Int, symbols: [String]) -> String? {
+        let parts = ["upgrade-string-scan-v2", revision, digest, String(size), String(limit)] + Set(symbols).sorted()
+        return (try? JSONEncoder().encode(parts)).map(Self.digest)
+    }
+
+    private func slot(_ key: String) -> String {
+        "privacycommand-upgrade-" + key.prefix(2) + ".scan"
+    }
+
+    fileprivate func load(_ key: String) -> Facts? {
+        guard allowRead else { return nil }
+        let fd = openat(directoryHandle.fileDescriptor, slot(key), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+              info.st_mode & 0o777 == 0o600, (33...Self.maxEntry).contains(Int(info.st_size)),
+              let data = try? handle.read(upToCount: Int(info.st_size)), data.count == info.st_size else { return nil }
+        let payload = data.dropFirst(32)
+        guard data.prefix(32).elementsEqual(SHA256.hash(data: payload)),
+              let facts = try? JSONDecoder().decode(Facts.self, from: payload), facts.key == key else { return nil }
+        return facts
+    }
+
+    fileprivate func save(_ key: String, fullDigest: String, sample: HostnameSample, runs: [Run]) {
+        // A structured field name may itself contain arbitrary private text.
+        guard !sample.hits.values.contains(where: { $0.plistKey != nil }) else { return }
+        let facts = Facts(key: key, fullDigest: fullDigest, hits: sample.hits, coverage: sample.coverage, limits: sample.limits, runs: runs)
+        guard let payload = try? JSONEncoder().encode(facts), payload.count <= Self.maxEntry - 32 else { return }
+        let target = slot(key)
+        // One staging name bounds temporary storage, even after process death.
+        // flock on the directory serializes the brief publish step across CLI processes.
+        let dirFD = openat(directoryHandle.fileDescriptor, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else { return }
+        defer { close(dirFD) }
+        guard flock(dirFD, LOCK_EX) == 0 else { return }
+        let temporary = ".privacycommand-upgrade-pending"
+        unlinkat(dirFD, temporary, 0)
+        let fd = openat(dirFD, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { unlinkat(dirFD, temporary, 0) }
+        do {
+            try handle.write(contentsOf: Data(SHA256.hash(data: payload)))
+            try handle.write(contentsOf: payload)
+            try handle.close()
+            _ = renameat(dirFD, temporary, dirFD, target)
+        } catch { return }
+    }
 }

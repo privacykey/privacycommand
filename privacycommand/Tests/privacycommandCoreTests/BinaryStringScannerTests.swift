@@ -7,6 +7,196 @@ import XCTest
 
 final class BinaryStringScannerTests: XCTestCase {
 
+    func testSymbolMatcherChecksBothBoundariesAndCustomPunctuation() {
+        let symbols = ["AVCaptureDevice", "es_new_client", "com.apple.systemevents", ".watch", "watch", ""]
+        let matches = "_OBJC_CLASS_$_AVCaptureDevice _es_new_client com.apple.systemevents (.watch)"
+        let collisions = "xAVCaptureDevice AVCaptureDevice2 es_new_clients xcom.apple.systemevents a.watchdog"
+        XCTAssertEqual(BinaryStringScanner.scan(data: Data(matches.utf8), symbols: symbols).foundFrameworkSymbols,
+                       Set(symbols.filter { !$0.isEmpty }))
+        XCTAssertEqual(BinaryStringScanner.scan(data: Data(collisions.utf8), symbols: symbols).foundFrameworkSymbols, [])
+    }
+
+    func testDecodedUnicodeSymbolUsesCanonicalMatchingAndCharacterBoundaries() {
+        let hit = "payload:cafe\u{301}!"
+        let miss = "payload:écafe\u{301}!"
+        for (text, expected) in [(hit, Set(["café"])), (miss, Set<String>())] {
+            let blob = Data(("padding padding padding " + text).utf8).base64EncodedString()
+            XCTAssertEqual(BinaryStringScanner.scan(data: Data(blob.utf8), symbols: ["café"]).foundFrameworkSymbols,
+                           expected)
+        }
+    }
+
+    func testDecodedBlobEvidenceAtTruncatedEnd() {
+        let source = Data("https://encoded.example.org/path".utf8)
+        let base64 = source.base64EncodedString()
+        let hex = source.map { String(format: "%02x", $0) }.joined()
+        func scan(_ text: String) -> Bool {
+            BinaryStringScanner.scan(data: Data(text.utf8), truncatedEnd: true, expired: nil)
+                .sample.hits["encoded.example.org"] != nil
+        }
+        XCTAssertFalse(scan(base64))
+        XCTAssertTrue(scan(base64 + "!"))
+        XCTAssertFalse(scan(hex))
+        XCTAssertTrue(scan(hex + "f")) // The odd nibble lies outside the decoded match.
+        XCTAssertFalse(scan(String(repeating: "+", count: 25) + "!" + base64 + "!"))
+    }
+
+    func testEncodedBlobRangesMatchFoundationAtBoundaries() {
+        let base64 = String(repeating: "+", count: 24)
+        let hex = String(repeating: "aF", count: 20)
+        for text in [String(base64.dropLast()), base64, base64 + "===", base64 + "!=!" + hex,
+                     String(hex.dropLast()), hex, hex + "a", hex + "ab", hex + "=!" + hex,
+                     "é" + base64 + "==", base64 + "\u{301}", base64 + "==\u{301}",
+                     base64 + "\r\n" + hex, hex + "a" + "\u{301}"] {
+            let ranges = BinaryStringScanner.encodedBlobRanges(in: text)
+            XCTAssertEqual(ranges.base64, text.range(of: #"[A-Za-z0-9+/]{24,}={0,2}"#, options: .regularExpression))
+            XCTAssertEqual(ranges.hex, text.range(of: #"(?:[0-9a-fA-F]{2}){20,}"#, options: .regularExpression))
+        }
+    }
+
+    func testUpgradeCacheConcurrentFirstOpenAndDirectoryPermissions() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        for round in 0..<12 {
+            let directory = root.appendingPathComponent("cache-\(round)")
+            let ready = DispatchGroup(), done = DispatchGroup(), start = DispatchSemaphore(value: 0)
+            for _ in 0..<4 {
+                ready.enter()
+                done.enter()
+                Thread.detachNewThread {
+                    ready.leave()
+                    start.wait()
+                    XCTAssertNotNil(UpgradeScanCache(directory: directory, revision: "race"))
+                    done.leave()
+                }
+            }
+            ready.wait()
+            for _ in 0..<4 { start.signal() }
+            done.wait()
+            XCTAssertEqual((try fm.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+        }
+
+        let publicDirectory = root.appendingPathComponent("public")
+        try fm.createDirectory(at: publicDirectory, withIntermediateDirectories: false)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: publicDirectory.path)
+        XCTAssertNil(UpgradeScanCache(directory: publicDirectory, revision: "race"))
+        XCTAssertEqual((try fm.attributesOfItem(atPath: publicDirectory.path)[.posixPermissions] as? NSNumber)?.intValue, 0o755)
+        let alias = root.appendingPathComponent("alias")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: root.appendingPathComponent("cache-0"))
+        XCTAssertNil(UpgradeScanCache(directory: alias, revision: "race"))
+    }
+
+    func testUpgradeCacheReplaysPrivateFindingsFromVerifiedBytesAcrossInstallPaths() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let directory = root.appendingPathComponent("cache")
+        let incoming = root.appendingPathComponent("incoming")
+        let installed = root.appendingPathComponent("installed")
+        let alias = root.appendingPathComponent("link")
+        let changed = root.appendingPathComponent("different")
+        let privateURL = "https://private.example.org/path?token=sensitive-value"
+        let encoded = Data("https://encoded.example.org/encoded-secret".utf8).base64EncodedString()
+        var bytes = Data(("\0" + privateURL + "\0" + encoded + "\0AVCaptureDevice\0\0").utf8)
+        let wide = "/Users/fixture/private-file"
+        bytes.append(contentsOf: wide.utf8.flatMap { [$0, 0] })
+        bytes.append(contentsOf: [0, 0])
+        try bytes.write(to: incoming)
+        try fm.copyItem(at: incoming, to: installed)
+        try fm.createSymbolicLink(at: alias, withDestinationURL: installed)
+        var observed: [URL] = []
+        func store(_ revision: String = "v1") throws -> UpgradeScanCache {
+            try XCTUnwrap(UpgradeScanCache(directory: directory, revision: revision) { observed.append($0) })
+        }
+        func scan(_ url: URL, with cache: UpgradeScanCache?, symbols: [String] = ["AVCaptureDevice"],
+                  limit: Int = 4096, timeout: TimeInterval? = nil) -> BinaryStringScanner.Result {
+            var budget = ExecutableIdentity.maxFileSize
+            return BinaryStringScanner.scan(executable: url, symbols: symbols, maxBytes: limit, timeoutSeconds: timeout,
+                                            remainingIdentityBytes: &budget, identifyWithoutHits: true, upgradeCache: cache)
+        }
+
+        let fresh = scan(incoming, with: nil)
+        XCTAssertTrue(fresh.urls.contains(privateURL))
+        XCTAssertTrue(fresh.urls.contains("https://encoded.example.org/encoded-secret"))
+        XCTAssertTrue(fresh.paths.contains(wide))
+        XCTAssertEqual(scan(incoming, with: try store()), fresh)
+        XCTAssertTrue(observed.isEmpty)
+        XCTAssertEqual(scan(installed, with: try store()), fresh)
+        XCTAssertEqual(scan(alias, with: try store()), fresh)
+        XCTAssertEqual(observed, [installed, alias])
+        let entry = try XCTUnwrap(fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).first)
+        let stored = try Data(contentsOf: entry)
+        for privateValue in ["sensitive-value", "encoded-secret", encoded, wide, "AVCaptureDevice"] {
+            XCTAssertNil(stored.range(of: Data(privateValue.utf8)))
+        }
+        XCTAssertEqual((try fm.attributesOfItem(atPath: entry.path)[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        XCTAssertEqual((try fm.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+
+        observed.removeAll()
+        var corrupt = stored
+        corrupt[0] ^= 1
+        try corrupt.write(to: entry)
+        XCTAssertEqual(scan(installed, with: try store()), fresh)
+        XCTAssertTrue(observed.isEmpty)
+        XCTAssertEqual(scan(installed, with: try store("v2")), fresh)
+        XCTAssertEqual(scan(installed, with: try store(), symbols: []), scan(installed, with: nil, symbols: []))
+        XCTAssertEqual(scan(installed, with: try store(), limit: 12), scan(installed, with: nil, limit: 12))
+        XCTAssertEqual(scan(installed, with: try store(), timeout: 10), fresh)
+        XCTAssertTrue(observed.isEmpty)
+        var replacement = bytes
+        replacement[1] = 65  // same size, different content
+        try replacement.write(to: changed)
+        try fm.removeItem(at: alias)
+        try fm.createSymbolicLink(at: alias, withDestinationURL: changed)
+        XCTAssertEqual(scan(alias, with: try store()), scan(changed, with: nil))
+        XCTAssertTrue(observed.isEmpty)
+    }
+
+    func testUpgradeCachePrefixNeedsFullDigestAndChargesTailOnce() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let a = root.appendingPathComponent("a"), b = root.appendingPathComponent("b")
+        var hits = [URL]()
+        let cache = try XCTUnwrap(UpgradeScanCache(directory: root.appendingPathComponent("cache"), revision: "test") {
+            hits.append($0)
+        })
+        // 'lost' ends at the extraction boundary so the truncated-URL rules apply.
+        let prefix = Data("https://one.example.org/ok\0https://lost.example.org".utf8)
+        try (prefix + Data("aaa".utf8)).write(to: a)
+        try (prefix + Data("bbb".utf8)).write(to: b)
+        func scan(_ file: URL, budget: inout Int, cache: UpgradeScanCache?) -> BinaryStringScanner.Result {
+            BinaryStringScanner.scan(executable: file, symbols: [], maxBytes: prefix.count, timeoutSeconds: nil,
+                                     remainingIdentityBytes: &budget, upgradeCache: cache)
+        }
+        var firstBudget = 3, secondBudget = 3
+        let expectedA = scan(a, budget: &firstBudget, cache: nil)
+        let expectedB = scan(b, budget: &secondBudget, cache: nil)
+        XCTAssertNotNil(expectedA.sample.fullSHA256)
+        XCTAssertNotEqual(expectedA.sample.fullSHA256, expectedB.sample.fullSHA256)
+        XCTAssertEqual(expectedA.sample.sha256, expectedB.sample.sha256)
+        var budget = 9
+        XCTAssertEqual(scan(a, budget: &budget, cache: cache), expectedA)
+        XCTAssertEqual(scan(a, budget: &budget, cache: cache), expectedA)
+        XCTAssertEqual(scan(b, budget: &budget, cache: cache), expectedB)
+        XCTAssertEqual(hits, [a])
+        XCTAssertEqual(budget, 0)
+        var short = 2, referenceShort = 2
+        XCTAssertEqual(scan(b, budget: &short, cache: cache), scan(b, budget: &referenceShort, cache: nil))
+        XCTAssertEqual(short, 2)
+        XCTAssertEqual(hits, [a])
+        var plenty = 10
+        XCTAssertEqual(scan(b, budget: &plenty, cache: cache), expectedB)
+        XCTAssertEqual(hits, [a, b])
+        XCTAssertEqual(plenty, 7)
+        try Data(repeating: 0, count: prefix.count + 3).write(to: b)
+        _ = scan(b, budget: &plenty, cache: cache)
+        XCTAssertEqual(plenty, 7) // an embedded executable with no hostname needs no tail identity
+    }
+
     func testFindsURLsAndDomainsInData() throws {
         let payload = """
         00 some preamble

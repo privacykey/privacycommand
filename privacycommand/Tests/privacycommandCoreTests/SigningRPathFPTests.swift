@@ -55,6 +55,52 @@ final class SigningRPathFPTests: XCTestCase {
         XCTAssertEqual(NotarizationDeepDive.staplerVerdict(combined: "some other error", exitCode: 1), .failed)
     }
 
+    func testGatekeeperConsumersKeepTheirSeparateInterpretations() {
+        let result = ProcessRunner.SyncResult(exitCode: 3, stdout: "source=Developer ID", stderr: "rejected")
+        XCTAssertEqual(CodesignWrapper.notarization(from: result), .developerIDOnly)
+        let deep = NotarizationDeepDive.spctlOutput(from: result)
+        XCTAssertEqual(deep.verdict, .failed)
+        XCTAssertEqual(deep.rawText, "source=Developer ID\nrejected")
+
+        let failure = ProcessRunner.SyncResult(exitCode: -1, stdout: "", stderr: "unavailable")
+        XCTAssertEqual(CodesignWrapper.notarization(from: failure), .unknown("spctl exit=-1 stderr=unavailable"))
+        XCTAssertEqual(NotarizationDeepDive.spctlOutput(from: failure).verdict, .unknown)
+    }
+
+    func testOnlyAnInconclusiveAssessmentNeedsASecondAttempt() {
+        var calls = 0
+        func assess() -> ProcessRunner.SyncResult {
+            calls += 1
+            return .init(exitCode: 0, stdout: "accepted", stderr: "")
+        }
+        let rejected = ProcessRunner.SyncResult(exitCode: 1, stdout: "", stderr: "rejected")
+        XCTAssertEqual(NotarizationDeepDive.deepAssessment(reusing: rejected, assess: assess).verdict, .failed)
+        XCTAssertEqual(calls, 0)
+        let interrupted = ProcessRunner.SyncResult(exitCode: 15, stdout: "", stderr: "")
+        XCTAssertEqual(NotarizationDeepDive.deepAssessment(reusing: interrupted, assess: assess).verdict, .ok)
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testMainDigestReuseRequiresCompleteUnchangedFile() throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        try Data("first binary".utf8).write(to: path)
+        var budget = 1
+        var cached: (ExecutableIdentity, String)?
+        func scan() {
+            _ = BinaryStringScanner.scan(executable: path, symbols: [], maxBytes: 3, timeoutSeconds: nil,
+                remainingIdentityBytes: &budget, identifyWithoutHits: true, onFullDigest: { cached = ($0, $1) })
+        }
+        scan()
+        XCTAssertNil(cached)
+        budget = 100
+        scan()
+        XCTAssertEqual(try XCTUnwrap(cached).1, try ProvenanceReader.sha256(of: path))
+        try Data("other binary".utf8).write(to: path, options: .atomic)
+        XCTAssertEqual(NotarizationDeepDive.executableSHA256(at: path, scannedDigest: cached),
+                       try ProvenanceReader.sha256(of: path))
+    }
+
     // MARK: - Ad-hoc component verdict
 
     private func entry(_ name: String, role: BundleSigningAudit.Entry.Role, adhoc: Bool, team: String?) -> BundleSigningAudit.Entry {

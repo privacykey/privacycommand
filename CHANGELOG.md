@@ -2,6 +2,9 @@
 
 ## 0.3.0
 
+- Audits resume as soon as macOS signing tools finish. This reduces the wait for apps with many embedded frameworks or helpers.
+- Upgrade audits scan binary strings faster and limit simultaneous installed-app scans to two to reduce peak memory. A cached download whose private copy matches Homebrew’s declared SHA-256 can be analyzed immediately. The next download can run during analysis. The CLI reuses verified binary scan evidence across upgrades when the installed executable or helper matches a previous build.
+
 - Fetched upgrade previews show which executable or resource gained or lost a hostname, where else it appears, and whether the change is conclusive. Summaries prioritize URL authorities and associated domains, group repeated findings, and list coverage limits such as skipped JavaScript and ASAR archives.
 - `privacycommand audit --verbose` shows hostname locations. The JSON audit includes a per-file index, and upgrade JSON adds both indexes and typed `hostnameChanges` rows. Evidence records the byte or plist key, the architecture and how the host appears. The scanner reads escaped XML and JSON, supported network URLs, and MongoDB seed lists. For HTML links in resources and executable strings, the index reads quoted and unquoted attributes, decodes character references, and records the original byte span. Credentials and URL payloads are excluded from structured hostname evidence.
 - An upgrade preview prints an `inspect` command for a verified source. The desktop lets you inspect an executable on a selected architecture or reopen a resource from a matching app or archive. The tool checks the incoming archive against Homebrew’s checksum when available and verifies source digests before inspection.

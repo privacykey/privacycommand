@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 
 /// Deeper notarization / Gatekeeper checks that complement the basic
 /// `NotarizationStatus` already captured in the `StaticReport`.
@@ -19,9 +18,16 @@ import CryptoKit
 public enum NotarizationDeepDive {
 
     public static func analyse(bundle: AppBundle) -> NotarizationDeepDiveReport {
+        analyse(bundle: bundle, assessment: nil, scannedDigest: nil)
+    }
+
+    static func analyse(bundle: AppBundle, assessment: ProcessRunner.SyncResult?,
+                        scannedDigest: (ExecutableIdentity, String)?) -> NotarizationDeepDiveReport {
         let stapler = staplerValidate(bundleURL: bundle.url)
-        let spctl   = spctlAssess(bundleURL: bundle.url)
-        let sha     = sha256OfExecutable(bundle.executableURL)
+        let spctl = deepAssessment(reusing: assessment) {
+            CodesignWrapper.assessGatekeeper(bundleURL: bundle.url)
+        }
+        let sha = executableSHA256(at: bundle.executableURL, scannedDigest: scannedDigest)
         return NotarizationDeepDiveReport(
             staplerOutput: stapler,
             spctlOutput: spctl,
@@ -57,11 +63,17 @@ public enum NotarizationDeepDive {
         return .failed
     }
 
-    private static func spctlAssess(bundleURL: URL) -> NotarizationDeepDiveReport.ToolOutput {
-        let result = ProcessRunner.runSync(
-            launchPath: "/usr/sbin/spctl",
-            arguments: ["--assess", "-vvv", bundleURL.path],
-            timeout: 15)
+    /// A timeout or an inconclusive first assessment leaves the deep check its own attempt.
+    static func deepAssessment(reusing assessment: ProcessRunner.SyncResult?,
+                               assess: () -> ProcessRunner.SyncResult) -> NotarizationDeepDiveReport.ToolOutput {
+        if let assessment {
+            let output = spctlOutput(from: assessment)
+            if output.verdict != .unknown { return output }
+        }
+        return spctlOutput(from: assess())
+    }
+
+    static func spctlOutput(from result: ProcessRunner.SyncResult) -> NotarizationDeepDiveReport.ToolOutput {
         let combined = (result.stdout + "\n" + result.stderr).lowercased()
         let verdict: NotarizationDeepDiveReport.Verdict
         if combined.contains("accepted") { verdict = .ok }
@@ -71,10 +83,9 @@ public enum NotarizationDeepDive {
         return .init(rawText: raw.isEmpty ? "(no output)" : raw, verdict: verdict)
     }
 
-    private static func sha256OfExecutable(_ url: URL) -> String? {
-        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { return nil }
-        let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
+    static func executableSHA256(at url: URL, scannedDigest: (ExecutableIdentity, String)?) -> String? {
+        if let (identity, digest) = scannedDigest, identity.stillNames(url) { return digest }
+        return try? ProvenanceReader.sha256(of: url)
     }
 }
 

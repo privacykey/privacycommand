@@ -633,7 +633,7 @@ struct HostnameSample: Hashable, Sendable {
 
     init(matchLimit: Int = 256) { self.matchLimit = matchLimit }
 
-    mutating func finish(data: Data, fileSize: Int, identifyWithoutHits: Bool = false) {
+    mutating func finish(data: Data, fileSize: Int, identifyWithoutHits: Bool = false, digest: String? = nil) {
         size = fileSize
         bytesRead = data.count
         if coverage.isEmpty {
@@ -641,7 +641,7 @@ struct HostnameSample: Hashable, Sendable {
         }
         if data.count < fileSize { limits.insert("Byte limit") }
         if identifyWithoutHits || !hits.isEmpty {
-            sha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            sha256 = digest ?? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         }
     }
 

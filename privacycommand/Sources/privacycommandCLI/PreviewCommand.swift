@@ -261,7 +261,7 @@ enum PreviewCommand {
         })
 
         // 2. Analyze the installed builds (parallel — I/O-bound on codesign/spctl).
-        var results = analyze(targets, board: board)
+        var results = analyze(targets, keepReports: fetch, board: board)
 
         // Display filter, reused for both the fetch set and rendering.
         let shouldShow: (Result) -> Bool = { r in
@@ -380,26 +380,28 @@ enum PreviewCommand {
         var upgradeStatus: UpgradeStatus?
     }
 
-    static func analyze(_ targets: [HomebrewCaskInventory.PreviewTarget], board: StatusBoard) -> [Result] {
+    static func analyze(_ targets: [HomebrewCaskInventory.PreviewTarget], keepReports: Bool, board: StatusBoard) -> [Result] {
         let total = targets.count
         board.setFooter("Analyzing installed apps — 0 of \(total) done")
         var slots = [Result?](repeating: nil, count: total)
         var done = 0
         let lock = NSLock()
-        DispatchQueue.concurrentPerform(iterations: total) { idx in
+        BoundedScanWorkers.perform(count: total, limit: 2) { idx in
             let target = targets[idx]
             let id = rowID(target)
             board.update(id) { $0.state = .working; $0.status = "reading the app" }
             let result: Result
             do {
-                let report = try StaticAnalyzer().analyze(bundleAt: target.bundleURL) { phase in
+                let analyzer = token(of: target).map { UpgradeAudit.analyzer(token: $0, side: "installed", reuseBaseline: keepReports) }
+                    ?? StaticAnalyzer()
+                let report = try analyzer.analyze(bundleAt: target.bundleURL) { phase in
                     board.update(id) { $0.status = StatusBoard.phaseText(phase) }
                 }
                 let summary = NoteworthySummary.summarize(report)
                 result = Result(target: target,
                                 installedVersion: report.bundle.bundleVersion,
                                 summary: summary,
-                                installedReport: report,
+                                installedReport: keepReports ? report : nil,
                                 error: nil)
                 board.update(id) {
                     $0.state = summary.isNoteworthy ? .noteworthy : .clean
@@ -411,8 +413,11 @@ enum PreviewCommand {
                                 error: error.localizedDescription)
                 board.update(id) { $0.state = .failed; $0.status = "couldn't analyze — " + error.localizedDescription }
             }
-            lock.lock(); slots[idx] = result; done += 1; let n = done; lock.unlock()
-            board.setFooter("Analyzing installed apps — \(n) of \(total) done")
+            lock.lock()
+            slots[idx] = result
+            done += 1
+            board.setFooter("Analyzing installed apps — \(done) of \(total) done")
+            lock.unlock()
         }
         return slots.compactMap { $0 }
     }
@@ -440,8 +445,8 @@ enum PreviewCommand {
     // MARK: - Fetch pass (download incoming cask → analyze → diff)
 
     /// For each shown brew-cask target, download the incoming artifact, analyze
-    /// it, and diff against the installed build. Sequential (downloads are large
-    /// and network-bound). Bridges the synchronous CLI to the async fetch API
+    /// it, and diff against the installed build. Only the next private archive
+    /// is prepared ahead of time; mounts and scans are serial. Bridges the CLI
     /// with a Task + semaphore so the process never exits before teardown.
     static func runFetchPass(_ results: inout [Result], shouldShow: (Result) -> Bool, board: StatusBoard) {
         struct Job: Sendable {
@@ -475,31 +480,47 @@ enum PreviewCommand {
         let semaphore = DispatchSemaphore(value: 0)
         let jobsCopy = jobs
         Task {
-            for (n, job) in jobsCopy.enumerated() {
-                board.setFooter("Fetching incoming builds — \(n + 1) of \(jobsCopy.count)")
+            typealias Preparation = Swift.Result<CaskArtifactFetcher.PreparedDownload, Error>
+            var completed = 0
+            board.setFooter("Fetching incoming builds — 1 of \(jobsCopy.count)")
+            await DownloadLookahead.run(jobsCopy, prepare: { job -> Preparation? in
                 if !board.enabled { board.log("  fetching \(job.token)…") }
+                guard job.installed != nil else { return nil }
                 board.update(job.id) { $0.state = .working; $0.status = "looking up the download" }
-                let outcome = await fetchOne(
-                    token: job.token, installed: job.installed, appName: job.appName, pkgPath: job.pkgPath, declaredSHA256: job.declaredSHA256,
-                    progress: { phase in
+                let prepared = Preparation {
+                    try CaskArtifactFetcher.prepareDownload(token: job.token, expectedSHA256: job.declaredSHA256) { phase in
                         switch phase {
                         case .downloading(let cacheFile):
                             board.update(job.id, live: { downloadStatus(cacheFile) }) {
                                 $0.state = .downloading; $0.status = "downloading"
                             }
                         case .unpacking:
-                            board.update(job.id) { $0.state = .working; $0.status = "opening the download" }
+                            board.update(job.id) { $0.state = .working; $0.status = "checking the download" }
                         }
-                    },
-                    analyzing: { step in
+                    }
+                }
+                if case .success = prepared {
+                    board.update(job.id) { $0.state = .queued; $0.status = "ready to inspect" }
+                }
+                return prepared
+            }, consume: { job, prepared in
+                completed += 1
+                board.setFooter("Inspecting incoming builds — \(completed) of \(jobsCopy.count)")
+                let outcome: FetchOutcome
+                if let installed = job.installed, let prepared {
+                    board.update(job.id) { $0.state = .working; $0.status = "opening the download" }
+                    outcome = await inspectDownload(prepared, token: job.token, installed: installed, appName: job.appName, pkgPath: job.pkgPath) { step in
                         board.update(job.id) {
                             $0.state = .working; $0.status = "analyzing the new build — " + StatusBoard.phaseText(step)
                         }
-                    })
+                    }
+                } else {
+                    outcome = .skipped("installed build couldn't be analyzed")
+                }
                 box.map[job.index] = outcome
                 let (state, status) = boardOutcome(outcome)
                 board.update(job.id) { $0.state = state; $0.status = status }
-            }
+            })
             semaphore.signal()
         }
         semaphore.wait()   // teardown is complete before we proceed to render/exit.
@@ -519,17 +540,16 @@ enum PreviewCommand {
         }
     }
 
-    static func fetchOne(token: String, installed: StaticReport?,
-                         appName: String, pkgPath: String?, declaredSHA256: String? = nil,
-                         progress: ((CaskArtifactFetcher.Phase) -> Void)? = nil,
-                         analyzing: ((String) -> Void)? = nil) async -> FetchOutcome {
-        guard let installed else { return .skipped("installed build couldn't be analyzed") }
+    private static func inspectDownload(_ prepared: Swift.Result<CaskArtifactFetcher.PreparedDownload, Error>,
+                                        token: String, installed: StaticReport, appName: String, pkgPath: String?,
+                                        analyzing: @escaping (String) -> Void) async -> FetchOutcome {
         do {
-            let incoming = try await CaskArtifactFetcher.withDownloadedApp(
-                token: token, preferredAppName: appName, pkgPath: pkgPath, expectedSHA256: declaredSHA256, progress: progress
-            ) { app, digest in
-                analyzing?("Reading the app")
-                return try StaticAnalyzer().analyze(bundleAt: app, artifactSHA256: digest) { analyzing?($0) }
+            let download = try prepared.get()
+            let incoming = try await download.withApp(preferredAppName: appName, pkgPath: pkgPath) { app, digest in
+                analyzing("Reading the app")
+                UpgradeTrace.emit("scan-start", token: token)
+                defer { UpgradeTrace.emit("scan-end", token: token) }
+                return try UpgradeAudit.analyzer(token: token, side: "incoming", reuseBaseline: false).analyze(bundleAt: app, artifactSHA256: digest) { analyzing($0) }
             }
             return .analyzed(IncomingCaskComparison.compare(installed: installed, incoming: incoming))
         } catch let e as CaskArtifactFetcher.FetchError {
@@ -1041,5 +1061,29 @@ enum PreviewCommand {
         case .high:     return 2
         case .critical: return 3
         }
+    }
+}
+
+/// Optional timing events on stderr keep the JSON report stable for scripts.
+enum UpgradeTrace {
+    private static let enabled = ProcessInfo.processInfo.environment["PRIVACYCOMMAND_UPGRADE_TRACE"] == "1"
+
+    static func emit(_ event: String, token: String, side: String? = nil) {
+        guard enabled else { return }
+        var fields: [String: Any] = ["event": event, "token": token, "timestamp": Date().timeIntervalSince1970]
+        if let side { fields["side"] = side }
+        guard let data = try? JSONSerialization.data(withJSONObject: fields) else { return }
+        var line = Data("upgrade-trace ".utf8)
+        line.append(data)
+        line.append(10)
+        try? FileHandle.standardError.write(contentsOf: line)
+    }
+}
+
+enum UpgradeAudit {
+    static func analyzer(token: String, side: String, reuseBaseline: Bool) -> StaticAnalyzer {
+        StaticAnalyzer(upgradeCache: UpgradeScanCache.forCLI(allowRead: reuseBaseline) { _ in
+            UpgradeTrace.emit("cache-hit", token: token, side: side)
+        })
     }
 }
