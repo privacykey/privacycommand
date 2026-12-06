@@ -67,6 +67,20 @@ final class SigningRPathFPTests: XCTestCase {
         XCTAssertEqual(NotarizationDeepDive.spctlOutput(from: failure).verdict, .unknown)
     }
 
+    func testOnlyAnInconclusiveAssessmentNeedsASecondAttempt() {
+        var calls = 0
+        func assess() -> ProcessRunner.SyncResult {
+            calls += 1
+            return .init(exitCode: 0, stdout: "accepted", stderr: "")
+        }
+        let rejected = ProcessRunner.SyncResult(exitCode: 1, stdout: "", stderr: "rejected")
+        XCTAssertEqual(NotarizationDeepDive.deepAssessment(reusing: rejected, assess: assess).verdict, .failed)
+        XCTAssertEqual(calls, 0)
+        let interrupted = ProcessRunner.SyncResult(exitCode: 15, stdout: "", stderr: "")
+        XCTAssertEqual(NotarizationDeepDive.deepAssessment(reusing: interrupted, assess: assess).verdict, .ok)
+        XCTAssertEqual(calls, 1)
+    }
+
     func testMainDigestReuseRequiresCompleteUnchangedFile() throws {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }

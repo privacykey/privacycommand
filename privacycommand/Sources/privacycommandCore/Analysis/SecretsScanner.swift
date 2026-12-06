@@ -97,7 +97,7 @@ public enum SecretsScanner {
             defer { current.removeAll(keepingCapacity: true) }
             guard (16...maxLength).contains(current.count) else { return }
             let candidates = candidateRules(in: current)
-            guard candidates != 0 else { return }
+            guard candidates != 0, Date() <= deadline else { return }
             let text = String(decoding: current, as: UTF8.self)
             applyRules(to: text, candidates: candidates, offset: runStart, label: label,
                        into: &findings, seen: &seen)

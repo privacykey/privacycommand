@@ -24,7 +24,9 @@ public enum NotarizationDeepDive {
     static func analyse(bundle: AppBundle, assessment: ProcessRunner.SyncResult?,
                         scannedDigest: (ExecutableIdentity, String)?) -> NotarizationDeepDiveReport {
         let stapler = staplerValidate(bundleURL: bundle.url)
-        let spctl = spctlOutput(from: assessment ?? CodesignWrapper.assessGatekeeper(bundleURL: bundle.url))
+        let spctl = deepAssessment(reusing: assessment) {
+            CodesignWrapper.assessGatekeeper(bundleURL: bundle.url)
+        }
         let sha = executableSHA256(at: bundle.executableURL, scannedDigest: scannedDigest)
         return NotarizationDeepDiveReport(
             staplerOutput: stapler,
@@ -59,6 +61,16 @@ public enum NotarizationDeepDive {
             return .noTicket
         }
         return .failed
+    }
+
+    /// A timeout or an inconclusive first assessment leaves the deep check its own attempt.
+    static func deepAssessment(reusing assessment: ProcessRunner.SyncResult?,
+                               assess: () -> ProcessRunner.SyncResult) -> NotarizationDeepDiveReport.ToolOutput {
+        if let assessment {
+            let output = spctlOutput(from: assessment)
+            if output.verdict != .unknown { return output }
+        }
+        return spctlOutput(from: assess())
     }
 
     static func spctlOutput(from result: ProcessRunner.SyncResult) -> NotarizationDeepDiveReport.ToolOutput {

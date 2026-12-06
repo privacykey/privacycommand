@@ -58,6 +58,11 @@ final class SecretsAndDomainFPTests: XCTestCase {
         XCTAssertTrue(secretKinds("-----BEGIN RSA PRIVATE KEY-----").contains(.pemPrivateKey))
     }
 
+    func testExpiredScanDoesNotReportACredential() {
+        let run = Data("-----BEGIN RSA PRIVATE KEY-----".utf8)
+        XCTAssertTrue(SecretsScanner.scan(data: run, timeoutSeconds: 0).findings.isEmpty)
+    }
+
     func testOverlongRunIsSkippedWithoutLosingNextOffset() {
         let header = "-----BEGIN RSA PRIVATE KEY-----"
         let overlong = String(repeating: "a", count: 9000) + header
