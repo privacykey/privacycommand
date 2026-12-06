@@ -1,9 +1,7 @@
 import XCTest
 @testable import privacycommandCore
 
-/// Covers the pure pieces of `CaskArtifactFetcher` — format detection and
-/// cache-path parsing. The download/mount/extract lifecycle is integration-only
-/// (needs brew + network) and is exercised manually.
+/// Cache and extraction tests use local archives and a fake brew executable.
 final class CaskArtifactFetcherTests: XCTestCase {
 
     // MARK: - detectFormat
@@ -91,6 +89,88 @@ final class CaskArtifactFetcherTests: XCTestCase {
 
         let found = CaskArtifactFetcher.appBundles(in: root).map(\.lastPathComponent)
         XCTAssertEqual(found, ["Top.app", "Foo.app"])   // shallowest first, no Inner.app
+    }
+
+    func testPinnedCacheUsesVerifiedCopyAndFetchesOnceOnMiss() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let bundle = root.appendingPathComponent("source/Fixture.app")
+        try fm.createDirectory(at: bundle, withIntermediateDirectories: true)
+        try Data("fixture".utf8).write(to: bundle.appendingPathComponent("marker"))
+        let fresh = root.appendingPathComponent("fresh.zip")
+        let cache = root.appendingPathComponent("cache.zip")
+        _ = try HomebrewCaskInventory.runChecked(URL(fileURLWithPath: "/usr/bin/ditto"),
+            ["-c", "-k", "--keepParent", bundle.path, fresh.path], timeout: 10)
+        let digest = try ProvenanceReader.sha256(of: fresh)
+        let brew = root.appendingPathComponent("brew")
+        let log = root.appendingPathComponent("fetch.log")
+        try Data().write(to: log)
+        try """
+        #!/bin/sh
+        cd "$(dirname "$0")" || exit 1
+        case "$1" in
+        --cache) echo "$PWD/cache.zip" ;;
+        fetch) echo fetch >> fetch.log && cp fresh.zip cache.zip ;;
+        *) exit 2 ;;
+        esac
+        """.write(to: brew, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: brew.path)
+        func calls() throws -> Int { try String(contentsOf: log, encoding: .utf8).split(separator: "\n").count }
+        var phases: [String] = []
+        var replaceOnUnpack = false
+        var failInBody = false
+        func run(_ pin: String?) async throws {
+            phases.removeAll()
+            try await CaskArtifactFetcher.withDownloadedApp(brew: brew, token: "fixture", expectedSHA256: pin,
+                progress: { phase in
+                    switch phase {
+                    case .downloading: phases.append("downloading")
+                    case .unpacking:
+                        phases.append("unpacking")
+                        if replaceOnUnpack { try? Data("replaced".utf8).write(to: cache, options: .atomic) }
+                    }
+                }) { app, scannedDigest in
+                    XCTAssertEqual(scannedDigest, digest)
+                    XCTAssertEqual(try String(contentsOf: app.appendingPathComponent("marker"), encoding: .utf8), "fixture")
+                    if failInBody { throw CaskArtifactFetcher.FetchError.noAppInside }
+                }
+        }
+
+        try await run(digest) // initially missing
+        XCTAssertEqual(try calls(), 1)
+        XCTAssertEqual(phases, ["downloading", "unpacking"])
+        replaceOnUnpack = true
+        try await run(digest.uppercased())
+        XCTAssertEqual(try calls(), 1)
+        XCTAssertEqual(phases, ["unpacking"])
+        replaceOnUnpack = false
+        try await run(digest) // stale bytes left by the observer
+        XCTAssertEqual(try calls(), 2)
+        XCTAssertEqual(phases, ["downloading", "unpacking"])
+        failInBody = true
+        do { try await run(digest); XCTFail("Expected body failure") }
+        catch CaskArtifactFetcher.FetchError.noAppInside {}
+        XCTAssertEqual(try calls(), 2)
+        failInBody = false
+        for pin in [nil, "no_check", ":no_check"] {
+            try await run(pin)
+            XCTAssertEqual(phases, ["downloading", "unpacking"])
+        }
+        XCTAssertEqual(try calls(), 5)
+        for pin in ["invalid", String(repeating: "0", count: 64)] {
+            do { try await run(pin); XCTFail("Expected checksum failure") }
+            catch CaskArtifactFetcher.FetchError.fetchFailed {}
+            XCTAssertEqual(phases, ["downloading", "unpacking"])
+        }
+        XCTAssertEqual(try calls(), 7)
+
+        let invalidZip = Data("not a zip".utf8)
+        try invalidZip.write(to: cache, options: .atomic)
+        do { try await run(ProvenanceReader.sha256(of: cache)); XCTFail("Expected extraction failure") }
+        catch CaskArtifactFetcher.FetchError.extractionFailed {}
+        XCTAssertEqual(phases, ["unpacking"])
+        XCTAssertEqual(try calls(), 7)
     }
 
     /// Live end-to-end `.pkg`-in-`.dmg` check (downloads GPG Suite, ~30 MB).

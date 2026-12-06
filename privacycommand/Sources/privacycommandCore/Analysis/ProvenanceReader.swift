@@ -67,12 +67,21 @@ public enum ProvenanceReader {
         )
     }
 
-    /// Compute SHA-256 of a file. Memory-mapped read so we don't blow up the
-    /// heap for large executables. Synchronous — call from a Task.
+    /// Compute SHA-256 of a file in 1 MiB chunks, including large archives.
+    /// Synchronous — call from a Task.
     public static func sha256(of url: URL) throws -> String {
-        let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-        let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let reachedEOF = try autoreleasepool {
+                guard let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty else { return true }
+                hasher.update(data: chunk)
+                return false
+            }
+            if reachedEOF { break }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// Convenience for "did the user paste a hash that matches?" Trims and

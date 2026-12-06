@@ -37,7 +37,8 @@ public enum BinaryStringScanner {
     }
 
     static func scan(executable url: URL, symbols: [String], maxBytes: Int,
-                     timeoutSeconds: TimeInterval?, remainingIdentityBytes: inout Int, identifyWithoutHits: Bool = false) -> Result {
+                     timeoutSeconds: TimeInterval?, remainingIdentityBytes: inout Int, identifyWithoutHits: Bool = false,
+                     onFullDigest: ((ExecutableIdentity, String) -> Void)? = nil) -> Result {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return unreadable() }
         defer { try? handle.close() }
         do {
@@ -57,6 +58,13 @@ public enum BinaryStringScanner {
                 if let full = try? identity.digest(on: handle, prefix: data), identity.stillNames(url) {
                     result.sample.fullSHA256 = full
                 }
+            }
+            // Bind the digest to the opened file. Only a complete, unchanged
+            // file qualifies; the consumer rechecks the path before reuse.
+            if let onFullDigest, let identity, identity == ExecutableIdentity(handle),
+               identity.size == fileSize,
+               let digest = data.count == fileSize ? result.sample.sha256 : result.sample.fullSHA256 {
+                onFullDigest(identity, digest)
             }
             return result
         } catch { return unreadable() }

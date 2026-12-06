@@ -28,13 +28,18 @@ public struct StaticAnalyzer {
         let entitlements = EntitlementsReader.read(for: bundle)
         progress?("Checking code signature & notarization")
         let signing = CodesignWrapper.info(for: bundle)
-        let notarization = CodesignWrapper.notarization(for: bundle)
+        let assessment = CodesignWrapper.assessGatekeeper(bundleURL: bundle.url)
+        let notarization = CodesignWrapper.notarization(from: assessment)
         progress?("Scanning frameworks & binary strings")
         let framework = FrameworkScanner.scan(bundle: bundle)
+        var mainDigest: (ExecutableIdentity, String)?
+        var identityBudget = ExecutableIdentity.maxFileSize
         let scan = BinaryStringScanner.scan(
             executable: bundle.executableURL,
             symbols: BinaryStringScanner.defaultPrivacySymbols + AntiAnalysisDetector.scanSymbols,
-            captureFullIdentity: true)
+            maxBytes: BinaryStringScanner.defaultExecutableByteLimit, timeoutSeconds: nil,
+            remainingIdentityBytes: &identityBudget, identifyWithoutHits: true,
+            onFullDigest: { mainDigest = ($0, $1) })
         let provenance = ProvenanceReader.read(for: bundle)
         let updateMechanism = UpdateMechanismDetector.detect(
             in: bundle, plist: plistResult.raw, scan: scan)
@@ -58,13 +63,16 @@ public struct StaticAnalyzer {
         }
         let mainExec = bundle.executableURL.standardizedFileURL
         var inventoryIncomplete = false
-        let embeddedMachOs = BundleSigningAuditor.enumerateExecutables(in: bundle.url, onReadError: { inventoryIncomplete = true })
-            .filter { $0.standardizedFileURL.resolvingSymlinksInPath().path != mainExec.resolvingSymlinksInPath().path }
+        let executables = BundleSigningAuditor.enumerateExecutables(in: bundle.url, onReadError: { inventoryIncomplete = true })
+        let resolvedMainPath = mainExec.resolvingSymlinksInPath().path
+        let embeddedMachOs = executables.filter { $0.standardizedFileURL.resolvingSymlinksInPath().path != resolvedMainPath }
         let secretFiles = ([mainExec] + embeddedMachOs)
             .map { (url: $0, label: bundleRelative($0)) }
         let secrets = SecretsScanner.scan(files: secretFiles).findings
         progress?("Auditing embedded signatures")
-        let bundleSigning = BundleSigningAuditor.audit(bundle: bundle)
+        // A transient read failure deserves the signing pass's original retry.
+        let bundleSigning = inventoryIncomplete ? BundleSigningAuditor.audit(bundle: bundle)
+            : BundleSigningAuditor.audit(bundle: bundle, executables: executables)
         // MAS receipt drives the anti-analysis encrypted-segment gate (FairPlay
         // is expected for App Store apps); AppStoreInfo below reuses it.
         let masReceipt = MASReceiptDetector.detect(for: bundle)
@@ -74,7 +82,7 @@ public struct StaticAnalyzer {
         progress?("Scanning embedded assets & manifests")
         let embeddedAssets = EmbeddedAssetScanner.scan(bundle: bundle)
         let privacyManifest = PrivacyManifestReader.read(for: bundle)
-        let notarizationDeep = NotarizationDeepDive.analyse(bundle: bundle)
+        let notarizationDeep = NotarizationDeepDive.analyse(bundle: bundle, assessment: assessment, scannedDigest: mainDigest)
         let flagFindings = FlagsScanner.scan(executable: bundle.executableURL).findings
 
         // `masReceipt` is computed above (the anti-analysis MAS gate needs it).

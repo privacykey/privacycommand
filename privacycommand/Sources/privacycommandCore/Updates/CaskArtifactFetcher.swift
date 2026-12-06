@@ -12,7 +12,7 @@ import Foundation
 ///
 /// The format is read from `brew --cache --cask <token>` — which resolves the
 /// would-be cache path *without* downloading — so the cheap skip happens first;
-/// only then do we `brew fetch`.
+/// a checksum-pinned cache hit can be opened directly.
 public enum CaskArtifactFetcher {
 
     public enum Format: Equatable, Sendable {
@@ -143,6 +143,14 @@ public enum CaskArtifactFetcher {
     ) async throws -> T {
         guard let brew = HomebrewCaskInventory.brewExecutable() else { throw FetchError.brewNotFound }
 
+        return try await withDownloadedApp(brew: brew, token: token, preferredAppName: preferredAppName,
+                                           pkgPath: pkgPath, expectedSHA256: expectedSHA256, progress: progress, body)
+    }
+
+    static func withDownloadedApp<T>(
+        brew: URL, token: String, preferredAppName: String? = nil, pkgPath: String? = nil,
+        expectedSHA256: String?, progress: ((Phase) -> Void)? = nil, _ body: (URL, String) throws -> T
+    ) async throws -> T {
         // 1. Resolve the cache path (no download) and decide if we can open it.
         let cacheData: Data
         do {
@@ -155,6 +163,17 @@ public enum CaskArtifactFetcher {
         guard let cacheURL = parseCachePath(cacheData) else { throw FetchError.cacheLookupFailed }
         let format = detectFormat(cacheExtension: cacheURL.pathExtension)
         guard format.isSupported else { throw FetchError.unsupportedFormat(format) }
+
+        // Only a complete SHA-256 pin can authenticate the cached bytes without brew.
+        // A failed copy, read or verification falls through to the usual single fetch.
+        if let pin = expectedSHA256, pin.utf8.count == 64,
+           pin.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }),
+           FileManager.default.fileExists(atPath: cacheURL.path),
+           let cached = try? HashedArchive(at: cacheURL), cached.digest == pin.lowercased() {
+            progress?(.unpacking)
+            return try await withArchivedApp(cached, format: format, preferredAppName: preferredAppName,
+                                             pkgPath: pkgPath, body)
+        }
 
         // 2. Download. Idempotent + validates the checksum; runChecked throws on
         //    any non-zero exit carrying brew's stderr, so a failed/corrupt
@@ -174,13 +193,13 @@ public enum CaskArtifactFetcher {
         //    cleanup. `defer` can't `await` (DMGMounter.detach is async), so the
         //    do/catch invokes cleanup explicitly on both paths.
         progress?(.unpacking)
-        return try await withArchivedApp(at: cacheURL, format: format, preferredAppName: preferredAppName,
-                                         pkgPath: pkgPath, verify: { digest in
-            if let expectedSHA256, !["no_check", ":no_check"].contains(expectedSHA256),
-               digest != expectedSHA256.lowercased() {
-                throw FetchError.fetchFailed("Downloaded artifact differs from the SHA-256 declared by Homebrew.")
-            }
-        }, body)
+        let archive = try HashedArchive(at: cacheURL)
+        if let expectedSHA256, !["no_check", ":no_check"].contains(expectedSHA256),
+           archive.digest != expectedSHA256.lowercased() {
+            throw FetchError.fetchFailed("Downloaded artifact differs from the SHA-256 declared by Homebrew.")
+        }
+        return try await withArchivedApp(archive, format: format, preferredAppName: preferredAppName,
+                                         pkgPath: pkgPath, body)
     }
 
     /// Reopen an explicitly selected local archive only when the private copy matches the saved scan.
@@ -188,22 +207,28 @@ public enum CaskArtifactFetcher {
                                        _ body: (URL) throws -> T) async throws -> T {
         let format = detectFormat(cacheExtension: url.pathExtension)
         guard url.isFileURL, format.isSupported else { throw FetchError.unsupportedFormat(format) }
-        return try await withArchivedApp(at: url, format: format, preferredAppName: preferredAppName,
-                                         pkgPath: nil, verify: { digest in
-            guard digest == expectedSHA256.lowercased() else { throw FetchError.archiveMismatch }
-        }) { app, _ in try body(app) }
+        let archive = try HashedArchive(at: url)
+        guard archive.digest == expectedSHA256.lowercased() else { throw FetchError.archiveMismatch }
+        return try await withArchivedApp(archive, format: format, preferredAppName: preferredAppName,
+                                         pkgPath: nil) { app, _ in try body(app) }
     }
 
-    private static func withArchivedApp<T>(at url: URL, format: Format, preferredAppName: String?,
-                                           pkgPath: String?, verify: (String) throws -> Void,
-                                           _ body: (URL, String) throws -> T) async throws -> T {
-        let snapshot = try ArtifactSnapshot(copying: url)
+    private struct HashedArchive {
+        let snapshot: ArtifactSnapshot
+        let digest: String
+
+        init(at url: URL) throws {
+            snapshot = try ArtifactSnapshot(copying: url)
+            digest = try ProvenanceReader.sha256(of: snapshot.url)
+        }
+    }
+
+    private static func withArchivedApp<T>(_ archive: HashedArchive, format: Format, preferredAppName: String?,
+                                           pkgPath: String?, _ body: (URL, String) throws -> T) async throws -> T {
         // Keep the archive alive across asynchronous mount/teardown even after the URL is copied.
-        defer { withExtendedLifetime(snapshot) {} }
-        let artifact = snapshot.url
-        let digest = try ProvenanceReader.sha256(of: artifact)
-        try verify(digest)
-        func analyze(_ app: URL) throws -> T { try body(app, digest) }
+        defer { withExtendedLifetime(archive) {} }
+        let artifact = archive.snapshot.url
+        func analyze(_ app: URL) throws -> T { try body(app, archive.digest) }
         switch format {
         case .dmg:
             let mount = try await mount(artifact)

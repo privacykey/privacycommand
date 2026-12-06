@@ -2,6 +2,21 @@ import XCTest
 @testable import privacycommandCore
 
 final class HostnameInspectionTests: XCTestCase {
+    func testFileSHA256ForEmptyAndMultiChunkFiles() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertThrowsError(try ProvenanceReader.sha256(of: url))
+        try Data().write(to: url)
+        XCTAssertEqual(try ProvenanceReader.sha256(of: url),
+                       "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+
+        var bytes = Data(repeating: 0x61, count: 2 * 1024 * 1024)
+        bytes.append(0x62)
+        try bytes.write(to: url)
+        XCTAssertEqual(try ProvenanceReader.sha256(of: url),
+                       "7603e6773fe035271eca09d39e22d0220145b9eaeba5ab227adca76bb2a6566c")
+    }
+
     func testResourceReopensFromMatchingArchiveAfterOriginalAppIsGone() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

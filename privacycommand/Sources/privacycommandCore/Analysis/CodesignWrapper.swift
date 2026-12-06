@@ -122,13 +122,20 @@ public enum CodesignWrapper {
     #endif
 
     public static func notarization(for bundle: AppBundle) -> NotarizationStatus {
+        notarization(from: assessGatekeeper(bundleURL: bundle.url))
+    }
+
+    static func assessGatekeeper(bundleURL: URL) -> ProcessRunner.SyncResult {
         // `spctl --assess -vvv <app>` is the documented way to query Gatekeeper assessment.
         // Output is parsed conservatively; spctl can require network on first lookup.
-        let result = ProcessRunner.runSync(
+        ProcessRunner.runSync(
             launchPath: "/usr/sbin/spctl",
-            arguments: ["--assess", "-vvv", bundle.url.path],
+            arguments: ["--assess", "-vvv", bundleURL.path],
             timeout: 15
         )
+    }
+
+    static func notarization(from result: ProcessRunner.SyncResult) -> NotarizationStatus {
         let combined = (result.stdout + "\n" + result.stderr).lowercased()
         if combined.contains("source=notarized developer id") {
             return .notarized
