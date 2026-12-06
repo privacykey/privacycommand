@@ -392,7 +392,9 @@ enum PreviewCommand {
             board.update(id) { $0.state = .working; $0.status = "reading the app" }
             let result: Result
             do {
-                let report = try StaticAnalyzer().analyze(bundleAt: target.bundleURL) { phase in
+                let analyzer = token(of: target).map { UpgradeAudit.analyzer(token: $0, side: "installed") }
+                    ?? StaticAnalyzer()
+                let report = try analyzer.analyze(bundleAt: target.bundleURL) { phase in
                     board.update(id) { $0.status = StatusBoard.phaseText(phase) }
                 }
                 let summary = NoteworthySummary.summarize(report)
@@ -547,7 +549,7 @@ enum PreviewCommand {
                 analyzing("Reading the app")
                 UpgradeTrace.emit("scan-start", token: token)
                 defer { UpgradeTrace.emit("scan-end", token: token) }
-                return try UpgradeAudit.analyzer(token: token).analyze(bundleAt: app, artifactSHA256: digest) { analyzing($0) }
+                return try UpgradeAudit.analyzer(token: token, side: "incoming").analyze(bundleAt: app, artifactSHA256: digest) { analyzing($0) }
             }
             return .analyzed(IncomingCaskComparison.compare(installed: installed, incoming: incoming))
         } catch let e as CaskArtifactFetcher.FetchError {
@@ -1066,9 +1068,10 @@ enum PreviewCommand {
 enum UpgradeTrace {
     private static let enabled = ProcessInfo.processInfo.environment["PRIVACYCOMMAND_UPGRADE_TRACE"] == "1"
 
-    static func emit(_ event: String, token: String) {
+    static func emit(_ event: String, token: String, side: String? = nil) {
         guard enabled else { return }
-        let fields: [String: Any] = ["event": event, "token": token, "timestamp": Date().timeIntervalSince1970]
+        var fields: [String: Any] = ["event": event, "token": token, "timestamp": Date().timeIntervalSince1970]
+        if let side { fields["side"] = side }
         guard let data = try? JSONSerialization.data(withJSONObject: fields) else { return }
         var line = Data("upgrade-trace ".utf8)
         line.append(data)
@@ -1078,7 +1081,9 @@ enum UpgradeTrace {
 }
 
 enum UpgradeAudit {
-    static func analyzer(token: String) -> StaticAnalyzer {
-        StaticAnalyzer()
+    static func analyzer(token: String, side: String) -> StaticAnalyzer {
+        StaticAnalyzer(upgradeCache: UpgradeScanCache.forCLI { _ in
+            UpgradeTrace.emit("cache-hit", token: token, side: side)
+        })
     }
 }

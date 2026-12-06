@@ -54,6 +54,73 @@ final class BinaryStringScannerTests: XCTestCase {
         }
     }
 
+    func testUpgradeCacheReplaysPrivateFindingsFromVerifiedBytesAcrossInstallPaths() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let directory = root.appendingPathComponent("cache")
+        let incoming = root.appendingPathComponent("incoming")
+        let installed = root.appendingPathComponent("installed")
+        let alias = root.appendingPathComponent("link")
+        let changed = root.appendingPathComponent("different")
+        let privateURL = "https://private.example.org/path?token=sensitive-value"
+        let encoded = Data("https://encoded.example.org/encoded-secret".utf8).base64EncodedString()
+        var bytes = Data(("\0" + privateURL + "\0" + encoded + "\0AVCaptureDevice\0\0").utf8)
+        let wide = "/Users/fixture/private-file"
+        bytes.append(contentsOf: wide.utf8.flatMap { [$0, 0] })
+        bytes.append(contentsOf: [0, 0])
+        try bytes.write(to: incoming)
+        try fm.copyItem(at: incoming, to: installed)
+        try fm.createSymbolicLink(at: alias, withDestinationURL: installed)
+        var observed: [URL] = []
+        func store(_ revision: String = "v1") throws -> UpgradeScanCache {
+            try XCTUnwrap(UpgradeScanCache(directory: directory, revision: revision) { observed.append($0) })
+        }
+        func scan(_ url: URL, with cache: UpgradeScanCache?, symbols: [String] = ["AVCaptureDevice"],
+                  limit: Int = 4096, timeout: TimeInterval? = nil) -> BinaryStringScanner.Result {
+            var budget = ExecutableIdentity.maxFileSize
+            return BinaryStringScanner.scan(executable: url, symbols: symbols, maxBytes: limit, timeoutSeconds: timeout,
+                                            remainingIdentityBytes: &budget, identifyWithoutHits: true, upgradeCache: cache)
+        }
+
+        let fresh = scan(incoming, with: nil)
+        XCTAssertTrue(fresh.urls.contains(privateURL))
+        XCTAssertTrue(fresh.urls.contains("https://encoded.example.org/encoded-secret"))
+        XCTAssertTrue(fresh.paths.contains(wide))
+        XCTAssertEqual(scan(incoming, with: try store()), fresh)
+        XCTAssertTrue(observed.isEmpty)
+        XCTAssertEqual(scan(installed, with: try store()), fresh)
+        XCTAssertEqual(scan(alias, with: try store()), fresh)
+        XCTAssertEqual(observed, [installed, alias])
+        let entry = try XCTUnwrap(fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).first)
+        let stored = try Data(contentsOf: entry)
+        for privateValue in ["sensitive-value", "encoded-secret", encoded, wide, "AVCaptureDevice"] {
+            XCTAssertNil(stored.range(of: Data(privateValue.utf8)))
+        }
+        XCTAssertEqual((try fm.attributesOfItem(atPath: entry.path)[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        XCTAssertEqual((try fm.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+
+        observed.removeAll()
+        var corrupt = stored
+        corrupt[0] ^= 1
+        try corrupt.write(to: entry)
+        XCTAssertEqual(scan(installed, with: try store()), fresh)
+        XCTAssertTrue(observed.isEmpty)
+        XCTAssertEqual(scan(installed, with: try store("v2")), fresh)
+        XCTAssertEqual(scan(installed, with: try store(), symbols: []), scan(installed, with: nil, symbols: []))
+        XCTAssertEqual(scan(installed, with: try store(), limit: 12), scan(installed, with: nil, limit: 12))
+        XCTAssertEqual(scan(installed, with: try store(), timeout: 10), fresh)
+        XCTAssertTrue(observed.isEmpty)
+        var replacement = bytes
+        replacement[1] = 65  // same size, different content
+        try replacement.write(to: changed)
+        try fm.removeItem(at: alias)
+        try fm.createSymbolicLink(at: alias, withDestinationURL: changed)
+        XCTAssertEqual(scan(alias, with: try store()), scan(changed, with: nil))
+        XCTAssertTrue(observed.isEmpty)
+    }
+
     func testFindsURLsAndDomainsInData() throws {
         let payload = """
         00 some preamble

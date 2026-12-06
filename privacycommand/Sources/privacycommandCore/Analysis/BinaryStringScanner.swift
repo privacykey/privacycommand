@@ -1,4 +1,7 @@
+import CryptoKit
+import Darwin
 import Foundation
+import MachO
 
 /// Inspects a Mach-O executable (or any data blob) for telltale strings that
 /// suggest the use of privacy-sensitive frameworks, plus collects URLs,
@@ -14,6 +17,8 @@ public enum BinaryStringScanner {
         public var domains: Set<String> = []
         public var paths: Set<String> = []
         var sample = HostnameSample()
+        fileprivate var replayRuns: [UpgradeScanCache.Run]?
+        fileprivate var legacyCount: Int { foundFrameworkSymbols.count + urls.count + domains.count + paths.count }
     }
 
     static let packedGoScopeNote = "Packed Go strings without a supported in-prefix string header may be missed"
@@ -38,19 +43,38 @@ public enum BinaryStringScanner {
 
     static func scan(executable url: URL, symbols: [String], maxBytes: Int,
                      timeoutSeconds: TimeInterval?, remainingIdentityBytes: inout Int, identifyWithoutHits: Bool = false,
-                     onFullDigest: ((ExecutableIdentity, String) -> Void)? = nil) -> Result {
+                     upgradeCache: UpgradeScanCache? = nil, onFullDigest: ((ExecutableIdentity, String) -> Void)? = nil) -> Result {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return unreadable() }
         defer { try? handle.close() }
         do {
-            let identity = remainingIdentityBytes > 0 ? ExecutableIdentity(handle) : nil
+            let identity = remainingIdentityBytes > 0 || upgradeCache != nil ? ExecutableIdentity(handle) : nil
             let size = try handle.seekToEnd()
             try handle.seek(toOffset: 0)
             let data = maxBytes > 0 ? try handle.read(upToCount: maxBytes) ?? Data() : Data()
             let fileSize = Int(clamping: size)
-            var result = scan(data: data, symbols: symbols, truncatedEnd: data.count < fileSize,
-                              expired: expiration(after: timeoutSeconds),
-                              slices: MachOInspector.evidenceSlices(in: data, fileSize: fileSize))
-            result.sample.finish(data: data, fileSize: fileSize, identifyWithoutHits: identifyWithoutHits)
+            let slices = MachOInspector.evidenceSlices(in: data, fileSize: fileSize)
+            // A prefix can describe two different builds. Only a complete read of a stable
+            // regular file is eligible. Path and component attribution happen later, live.
+            let eligible = upgradeCache != nil && timeoutSeconds == nil && data.count == fileSize &&
+                identity?.size == fileSize && identity == ExecutableIdentity(handle) &&
+                identity?.stillNames(url.resolvingSymlinksInPath()) == true
+            let digest = eligible ? UpgradeScanCache.digest(data) : nil
+            let key = digest.flatMap { upgradeCache?.key(digest: $0, limit: maxBytes, symbols: symbols) }
+            var result: Result
+            if let key, let facts = upgradeCache?.load(key), let restored = replay(facts, data: data, symbols: symbols) {
+                result = restored
+                result.sample.binarySlices = slices
+                result.sample.slices = slices.map(\.slice)
+                upgradeCache?.onHit?(url)
+            } else {
+                result = scan(data: data, symbols: symbols, truncatedEnd: data.count < fileSize,
+                              expired: expiration(after: timeoutSeconds), slices: slices, captureRuns: key != nil)
+                if let key, let runs = result.replayRuns {
+                    upgradeCache?.save(key, sample: result.sample, runs: runs)
+                }
+                result.replayRuns = nil
+            }
+            result.sample.finish(data: data, fileSize: fileSize, identifyWithoutHits: identifyWithoutHits, digest: digest)
             let tailLength = fileSize - data.count
             if result.sample.sha256 != nil, let identity, identity.size == fileSize,
                tailLength > 0, tailLength <= remainingIdentityBytes {
@@ -99,8 +123,10 @@ public enum BinaryStringScanner {
     }
 
     static func scan(data bytes: Data, symbols: [String] = defaultPrivacySymbols,
-                     truncatedEnd: Bool = false, expired: (() -> Bool)?, slices: [MachOInspector.EvidenceSlice] = []) -> Result {
+                     truncatedEnd: Bool = false, expired: (() -> Bool)?, slices: [MachOInspector.EvidenceSlice] = [],
+                     captureRuns: Bool = false) -> Result {
         var result = Result()
+        if captureRuns { result.replayRuns = [] }
         result.sample.binarySlices = slices
         result.sample.slices = slices.map(\.slice)
         let symbolMatcher = SymbolMatcher(symbols)
@@ -388,6 +414,7 @@ public enum BinaryStringScanner {
                             timeoutSecondsPerFile: TimeInterval? = nil,
                             maxFiles: Int = 600,
                             maxTotalBytes: Int = 512 * 1024 * 1024,
+                            upgradeCache: UpgradeScanCache? = nil,
                             onFile: ((URL, Result) -> Void)? = nil) -> Result {
         var merged = Result()
         var remainingIdentityBytes = onFile == nil ? 0 : embeddedIdentityTailBudget
@@ -395,7 +422,8 @@ public enum BinaryStringScanner {
         for url in urls.prefix(max(0, maxFiles)) {
             let fileBudget = min(max(0, maxBytesPerFile), remainingScanBytes)
             var r = scan(executable: url, symbols: symbols, maxBytes: fileBudget,
-                         timeoutSeconds: timeoutSecondsPerFile, remainingIdentityBytes: &remainingIdentityBytes)
+                         timeoutSeconds: timeoutSecondsPerFile, remainingIdentityBytes: &remainingIdentityBytes,
+                         upgradeCache: upgradeCache)
             if fileBudget < maxBytesPerFile, r.sample.bytesRead < (r.sample.size ?? 0) {
                 r.sample.limits.insert("Embedded executable byte budget")
             }
@@ -478,6 +506,7 @@ public enum BinaryStringScanner {
             r.sample.collect(s, encoding: encoding, offset: offset, stride: encoding == "UTF-16LE" ? 2 : 1,
                              wholeBareLiteral: true, truncatedEnd: truncatedEnd, boundedURL: boundedURL)
         }
+        let before = r.replayRuns != nil && depth == 0 ? r.legacyCount : nil
         // Symbol hits.
         symbols.collect(in: s, into: &r.foundFrameworkSymbols)
         // URLs (very simple: starts with http(s):// or file:// up to whitespace)
@@ -499,6 +528,15 @@ public enum BinaryStringScanner {
         // Lightly-obfuscated endpoints: decode an embedded base64/hex blob one
         // level deep and re-ingest if it's mostly-printable ASCII.
         if depth == 0 { decodeBlobs(in: s, symbols: symbols, into: &r, truncatedEnd: truncatedEnd) }
+        // Record the source run for any new legacy value, including a decoded blob.
+        // Replaying those runs recreates URLs, paths and symbols without storing their text.
+        if let before, before != r.legacyCount, let offset {
+            if (r.replayRuns?.count ?? 0) < UpgradeScanCache.maxRuns {
+                r.replayRuns?.append(.init(offset: offset, length: s.utf8.count, wide: encoding == "UTF-16LE"))
+            } else {
+                r.replayRuns = nil
+            }
+        }
     }
 
     // ICU returns the first qualifying run even if decoding it later fails.
@@ -564,6 +602,24 @@ public enum BinaryStringScanner {
             ingest(decoded, symbols: symbols, into: &r, depth: 1, encoding: "Decoded hex",
                    collectEvidence: !truncatedEnd || m.upperBound < s.endIndex)
         }
+    }
+
+    private static func replay(_ facts: UpgradeScanCache.Facts, data: Data, symbols: [String]) -> Result? {
+        guard facts.runs.count <= UpgradeScanCache.maxRuns else { return nil }
+        let matcher = SymbolMatcher(symbols)
+        var result = Result()
+        for run in facts.runs {
+            let stride = run.wide ? 2 : 1
+            guard run.offset >= 0, run.offset <= data.count, run.length > 0,
+                  run.length <= (data.count - run.offset) / stride else { return nil }
+            let bytes = data[run.offset..<(run.offset + run.length * stride)]
+            guard let text = String(data: bytes, encoding: run.wide ? .utf16LittleEndian : .ascii) else { return nil }
+            ingest(text, symbols: matcher, into: &result, encoding: run.wide ? "UTF-16LE" : "ASCII", collectEvidence: false)
+        }
+        result.sample.hits = facts.hits
+        result.sample.coverage = facts.coverage
+        result.sample.limits = facts.limits
+        return result
     }
 
     /// Bytes as a String only when they're overwhelmingly printable ASCII /
@@ -649,4 +705,127 @@ public enum BinaryStringScanner {
         // Endpoint Security (target itself is an ES client?)
         "es_new_client"
     ]
+}
+
+/// Private cache for the upgrade CLI's deterministic, whole-executable string scan.
+/// Signing, policy, resources, component names, provenance and file identities stay live.
+/// One slot per first digest byte bounds retained entries to 256 and their total to 128 MiB.
+public final class UpgradeScanCache {
+    fileprivate static let maxRuns = 8192
+    private static let maxEntry = 512 * 1024
+    private let directoryHandle: FileHandle
+    private let revision: String
+    fileprivate let onHit: ((URL) -> Void)?
+
+    fileprivate struct Run: Codable, Hashable, Sendable {
+        let offset: Int
+        let length: Int
+        let wide: Bool
+    }
+
+    fileprivate struct Facts: Codable {
+        let key: String
+        let hits: [String: HostnameEvidence.Match]
+        let coverage: [HostnameEvidence.Coverage]
+        let limits: Set<String>
+        let runs: [Run]
+    }
+
+    public static func forCLI(onHit: ((URL) -> Void)? = nil) -> UpgradeScanCache? {
+        let directory: URL
+        if let override = ProcessInfo.processInfo.environment["PRIVACYCOMMAND_UPGRADE_CACHE_DIR"] {
+            guard override.hasPrefix("/") else { return nil }
+            directory = URL(fileURLWithPath: override, isDirectory: true)
+        } else {
+            guard let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+            directory = base.appendingPathComponent("privacycommand/upgrade-audit", isDirectory: true)
+        }
+        guard let build = analyzerBuild else { return nil }
+        return UpgradeScanCache(directory: directory, revision: build, onHit: onHit)
+    }
+
+    // The CLI statically links Core. Its loaded Mach-O UUID changes with the build,
+    // including development builds without a marketing version.
+    private static let analyzerBuild: String? = {
+        guard let header = _dyld_get_image_header(0), header.pointee.magic == MH_MAGIC_64 else { return nil }
+        var address = UnsafeRawPointer(header).advanced(by: MemoryLayout<mach_header_64>.size)
+        for _ in 0..<header.pointee.ncmds {
+            let command = address.load(as: load_command.self)
+            if command.cmd == LC_UUID {
+                let uuid = UUID(uuid: address.load(as: uuid_command.self).uuid)
+                return "\(uuid)-\(ProcessInfo.processInfo.operatingSystemVersionString)-\(HostnameEvidence.currentScannerRevision)"
+            }
+            address = address.advanced(by: Int(command.cmdsize))
+        }
+        return nil
+    }()
+
+    init?(directory: URL, revision: String, onHit: ((URL) -> Void)? = nil) {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } catch { return nil }
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(),
+              info.st_mode & S_IFMT == S_IFDIR, info.st_mode & 0o777 == 0o700 else { return nil }
+        self.directoryHandle = handle
+        self.revision = revision
+        self.onHit = onHit
+    }
+
+    fileprivate static func digest(_ bytes: Data) -> String {
+        SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    fileprivate func key(digest: String, limit: Int, symbols: [String]) -> String? {
+        let parts = ["upgrade-string-scan-v1", revision, digest, String(limit)] + Set(symbols).sorted()
+        return (try? JSONEncoder().encode(parts)).map(Self.digest)
+    }
+
+    private func slot(_ key: String) -> String {
+        "privacycommand-upgrade-" + key.prefix(2) + ".scan"
+    }
+
+    fileprivate func load(_ key: String) -> Facts? {
+        let fd = openat(directoryHandle.fileDescriptor, slot(key), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+              info.st_mode & 0o777 == 0o600, (33...Self.maxEntry).contains(Int(info.st_size)),
+              let data = try? handle.read(upToCount: Int(info.st_size)), data.count == info.st_size else { return nil }
+        let payload = data.dropFirst(32)
+        guard data.prefix(32).elementsEqual(SHA256.hash(data: payload)),
+              let facts = try? JSONDecoder().decode(Facts.self, from: payload), facts.key == key else { return nil }
+        return facts
+    }
+
+    fileprivate func save(_ key: String, sample: HostnameSample, runs: [Run]) {
+        // A structured field name may itself contain arbitrary private text.
+        guard !sample.hits.values.contains(where: { $0.plistKey != nil }) else { return }
+        let facts = Facts(key: key, hits: sample.hits, coverage: sample.coverage, limits: sample.limits, runs: runs)
+        guard let payload = try? JSONEncoder().encode(facts), payload.count <= Self.maxEntry - 32 else { return }
+        let target = slot(key)
+        // One staging name bounds temporary storage, even after process death.
+        // flock on the directory serializes the brief publish step across CLI processes.
+        let dirFD = openat(directoryHandle.fileDescriptor, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else { return }
+        defer { close(dirFD) }
+        guard flock(dirFD, LOCK_EX) == 0 else { return }
+        let temporary = ".privacycommand-upgrade-pending"
+        unlinkat(dirFD, temporary, 0)
+        let fd = openat(dirFD, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { unlinkat(dirFD, temporary, 0) }
+        do {
+            try handle.write(contentsOf: Data(SHA256.hash(data: payload)))
+            try handle.write(contentsOf: payload)
+            try handle.close()
+            _ = renameat(dirFD, temporary, dirFD, target)
+        } catch { return }
+    }
 }

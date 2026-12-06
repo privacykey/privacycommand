@@ -7,7 +7,10 @@ public struct StaticAnalyzer {
 
     public let privacyDB: PrivacyKeyDatabase
 
-    public init(privacyDB: PrivacyKeyDatabase = .builtin) {
+    private let upgradeCache: UpgradeScanCache?
+
+    public init(privacyDB: PrivacyKeyDatabase = .builtin, upgradeCache: UpgradeScanCache? = nil) {
+        self.upgradeCache = upgradeCache
         self.privacyDB = privacyDB
     }
 
@@ -39,7 +42,7 @@ public struct StaticAnalyzer {
             symbols: BinaryStringScanner.defaultPrivacySymbols + AntiAnalysisDetector.scanSymbols,
             maxBytes: BinaryStringScanner.defaultExecutableByteLimit, timeoutSeconds: nil,
             remainingIdentityBytes: &identityBudget, identifyWithoutHits: true,
-            onFullDigest: { mainDigest = ($0, $1) })
+            upgradeCache: upgradeCache, onFullDigest: { mainDigest = ($0, $1) })
         let provenance = ProvenanceReader.read(for: bundle)
         let updateMechanism = UpdateMechanismDetector.detect(
             in: bundle, plist: plistResult.raw, scan: scan)
@@ -115,7 +118,7 @@ public struct StaticAnalyzer {
         if inventoryIncomplete { evidence.limit("Incomplete executable inventory") }
         evidence.record(mainExec, in: bundle.url, executable: true, sample: scan.sample)
         evidence.mainExecutablePath = evidence.files.first?.path
-        let embeddedScan = BinaryStringScanner.scan(executables: embeddedMachOs.sorted { $0.path < $1.path }) { url, result in
+        let embeddedScan = BinaryStringScanner.scan(executables: embeddedMachOs.sorted { $0.path < $1.path }, upgradeCache: upgradeCache) { url, result in
             evidence.record(url, in: bundle.url, executable: true, sample: result.sample)
         }
         for reason in embeddedScan.sample.limits { evidence.limit(reason) }

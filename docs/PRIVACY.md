@@ -17,6 +17,17 @@ The contents of the app you inspect never leave your machine. Static analysis,
 disassembly, decompilation, monitoring and report generation all happen on the
 host (or, in VM mode, inside your own virtual machine).
 
+## Local upgrade cache
+
+The CLI stores reusable binary scan results in the current user's
+`~/Library/Caches/privacycommand/upgrade-audit/` directory. Entries contain
+hostname evidence, coverage and byte locations. The CLI reads the original
+strings from verified executable bytes when it needs to reproduce URL or
+path findings. Reuse requires a matching SHA-256, scan settings, scanner
+build and OS version. A helper and the main executable are checked separately.
+Deleting the directory clears this cache. Set
+`PRIVACYCOMMAND_UPGRADE_CACHE_DIR=""` to disable it for a command.
+
 ## The network calls it does make
 
 They are explicit and bounded:
