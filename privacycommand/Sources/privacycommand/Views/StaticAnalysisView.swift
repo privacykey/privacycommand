@@ -620,11 +620,7 @@ struct HostnameEvidenceView: View {
         let host: String
     }
 
-    private struct Occurrence: Identifiable {
-        let file: HostnameEvidence.File
-        let match: HostnameEvidence.Match
-        var id: String { file.path + "\0" + match.host }
-    }
+    private typealias Occurrence = HostnameEvidence.Occurrence
 
     var body: some View {
         GroupBox(label: HStack(spacing: 6) {
@@ -674,15 +670,9 @@ struct HostnameEvidenceView: View {
 
     @ViewBuilder
     private func findings(_ evidence: HostnameEvidence) -> some View {
-        let files = evidence.files
-        let occurrences = files.flatMap { file in
-            file.matches.map { Occurrence(file: file, match: $0) }
-        }.filter { occurrence in
+        let occurrences = evidence.rankedOccurrences.filter { occurrence in
             query.isEmpty || occurrence.match.host.localizedCaseInsensitiveContains(query)
                 || occurrence.file.path.localizedCaseInsensitiveContains(query)
-        }.sorted {
-            if ($0.match.metadataOnly == true) != ($1.match.metadataOnly == true) { return $1.match.metadataOnly == true }
-            return ($0.match.host, $0.file.path) < ($1.match.host, $1.file.path)
         }
         Text([report.bundle.bundleID ?? report.bundle.url.lastPathComponent,
               report.bundle.bundleVersion.map { "v\($0)" }, report.bundle.buildNumber.map { "build \($0)" }].compactMap { $0 }.joined(separator: " · "))

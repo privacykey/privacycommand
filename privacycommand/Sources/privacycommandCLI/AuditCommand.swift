@@ -237,21 +237,16 @@ enum AuditCommand {
                 print("  " + evidence.scopeSummary)
                 let reasons = Set(evidence.limits + evidence.files.flatMap(\.limits)).sorted()
                 if !reasons.isEmpty { print("  Coverage limits · " + reasons.joined(separator: ", ")) }
-                var rows: [(file: HostnameEvidence.File, match: HostnameEvidence.Match)] = []
-                for file in sources {
-                    rows.append(contentsOf: file.matches.map { (file, $0) })
+                let rows = evidence.rankedOccurrences
+                let locations = Dictionary(grouping: rows, by: { $0.match.host })
+                var shown = Set<String>()
+                for row in rows where shown.count < 40 {
+                    guard shown.insert(row.match.host).inserted else { continue }
+                    let count = locations[row.match.host]?.count ?? 1
+                    let others = count > 1 ? " · \(count) files" : ""
+                    print("  Found in file · \(row.match.host) · \(row.file.sourceLabel) · \(row.match.locationSummary)" + others)
                 }
-                rows.sort { lhs, rhs in
-                    let leftMetadata = lhs.match.metadataOnly == true
-                    let rightMetadata = rhs.match.metadataOnly == true
-                    if leftMetadata != rightMetadata { return rightMetadata }
-                    if lhs.file.path != rhs.file.path { return lhs.file.path < rhs.file.path }
-                    return lhs.match.host < rhs.match.host
-                }
-                for (file, match) in rows.prefix(40) {
-                    print("  Found in file · \(match.host) · \(file.sourceLabel) · \(match.locationSummary)")
-                }
-                if total > 40 { print("  \(total - 40) more matches. Use --json for the full index.") }
+                if total > shown.count { print("  \(total - shown.count) additional locations. Use --json for the full index.") }
             }
         }
 

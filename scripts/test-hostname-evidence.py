@@ -76,6 +76,10 @@ esac
     assert "new.example.net" not in json.dumps(fetched["incomingHostnameEvidence"])
     human = run("preview", "--fetch", "--no-color")
     assert "Contents/Resources/Settings.txt" in human and fetched["incomingArtifactSHA256"] in human
+    hostname_lines = [line for line in human.splitlines() if "Hostname sources:" in line]
+    added = next(i for i, line in enumerate(hostname_lines) if "new-api.example.org" in line)
+    removed = next(i for i, line in enumerate(hostname_lines) if "arm.example.org" in line and "removed from this file" in line)
+    assert added < removed, hostname_lines
     bulk = new / "Contents/Resources/Many.txt"
     bulk.write_text("\n".join(f"https://host{i}.example.org/" for i in range(50)))
     (new / "Contents/Resources/Localizable.strings").write_text('"menu.video" = "Play";')
@@ -93,6 +97,23 @@ esac
     verbose = run("audit", new, "--verbose")
     assert "Hostnames" in verbose and "ASAR archives outside scan scope" in verbose
     assert verbose.count("  Found in file · ") == 40 and "Use --json for the full index" in verbose
+    locations = [line for line in verbose.splitlines() if "Found in file ·" in line]
+    assert all("URL authority" in line for line in locations), locations
+    assert "--verbose for locations" not in verbose
+
+    signed = make_app(root / "signed", 1, "")
+    executable = signed / "Contents/MacOS/Example"
+    shutil.copyfile(root / "arm64", executable)
+    entitlements = root / "entitlements.plist"
+    entitlements.write_bytes(plistlib.dumps({"com.apple.developer.associated-domains": ["webcredentials:accounts.example.org"]}))
+    subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--entitlements", entitlements, executable], check=True)
+    signed_index = json.loads(run("audit", signed, "--json"))["hostnameEvidence"]
+    main = next(f for f in signed_index["files"] if f["path"] == "Contents/MacOS/Example")
+    names = {m["host"]: m for m in main["matches"]}
+    assert names["accounts.example.org"]["associatedDomain"] and not names["accounts.example.org"]["metadataOnly"]
+    assert names["www.apple.com"]["metadataOnly"] and names["www.apple.com"]["region"] == "XML document type"
+    assert not any(m["region"] in ("Entitlements", "Code signature") and m["bare"] for m in main["matches"])
+
 
 
 

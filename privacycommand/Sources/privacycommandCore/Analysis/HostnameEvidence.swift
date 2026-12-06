@@ -157,6 +157,26 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
     public private(set) var limits: [String] = []
     public var complete: Bool { limits.isEmpty && files.allSatisfy { $0.limits.isEmpty } }
 
+    public struct Occurrence: Identifiable, Sendable {
+        public let file: File
+        public let match: Match
+        public var id: String { file.path + "\0" + match.host }
+    }
+
+    /// Use the same evidence ordering in the CLI and the desktop file browser.
+    public var rankedOccurrences: [Occurrence] {
+        var rows: [Occurrence] = []
+        for file in files {
+            rows.append(contentsOf: file.matches.map { Occurrence(file: file, match: $0) })
+        }
+        func priority(_ row: Occurrence) -> (Int, Int, Int, String, String) {
+            let authority = row.match.inURL == true || row.match.associatedDomain == true
+            return (row.match.metadataOnly == true ? 1 : 0, authority ? 0 : 1,
+                    row.file.path == mainExecutablePath ? 0 : 1, row.match.host, row.file.path)
+        }
+        return rows.sorted { priority($0) < priority($1) }
+    }
+
     public var scopeSummary: String {
         guard let resourceExtensions else { return "Selected app bundle. Resource types were not recorded in this report." }
         return "Selected app bundle. Mach-O executables and resources with these extensions: "

@@ -62,6 +62,15 @@ public struct ReportDiff: Hashable, Sendable {
         public var isEmpty: Bool { added.isEmpty && removed.isEmpty && modified.isEmpty }
         public var totalChanges: Int { added.count + removed.count + modified.count }
 
+        /// The available preview budget spans all three buckets together.
+        public func hostnamePreview(expanded: Bool) -> DiffSection {
+            guard !expanded, totalChanges > 12, ["Hostname sources", "Signing and document metadata"].contains(title) else { return self }
+            let additions = Array(added.prefix(12))
+            let removals = Array(removed.prefix(12 - additions.count))
+            let changes = Array(modified.prefix(12 - additions.count - removals.count))
+            return DiffSection(title: title, added: additions, removed: removals, modified: changes)
+        }
+
         /// One item that changed in place: the same logical entry with a
         /// different volatile token. `display` is the normalised form (volatile
         /// part replaced by a placeholder) for compact rendering; `before`/
@@ -294,7 +303,7 @@ public struct ReportDiffer: Sendable {
                     let missing = "File comparison inconclusive"
                     groups[metadata]?.modified.append(.init(before: incoming ? missing : row, after: incoming ? row : missing, display: display))
                 } else if !incoming {
-                    kind = .removed; display = row
+                    kind = .removed; display = row + " · removed from this file"
                     groups[metadata]?.removed.append(display)
                 } else if oldHosts.contains(host) {
                     kind = .knownInNewFile; display = row + " · also recorded elsewhere in earlier build"

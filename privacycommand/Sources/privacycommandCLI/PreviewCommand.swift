@@ -827,7 +827,8 @@ enum PreviewCommand {
                         let ordered = records.sorted {
                             func rank(_ row: ReportDiff.HostnameChange) -> (Int, Int, Int, String, String) {
                                 let partial = row.kind == .laterOnly || row.kind == .earlierOnly
-                                return (partial ? 1 : 0, row.explicitAuthority == true ? 0 : 1,
+                                let group = partial ? 2 : (row.kind == .removed ? 1 : 0)
+                                return (group, row.explicitAuthority == true ? 0 : 1,
                                         priority.firstIndex(of: row.kind) ?? priority.count, row.host, row.path)
                             }
                             return rank($0) < rank($1)

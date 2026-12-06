@@ -135,6 +135,17 @@ extension IncomingCaskComparisonTests {
         XCTAssertTrue(changed.changedSections.first?.modified.first?.display.contains("recorded outside metadata") == true)
     }
 
+    func testDesktopHostnameSectionsShareOneTwelveRowBudgetAndExpand() {
+        let items = (1...10).map(String.init)
+        let section = ReportDiff.DiffSection(title: "Hostname sources", added: items, removed: items,
+                                             modified: [.init(before: "a", after: "b", display: "a → b")])
+        let collapsed = section.hostnamePreview(expanded: false)
+        XCTAssertEqual(collapsed.added, items)
+        XCTAssertEqual(collapsed.removed, ["1", "2"])
+        XCTAssertEqual(collapsed.totalChanges, 12)
+        XCTAssertEqual(section.hostnamePreview(expanded: true), section)
+    }
+
     func testCompletedEmptySliceCanGainOrLoseItsFirstNetworkingFunction() throws {
         var site = DisassemblyAnalyzer.NetworkCallSite(function: "_checkUpdateHost", calls: [], hostHints: ["updates.example.org"])
         site.architecture = "arm64"

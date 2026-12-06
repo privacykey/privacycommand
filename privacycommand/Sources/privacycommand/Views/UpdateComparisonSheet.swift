@@ -317,10 +317,8 @@ struct UpdateComparisonSheet: View {
     }
 
     private func sectionView(_ s: ReportDiff.DiffSection) -> some View {
-        let bounded = ["Hostname sources", "Signing and document metadata"].contains(s.title) && !expandedSections.contains(s.title)
-        let added = bounded ? Array(s.added.prefix(12)) : s.added
-        let removed = bounded ? Array(s.removed.prefix(12 - added.count)) : s.removed
-        let modified = bounded ? Array(s.modified.prefix(12 - added.count - removed.count)) : s.modified
+        let preview = s.hostnamePreview(expanded: expandedSections.contains(s.title))
+        let (added, removed, modified) = (preview.added, preview.removed, preview.modified)
         return GroupBox(label: HStack {
             Text(s.title)
             Text("\(s.totalChanges) change\(s.totalChanges == 1 ? "" : "s")")
@@ -336,7 +334,7 @@ struct UpdateComparisonSheet: View {
                 if !modified.isEmpty {
                     modifiedList(s.modifiedLabel, changes: modified)
                 }
-                if bounded, s.totalChanges > 12 {
+                if preview.totalChanges < s.totalChanges {
                     Button("Show all \(s.totalChanges) changes") { expandedSections.insert(s.title) }
                 }
             }

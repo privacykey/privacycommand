@@ -13,6 +13,7 @@ struct CompareView: View {
     @State private var rightID: UUID?
     @State private var diff: ReportDiff?
     @State private var showOnlyChanges = true
+    @State private var expandedSections = Set<String>()
     @State private var loadError: String?
 
     let onClose: () -> Void
@@ -215,7 +216,8 @@ struct CompareView: View {
     }
 
     private func sectionView(_ s: ReportDiff.DiffSection, rightName: String) -> some View {
-        GroupBox(label: HStack(spacing: 8) {
+        let preview = s.hostnamePreview(expanded: expandedSections.contains(s.title))
+        return GroupBox(label: HStack(spacing: 8) {
             Text(s.title)
             Spacer()
             if !s.added.isEmpty {
@@ -235,9 +237,12 @@ struct CompareView: View {
                 if s.isEmpty {
                     Text("No changes").font(.callout).foregroundStyle(.secondary)
                 } else {
-                    diffList("Added in \(rightName)", items: s.added, color: .green, symbol: "plus")
-                    diffList("Removed in \(rightName)", items: s.removed, color: .red, symbol: "minus")
-                    modifiedList(s.modifiedLabel, changes: s.modified)
+                    diffList("Added in \(rightName)", items: preview.added, color: .green, symbol: "plus")
+                    diffList("Removed in \(rightName)", items: preview.removed, color: .red, symbol: "minus")
+                    modifiedList(s.modifiedLabel, changes: preview.modified)
+                    if preview.totalChanges < s.totalChanges {
+                        Button("Show all \(s.totalChanges) changes") { expandedSections.insert(s.title) }
+                    }
                 }
             }
             .padding(8)
@@ -330,6 +335,7 @@ struct CompareView: View {
     }
 
     private func recomputeDiff() {
+        expandedSections.removeAll()
         loadError = nil
         guard let leftID, let rightID else { diff = nil; return }
         do {
