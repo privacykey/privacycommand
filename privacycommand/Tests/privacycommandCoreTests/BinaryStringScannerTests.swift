@@ -7,6 +7,25 @@ import XCTest
 
 final class BinaryStringScannerTests: XCTestCase {
 
+    func testSymbolMatcherChecksBothBoundariesAndCustomPunctuation() {
+        let symbols = ["AVCaptureDevice", "es_new_client", "com.apple.systemevents", ".watch", "watch", ""]
+        let matches = "_OBJC_CLASS_$_AVCaptureDevice _es_new_client com.apple.systemevents (.watch)"
+        let collisions = "xAVCaptureDevice AVCaptureDevice2 es_new_clients xcom.apple.systemevents a.watchdog"
+        XCTAssertEqual(BinaryStringScanner.scan(data: Data(matches.utf8), symbols: symbols).foundFrameworkSymbols,
+                       Set(symbols.filter { !$0.isEmpty }))
+        XCTAssertEqual(BinaryStringScanner.scan(data: Data(collisions.utf8), symbols: symbols).foundFrameworkSymbols, [])
+    }
+
+    func testDecodedUnicodeSymbolUsesCanonicalMatchingAndCharacterBoundaries() {
+        let hit = "payload:cafe\u{301}!"
+        let miss = "payload:écafe\u{301}!"
+        for (text, expected) in [(hit, Set(["café"])), (miss, Set<String>())] {
+            let blob = Data(("padding padding padding " + text).utf8).base64EncodedString()
+            XCTAssertEqual(BinaryStringScanner.scan(data: Data(blob.utf8), symbols: ["café"]).foundFrameworkSymbols,
+                           expected)
+        }
+    }
+
     func testFindsURLsAndDomainsInData() throws {
         let payload = """
         00 some preamble

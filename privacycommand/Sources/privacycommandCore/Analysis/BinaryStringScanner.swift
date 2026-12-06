@@ -95,7 +95,7 @@ public enum BinaryStringScanner {
         var result = Result()
         result.sample.binarySlices = slices
         result.sample.slices = slices.map(\.slice)
-        let symbolSet = Set(symbols)
+        let symbolMatcher = SymbolMatcher(symbols)
 
         bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             let data = raw.bindMemory(to: UInt8.self)
@@ -133,10 +133,10 @@ public enum BinaryStringScanner {
                 if pendingUTF8 != nil, position == utf8End { finishUTF8() }
                 if let literal = packed, position == literal.lowerBound {
                     if position - start >= 4 {
-                        ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolSet,
+                        ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolMatcher,
                                into: &result, encoding: "ASCII", offset: start, collectEvidence: start >= utf8End)
                     }
-                    ingest(String(decoding: data[literal], as: UTF8.self), symbols: symbolSet,
+                    ingest(String(decoding: data[literal], as: UTF8.self), symbols: symbolMatcher,
                            into: &result, encoding: "ASCII", offset: position, boundedURL: true)
                     position = literal.upperBound
                     start = position
@@ -175,7 +175,7 @@ public enum BinaryStringScanner {
                         }
                     }
                     if position - start >= 4 {
-                        ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolSet,
+                        ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolMatcher,
                                into: &result, encoding: "ASCII", offset: start, collectEvidence: start >= utf8End,
                                boundedURL: boundedString(start, position))
                     }
@@ -185,7 +185,7 @@ public enum BinaryStringScanner {
             }
             if pendingUTF8 != nil { finishUTF8() }
             if position - start >= 4 {
-                ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolSet,
+                ingest(String(decoding: data[start..<position], as: UTF8.self), symbols: symbolMatcher,
                        into: &result, encoding: "ASCII", offset: start, truncatedEnd: truncatedEnd || position < data.count,
                        collectEvidence: start >= utf8End, boundedURL: boundedString(start, position))
             }
@@ -226,7 +226,7 @@ public enum BinaryStringScanner {
                                 wideEnd = end
                             }
                         }
-                        ingest(ascii, symbols: symbolSet, into: &result, encoding: "UTF-16LE", offset: begin,
+                        ingest(ascii, symbols: symbolMatcher, into: &result, encoding: "UTF-16LE", offset: begin,
                                collectEvidence: begin >= wideEnd, boundedURL: boundedString(begin, position, stride: 2))
                     }
                     wide.removeAll(keepingCapacity: true)
@@ -235,7 +235,7 @@ public enum BinaryStringScanner {
             }
             if pendingWide != nil { finishWide() }
             if wide.count >= 4 {
-                ingest(String(decoding: wide, as: UTF8.self), symbols: symbolSet, into: &result,
+                ingest(String(decoding: wide, as: UTF8.self), symbols: symbolMatcher, into: &result,
                        encoding: "UTF-16LE", offset: position - 2 * wide.count,
                        truncatedEnd: truncatedEnd || position < data.count,
                        collectEvidence: position - 2 * wide.count >= wideEnd,
@@ -423,7 +423,47 @@ public enum BinaryStringScanner {
         return false
     }
 
-    private static func ingest(_ s: String, symbols: Set<String>, into r: inout Result, depth: Int = 0,
+    private struct SymbolMatcher {
+        let symbols: Set<String>
+        let byFirstByte: [UInt8: [(name: String, bytes: [UInt8])]]
+        let allASCII: Bool
+
+        init(_ names: [String]) {
+            symbols = Set(names.filter { !$0.isEmpty })
+            allASCII = symbols.allSatisfy { $0.utf8.allSatisfy { $0 < 128 } }
+            byFirstByte = Dictionary(grouping: symbols.map { (name: $0, bytes: Array($0.utf8)) },
+                                     by: { $0.bytes[0] })
+        }
+
+        private func isIdentifierByte(_ byte: UInt8) -> Bool {
+            (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte)
+        }
+
+        func collect(in text: String, into hits: inout Set<String>) {
+            guard !symbols.isEmpty else { return }
+            // Non-ASCII strings retain Foundation's canonical matching and
+            // Character-based boundaries. Binary string runs are usually ASCII.
+            if allASCII, text.utf8.withContiguousStorageIfAvailable({ bytes in
+                // A CR/LF pair is a single Swift Character.
+                guard bytes.allSatisfy({ $0 < 128 && $0 != 13 }) else { return false }
+                for index in bytes.indices where index == 0 || !isIdentifierByte(bytes[index - 1]) {
+                    guard let candidates = byFirstByte[bytes[index]] else { continue }
+                    for candidate in candidates {
+                        let end = index + candidate.bytes.count
+                        guard end <= bytes.count, end == bytes.count || !isIdentifierByte(bytes[end]),
+                              bytes[index..<end].elementsEqual(candidate.bytes) else { continue }
+                        hits.insert(candidate.name)
+                    }
+                }
+                return true
+            }) == true { return }
+            for symbol in symbols where BinaryStringScanner.containsToken(text, symbol) {
+                hits.insert(symbol)
+            }
+        }
+    }
+
+    private static func ingest(_ s: String, symbols: SymbolMatcher, into r: inout Result, depth: Int = 0,
                                encoding: String, offset: Int? = nil, truncatedEnd: Bool = false,
                                collectEvidence: Bool = true, boundedURL: Bool = false) {
         if collectEvidence {
@@ -431,9 +471,7 @@ public enum BinaryStringScanner {
                              wholeBareLiteral: true, truncatedEnd: truncatedEnd, boundedURL: boundedURL)
         }
         // Symbol hits.
-        for sym in symbols where Self.containsToken(s, sym) {
-            r.foundFrameworkSymbols.insert(sym)
-        }
+        symbols.collect(in: s, into: &r.foundFrameworkSymbols)
         // URLs (very simple: starts with http(s):// or file:// up to whitespace)
         if s.contains("http"), let m = s.range(of: #"https?://[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+"#, options: .regularExpression) {
             r.urls.insert(String(s[m]))
@@ -458,7 +496,7 @@ public enum BinaryStringScanner {
     /// Decode a base64 or hex run embedded in `s`; if it decodes to
     /// overwhelmingly printable ASCII, re-ingest it (depth 1 -- recursion-
     /// guarded so a decoded blob can't trigger another decode pass).
-    private static func decodeBlobs(in s: String, symbols: Set<String>, into r: inout Result, truncatedEnd: Bool) {
+    private static func decodeBlobs(in s: String, symbols: SymbolMatcher, into r: inout Result, truncatedEnd: Bool) {
         guard s.utf8.count >= 24 else { return }
         if let m = s.range(of: #"[A-Za-z0-9+/]{24,}={0,2}"#, options: .regularExpression),
            let data = Data(base64Encoded: String(s[m])),
