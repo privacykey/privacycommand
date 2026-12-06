@@ -63,6 +63,19 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
         }
 
         public func verifiedExecutable(in bundle: URL) throws -> URL {
+            try checkedExecutable(in: bundle, copyingTo: nil)
+        }
+
+        public func verifiedSnapshot(in bundle: URL) throws -> VerifiedSnapshot {
+            let snapshot = try VerifiedSnapshot()
+            let output = try FileHandle(forWritingTo: snapshot.url)
+            defer { try? output.close() }
+            _ = try checkedExecutable(in: bundle, copyingTo: output)
+            try output.synchronize()
+            return snapshot
+        }
+
+        private func checkedExecutable(in bundle: URL, copyingTo output: FileHandle?) throws -> URL {
             let parts = path.split(separator: "/", omittingEmptySubsequences: false)
             guard executable, !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
                   !path.utf8.contains(0), let size, let digest = verifiedDigest
@@ -77,10 +90,30 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             defer { try? handle.close() }
             guard let identity = ExecutableIdentity(handle), identity.size == size,
-                  try identity.digest(on: handle, prefix: Data()) == digest,
+                  try identity.digest(on: handle, prefix: Data(), copyingTo: output) == digest,
                   identity.stillNames(url) else { throw VerificationError.unverified }
             return url
         }
+    }
+
+    /// The inspector retains this private copy for the lifetime of its sheet.
+    public final class VerifiedSnapshot: Sendable {
+        public let url: URL
+        private let directory: URL
+
+        fileprivate init() throws {
+            let fm = FileManager.default
+            directory = fm.temporaryDirectory.appendingPathComponent("pc-inspect-" + UUID().uuidString)
+            try fm.createDirectory(at: directory, withIntermediateDirectories: false,
+                                   attributes: [.posixPermissions: 0o700])
+            url = directory.appendingPathComponent("component")
+            guard fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+                try? fm.removeItem(at: directory)
+                throw VerificationError.unverified
+            }
+        }
+
+        deinit { try? FileManager.default.removeItem(at: directory) }
     }
 
     public enum VerificationError: LocalizedError {
@@ -91,21 +124,42 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
     public static let currentVersion = 1
     /// Extraction and retention rules used to compare saved scans.
     public internal(set) var scannerRevision: Int? = 2
+    public private(set) var resourceExtensions: [String]? = EmbeddedResourceScanner.supportedExtensions.sorted()
     public let version: Int
     public internal(set) var artifactSHA256: String? = nil
     public private(set) var files: [File] = []
     public private(set) var limits: [String] = []
     public var complete: Bool { limits.isEmpty && files.allSatisfy { $0.limits.isEmpty } }
 
+    public var scopeSummary: String {
+        guard let resourceExtensions else { return "Selected app bundle. Resource types were not recorded in this report." }
+        return "Selected app bundle. Mach-O executables and resources with these extensions: "
+            + resourceExtensions.joined(separator: ", ") + ". Archives and other resource types are outside this scan."
+    }
+
+    /// A missing file can be compared only if its own inventory finished.
+    func inventoryCovers(executable: Bool) -> Bool {
+        limits.allSatisfy { reason in
+            switch reason {
+            case "Resource count limit", "Incomplete resource inventory", "Resource inventory unavailable",
+                 "Resource unavailable", "Resource outside selected bundle": return executable
+            case "Executable count limit", "Incomplete executable inventory": return !executable
+            case "Report occurrence limit": return scannerRevision != nil
+            default: return false
+            }
+        }
+    }
+
     static let maxMatches = 4_096
     private var remainingMatches = maxMatches
 
     init(version: Int = HostnameEvidence.currentVersion) { self.version = version }
 
-    private enum CodingKeys: String, CodingKey { case version, scannerRevision, files, limits, artifactSHA256 }
+    private enum CodingKeys: String, CodingKey { case version, scannerRevision, resourceExtensions, files, limits, artifactSHA256 }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        resourceExtensions = try container.decodeIfPresent([String].self, forKey: .resourceExtensions)
         scannerRevision = try container.decodeIfPresent(Int.self, forKey: .scannerRevision)
         version = try container.decode(Int.self, forKey: .version)
         guard version == Self.currentVersion else {
@@ -252,14 +306,16 @@ struct ExecutableIdentity: Equatable {
             && self == Self(info)
     }
 
-    func digest(on handle: FileHandle, prefix: Data) throws -> String? {
+    func digest(on handle: FileHandle, prefix: Data, copyingTo output: FileHandle? = nil) throws -> String? {
         guard try handle.offset() == prefix.count, prefix.count <= size else { return nil }
         var remaining = size - prefix.count
         var hasher = SHA256()
+        try output?.write(contentsOf: prefix)
         hasher.update(data: prefix)
         while remaining > 0 {
             let read = try autoreleasepool {
                 guard let chunk = try handle.read(upToCount: min(remaining, 1024 * 1024)) else { return 0 }
+                try output?.write(contentsOf: chunk)
                 hasher.update(data: chunk)
                 return chunk.count
             }

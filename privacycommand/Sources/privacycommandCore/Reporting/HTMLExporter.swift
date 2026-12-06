@@ -107,7 +107,7 @@ public enum HTMLExporter {
         let rows = evidence.files.flatMap { file in file.matches.map { (file, $0) } }
         let limit = 128
         let scope = evidence.complete ? "within scanner scope" : "partial"
-        html += "<p>Selected app · \(evidence.files.count) files listed · \(scope). Coverage includes Mach-O files and supported text and property-list resources.</p>"
+        html += "<p>Selected app · \(evidence.files.count) files listed · \(scope). \(escape(evidence.scopeSummary))</p>"
         if rows.isEmpty {
             html += "<p>No hostname strings found in the files examined.</p>"
         } else {

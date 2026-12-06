@@ -89,8 +89,9 @@ public enum DisassemblyAnalyzer {
         /// Host / URL-looking string literals found inside this function's
         /// body — best-effort candidate destinations.
         public let hostHints: [String]
-        /// The disassembly contained multiple labels with this name.
+        /// Architecture explicitly requested from the disassembler.
         public var architecture: String? = nil
+        /// The disassembly contained multiple labels with this name.
         public let ambiguousSymbol: Bool?
 
         public init(function: String, address: String? = nil,

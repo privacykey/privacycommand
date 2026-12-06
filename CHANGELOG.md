@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- CLI audits show how many files contain hostname strings. Use `audit --verbose` for locations or `audit --json` for the index. Upgrade previews show a short list of hostname changes. Their JSON includes both file indexes and the incoming artifact digest.
+
 - Upgrade previews identify the executable or resource that introduced a hostname string, including a known hostname appearing in another file. A partial scan qualifies the comparison.
 - In the desktop Static tab, search for a hostname, inspect its file and byte location, and open the matching executable to examine nearby networking code. Reports distinguish these findings from network connections recorded during a run. Reverse DNS labels include the observed address.
 

@@ -615,7 +615,8 @@ struct HostnameEvidenceView: View {
 
     private struct VerifiedTarget: Identifiable {
         let id = UUID()
-        let url: URL
+        let snapshot: HostnameEvidence.VerifiedSnapshot
+        let sourceLabel: String
         let host: String
         let digest: String?
     }
@@ -654,11 +655,11 @@ struct HostnameEvidenceView: View {
             guard let request = requested else { return }
             let file = request.file, bundle = report.bundle.url
             do {
-                let url = try await Task.detached(priority: .userInitiated) {
-                    try file.verifiedExecutable(in: bundle)
+                let snapshot = try await Task.detached(priority: .userInitiated) {
+                    try file.verifiedSnapshot(in: bundle)
                 }.value
                 try Task.checkCancellation()
-                verified = VerifiedTarget(url: url, host: request.match.host, digest: file.verifiedDigest)
+                verified = VerifiedTarget(snapshot: snapshot, sourceLabel: file.path, host: request.match.host, digest: file.verifiedDigest)
             } catch {
                 guard !Task.isCancelled else { return }
                 verificationError = "\(file.path) · \(HostnameEvidence.VerificationError.unverified.localizedDescription)"
@@ -666,8 +667,8 @@ struct HostnameEvidenceView: View {
             requested = nil
         }
         .sheet(item: $verified) { target in
-            DisassemblySummaryView(executableURL: target.url, onClose: { verified = nil },
-                                   selectedHostname: target.host, verifiedSHA256: target.digest)
+            DisassemblySummaryView(executableURL: target.snapshot.url, onClose: { verified = nil },
+                                   selectedHostname: target.host, verifiedSHA256: target.digest, sourceLabel: target.sourceLabel)
         }
     }
 
@@ -760,7 +761,7 @@ struct HostnameEvidenceView: View {
         return DisclosureGroup("Scan coverage · \(evidence.files.count) files\(evidence.complete ? "" : " · partial")") {
             VStack(alignment: .leading, spacing: 4) {
                 Text(evidence.artifactSHA256.map { "Artifact SHA-256 · \($0)" } ?? "Whole-build digest unavailable.")
-                Text("Selected app only. The scanner reads Mach-O files and supported text or property-list resources. Packaged JavaScript is outside this scope.")
+                Text(evidence.scopeSummary)
                 ForEach(evidence.limits, id: \.self) { Text($0) }
                 ForEach(incomplete) { file in
                     Text("\(file.path) · \(file.coverageSummary)")

@@ -228,6 +228,21 @@ enum AuditCommand {
             for sig in s.signals { print("  \(ansi.paint("•", .yellow)) \(sig)") }
         }
 
+        if let evidence = r.hostnameEvidence {
+            let sources = evidence.files.filter { !$0.matches.isEmpty }
+            let total = sources.reduce(0) { $0 + $1.matches.count }
+            field("Hostname strings", "\(total) host/file matches in \(sources.count) files"
+                  + (evidence.complete ? "" : " · partial scan"))
+            if verbose {
+                print("  " + evidence.scopeSummary)
+                for file in sources {
+                    for match in file.matches {
+                        print("  Found in file · \(match.host) · \(file.sourceLabel) · \(match.locationSummary)")
+                    }
+                }
+            }
+        }
+
         renderFindings(r, ansi: ansi, includeInfo: verbose, standalone: false)
 
         if r.inferredCapabilities.contains(where: { $0.inferredButNotDeclared }) {
@@ -359,6 +374,7 @@ enum AuditCommand {
         let capabilities: [Capability]
         let components: Components
         let signals: [String]
+        let hostnameEvidence: HostnameEvidence?
         let findings: [FindingJSON]
 
         struct Capability: Codable {
@@ -401,6 +417,7 @@ enum AuditCommand {
             components: .init(frameworks: r.frameworks.count, xpcServices: r.xpcServices.count,
                               helpers: r.helpers.count, loginItems: r.loginItems.count),
             signals: s.signals,
+            hostnameEvidence: r.hostnameEvidence,
             findings: r.warnings.map {
                 .init(severity: $0.severity.rawValue, message: $0.message, evidence: $0.evidence)
             })

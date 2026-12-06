@@ -193,6 +193,10 @@ struct UpdateComparisonSheet: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 headlineCard(diff)
+                if let digest = diff.right.artifactSHA256 {
+                    Text("Incoming artifact SHA-256 · " + digest)
+                        .font(.caption.monospaced()).textSelection(.enabled)
+                }
                 ForEach(diff.coverageNotes, id: \.self) { note in
                     Text(note).font(.caption).foregroundStyle(.secondary)
                 }
@@ -202,7 +206,7 @@ struct UpdateComparisonSheet: View {
                 if diff.changedSections.isEmpty {
                     HStack {
                         Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
-                        Text("No tracked differences between the current and new versions.")
+                        Text(diff.coverageNotes.isEmpty ? "No tracked differences between the current and new versions." : "No differences recorded within available coverage.")
                             .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 30)
@@ -368,8 +372,7 @@ struct UpdateComparisonSheet: View {
             ForEach(items, id: \.self) { item in
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Image(systemName: symbol).font(.caption2).foregroundStyle(color)
-                    Text(item).font(.callout)
-                        .lineLimit(2).truncationMode(.middle)
+                    Text(item).font(.callout).textSelection(.enabled)
                 }
             }
         }

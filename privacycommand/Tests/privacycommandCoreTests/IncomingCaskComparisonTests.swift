@@ -81,6 +81,37 @@ extension IncomingCaskComparisonTests {
         XCTAssertEqual(section.added.count, 1)
         XCTAssertTrue(section.added[0].contains("new in this file"))
         XCTAssertFalse(result.coverageNotes.isEmpty)
+        let newHelper = compare(evidence([:], limit: "Resource count limit"), after)
+        XCTAssertEqual(newHelper.changedSections.first { $0.title == "Hostname sources" }?.added.count, 1)
+    }
+
+    func testRevisionAndLegacyRetentionBoundaries() throws {
+        let full = evidence(["Main": "updates.example.com"])
+        var older = evidence(["Main": ""], limit: "Report occurrence limit")
+        older.scannerRevision = nil
+        let mixed = compare(older, full)
+        XCTAssertTrue(mixed.coverageNotes.contains { $0.contains("rules differ") })
+        XCTAssertEqual(mixed.changedSections.first { $0.title == "Hostname sources" }?.modified.count, 1)
+
+        var legacyFull = full
+        legacyFull.scannerRevision = nil
+        XCTAssertEqual(compare(older, legacyFull).changedSections.first?.modified.count, 1)
+        let retained = compare(evidence(["Main": ""], limit: "Report occurrence limit"), full)
+        XCTAssertEqual(retained.changedSections.first?.added.count, 1)
+    }
+
+    func testOneResourceBudgetReadsApplicationManifestFirst() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("other.example.net".utf8).write(to: root.appendingPathComponent("Other.txt"))
+        let manifest = root.appendingPathComponent("Contents/Info.plist")
+        try Data("updates.example.net".utf8).write(to: manifest)
+        let result = EmbeddedResourceScanner.scan(root: root, maxFiles: 1).evidence
+        XCTAssertEqual(result.files.map(\.path), ["Contents/Info.plist"])
+        XCTAssertTrue(result.limits.contains("Resource count limit"))
+        XCTAssertTrue(result.resourceExtensions?.contains("plist") == true)
+        XCTAssertFalse(result.resourceExtensions?.contains("asar") == true)
     }
 
     func testURLPunctuationAndWebSocketMetadata() {
@@ -102,7 +133,7 @@ extension IncomingCaskComparisonTests {
 
     func testInsufficientCoverageNeverConfirmsHostnameRemovalOrAddition() throws {
         let full = evidence(["UpdateHelper": "updates.example.com"])
-        for partial in [nil, evidence([:], limit: "Resource count limit"), evidence([:], version: 99)] {
+        for partial in [nil, evidence([:], limit: "Executable count limit"), evidence([:], version: 99)] {
             for result in [compare(full, partial), compare(partial, full)] {
                 XCTAssertFalse(result.coverageNotes.isEmpty)
                 let section = try XCTUnwrap(result.changedSections.first { $0.title == "Hostname sources" })
@@ -175,7 +206,13 @@ extension IncomingCaskComparisonTests {
         }
         let matched = try XCTUnwrap(stored.files.first { $0.executable })
         XCTAssertEqual(try matched.verifiedExecutable(in: root).path, helper.resolvingSymlinksInPath().path)
+        var snapshot: HostnameEvidence.VerifiedSnapshot? = try matched.verifiedSnapshot(in: root)
+        let snapshotURL = try XCTUnwrap(snapshot?.url)
         try Data(repeating: 65, count: contents.count).write(to: helper)
+        XCTAssertEqual(try Data(contentsOf: snapshotURL), contents)
+        XCTAssertThrowsError(try matched.verifiedSnapshot(in: root))
+        snapshot = nil
+        XCTAssertFalse(FileManager.default.fileExists(atPath: snapshotURL.path))
         XCTAssertThrowsError(try matched.verifiedExecutable(in: root))
         XCTAssertThrowsError(try XCTUnwrap(stored.files.first { !$0.executable }).verifiedExecutable(in: root))
         let clipped = EmbeddedResourceScanner.scan(root: root, maxBytesPerFile: 19).evidence

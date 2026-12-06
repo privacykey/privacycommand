@@ -23,6 +23,7 @@ struct DisassemblySummaryView: View {
     let onClose: () -> Void
     var selectedHostname: String? = nil
     var verifiedSHA256: String? = nil
+    var sourceLabel: String? = nil
 
     @StateObject private var runner = ForensicSummaryRunner()
     /// Whether a usable Ghidra `analyzeHeadless` was found — gates the
@@ -64,7 +65,7 @@ struct DisassemblySummaryView: View {
                     Text("Forensic summary").font(.title2.bold())
                     InfoButton(articleID: "asm-forensic-summary")
                 }
-                Text(executableURL.path)
+                Text(sourceLabel ?? executableURL.path)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)

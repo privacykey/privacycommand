@@ -21,7 +21,7 @@ public enum EmbeddedResourceScanner {
 
     /// A small, text-config-oriented extension set. We deliberately don't read
     /// every asset — images, fonts, and `.car` archives aren't text configs.
-    private static let scannableExtensions: Set<String> = [
+    static let supportedExtensions: Set<String> = [
         "plist", "json", "strings", "xml", "cfg", "conf",
         "yaml", "yml", "txt", "config", "ini", "env"
     ]
@@ -50,9 +50,13 @@ public enum EmbeddedResourceScanner {
         var scanned = 0
         var processed = Set<String>()
         let rootPrefix = root.resolvingSymlinksInPath().standardizedFileURL.path + "/"
-        for case let url as URL in walker {
+        // Read the application manifest before a locale-heavy bundle exhausts the cap.
+        let manifests = ["Contents/Info.plist", "Info.plist"].map { root.appendingPathComponent($0) }
+            .filter { fm.fileExists(atPath: $0.path) }
+        var priority = manifests.makeIterator()
+        while let url = priority.next() ?? walker.nextObject() as? URL {
             let ext = url.pathExtension.lowercased()
-            guard scannableExtensions.contains(ext) else { continue }
+            guard supportedExtensions.contains(ext) else { continue }
             let resolved = url.resolvingSymlinksInPath().standardizedFileURL
             guard resolved.path.hasPrefix(rootPrefix)
             else { result.evidence.limit("Resource outside selected bundle"); continue }

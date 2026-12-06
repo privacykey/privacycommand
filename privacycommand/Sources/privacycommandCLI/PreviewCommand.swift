@@ -808,17 +808,25 @@ enum PreviewCommand {
             let deltaText = ansi.paint("(\(deltaLabel(delta)))", delta > 0 ? .yellow : delta < 0 ? .green : .dim)
             print("    incoming\(version): risk \(d.installedRiskScore) → \(d.incomingRiskScore) \(deltaText)")
             for note in d.diff.coverageNotes { print("      " + ansi.paint(note, .dim)) }
+            if let digest = d.diff.right.artifactSHA256 { print("      Incoming artifact SHA-256 · " + digest) }
             let changed = d.diff.changedSections
             if changed.isEmpty {
                 print("      " + ansi.paint(d.diff.coverageNotes.isEmpty ? "no privacy-relevant changes" : "no differences recorded within available coverage", .green))
             } else {
                 for sec in changed {
+                    if sec.title == "Hostname sources" {
+                        let rows = sec.added.map { ansi.paint("+ \($0)", .yellow) }
+                            + sec.removed.map { ansi.paint("− \($0)", .dim) }
+                            + sec.modified.map { "~ " + $0.display }
+                        for row in rows.prefix(12) { print("      Hostname sources: " + row) }
+                        if rows.count > 12 {
+                            print("      \(rows.count - 12) more hostname changes. Use --json for every row and file location.")
+                        }
+                        continue
+                    }
                     for a in sec.added    { print("      " + ansi.paint("+ \(sec.title): \(a)", .yellow)) }
                     for rm in sec.removed { print("      " + ansi.paint("− \(sec.title): \(rm)", .dim)) }
-                    for m in sec.modified {
-                        let detail = sec.title == "Hostname sources" ? m.display : "\(m.before) → \(m.after)"
-                        print("      ~ \(sec.title): \(detail)")
-                    }
+                    for m in sec.modified { print("      ~ \(sec.title): \(m.before) → \(m.after)") }
                 }
             }
         case .skipped(let why):
@@ -890,6 +898,8 @@ enum PreviewCommand {
         let changedSections: [SectionJSON]?
         var coverageNotes: [String]? = nil
         var incomingArtifactSHA256: String? = nil
+        var installedHostnameEvidence: HostnameEvidence? = nil
+        var incomingHostnameEvidence: HostnameEvidence? = nil
     }
 
     struct SectionJSON: Codable {
@@ -975,7 +985,9 @@ enum PreviewCommand {
                              riskScoreDelta: d.riskScoreDelta,
                              changedSections: sections,
                              coverageNotes: d.diff.coverageNotes.isEmpty ? nil : d.diff.coverageNotes,
-                             incomingArtifactSHA256: d.diff.right.artifactSHA256)
+                             incomingArtifactSHA256: d.diff.right.artifactSHA256,
+                             installedHostnameEvidence: d.installedHostnameEvidence,
+                             incomingHostnameEvidence: d.incomingHostnameEvidence)
         }
     }
 

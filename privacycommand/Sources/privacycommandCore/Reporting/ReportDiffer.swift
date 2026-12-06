@@ -199,14 +199,19 @@ public struct ReportDiffer: Sendable {
         modified.append(contentsOf: moves.changes)
         for path in Set(before.keys).union(after.keys).sorted() {
             let a = before[path] ?? [], b = after[path] ?? []
+            // A time or retention limit can produce different samples of identical bytes.
+            if a.count == 1, b.count == 1, let digest = a[0].verifiedDigest, digest == b[0].verifiedDigest {
+                continue
+            }
             let prior = Set(a.flatMap { $0.matches.map(\.host) })
             let later = Set(b.flatMap { $0.matches.map(\.host) })
             // A missing file is meaningful only when enumeration finished. Duplicate
             // source records (e.g. from a saved report) make that path ambiguous.
+            guard let kind = (a.first ?? b.first)?.executable else { continue }
             func covered(_ files: [HostnameEvidence.File], in evidence: HostnameEvidence?) -> Bool {
                 guard sameRules, let evidence, evidence.version == HostnameEvidence.currentVersion,
                       files.count <= 1 else { return false }
-                guard let file = files.first else { return evidence.limits.isEmpty }
+                guard let file = files.first else { return evidence.inventoryCovers(executable: kind) }
                 // Older indexes marked report-level truncation only once, without naming affected files.
                 if evidence.scannerRevision == nil, evidence.limits.contains("Report occurrence limit") { return false }
                 return file.limits.isEmpty

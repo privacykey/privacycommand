@@ -235,6 +235,7 @@ final class BinaryStringScannerTests: XCTestCase {
         }
         XCTAssertEqual(evidence.files.flatMap(\.matches).count, 4096)
         XCTAssertTrue(evidence.limits.contains("Report occurrence limit"))
+        XCTAssertEqual(evidence.files.filter { $0.limits.contains("Report occurrence limit") }.map(\.path), ["file16"])
     }
 
     private func makeFixture(named: String, contents: String) -> URL {

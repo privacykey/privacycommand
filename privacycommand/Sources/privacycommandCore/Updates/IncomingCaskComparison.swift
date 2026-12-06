@@ -14,7 +14,13 @@ public enum IncomingCaskComparison {
         /// "added" entry is something the upgrade *introduces*.
         public let diff: ReportDiff
 
-        public init(incomingSummary: NoteworthySummary, diff: ReportDiff) {
+        public let installedHostnameEvidence: HostnameEvidence?
+        public let incomingHostnameEvidence: HostnameEvidence?
+
+        public init(incomingSummary: NoteworthySummary, diff: ReportDiff,
+                    installedHostnameEvidence: HostnameEvidence? = nil, incomingHostnameEvidence: HostnameEvidence? = nil) {
+            self.installedHostnameEvidence = installedHostnameEvidence
+            self.incomingHostnameEvidence = incomingHostnameEvidence
             self.incomingSummary = incomingSummary
             self.diff = diff
         }
@@ -33,7 +39,8 @@ public enum IncomingCaskComparison {
         let right = wrap(incoming, label: "incoming")
         return IncomingDiff(
             incomingSummary: NoteworthySummary.summarize(incoming),
-            diff: ReportDiffer().diff(left: left, right: right))
+            diff: ReportDiffer().diff(left: left, right: right),
+            installedHostnameEvidence: installed.hostnameEvidence, incomingHostnameEvidence: incoming.hostnameEvidence)
     }
 
     /// Static-only `RunReport` wrapper. Kept consistent with the GUI's
