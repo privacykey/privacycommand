@@ -71,4 +71,45 @@ final class FlagsScannerTests: XCTestCase {
         XCTAssertTrue(kinds("feature_flag").contains(.featureFlag))
         XCTAssertTrue(kinds("FeatureToggle").contains(.featureFlag))
     }
+
+    func testEveryRulePrefixReachesItsMatcher() {
+        let cases: [(FlagFinding.Kind, [String])] = [
+            (.trialState, ["is_trial", "haslicense", "IsTrialActive"]),
+            (.trialExpiry, ["trialExpiration", "days_left"]),
+            (.subscription, ["subscription_expiry"]),
+            (.licenseKey, ["licensekey", "activation_code", "registration_id"]),
+            (.proPremium, ["pro_mode", "premiumfeature", "paid_user"]),
+            (.launchDarkly, ["LDClient", "launchdarkly", "LaunchDarkly", "ld_user"]),
+            (.optimizely, ["OptimizelyClient", "optly", "OPTIMIZELY"]),
+            (.firebaseRemoteConfig, ["FIRRemoteConfig", "firebase_remote_config", "getRemoteConfig"]),
+            (.posthogFlag, ["PHGPostHog", "posthog"]),
+            (.statsig, ["StatsigClient", "statsig", "checkGate", "getDynamicConfig"]),
+            (.unleash, ["UnleashClient", "getunleash", "unleash_api"]),
+            (.featureFlag, ["feature_flag", "FeatureFlags", "kFeature_1", "isFeatureEnabled", "getFeatureFlag"]),
+            (.experiment, ["experiment_id", "abTest", "variant_name", "treatment_group"]),
+            (.debugFlag, ["DEBUG_MODE", "isDebug_1", "debug_enabled", "kDebugTest"]),
+            (.internalOnly, ["internal_build", "staffonly", "employee_build"])
+        ]
+        for (kind, words) in cases {
+            for word in words {
+                let findings = FlagsScanner.scan(data: Data("!\(word)!".utf8)).findings
+                XCTAssertEqual(findings.map(\.kind), [kind], word)
+                XCTAssertEqual(findings.map(\.rawMatch), [word], word)
+            }
+        }
+    }
+
+    func testRunBoundariesFirstMatchRuleOrderingAndDeduplication() {
+        let runs = [
+            "isDebugLater:statsig:haslicense:is_trial:IsTrialActive:featureFlag:FeatureToggle",
+            "xstatsig _feature_flag kFeature abTest9 9DEBUG_MODE is_trial_extra",
+            "isDebugLater featureFlag",
+            "isDebugNew.OPTIMIZELY[abTest]"
+        ]
+        let bytes = Data(runs.joined(separator: "\0").utf8)
+        XCTAssertEqual(FlagsScanner.scan(data: bytes).findings.map(\.rawMatch), [
+            "haslicense", "IsTrialActive", "statsig", "featureFlag", "isDebugLater",
+            "OPTIMIZELY", "abTest", "isDebugNew"
+        ])
+    }
 }

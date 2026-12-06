@@ -43,6 +43,7 @@ public enum FlagsScanner {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         var findings: [FlagFinding] = []
         var seen: Set<String> = []
+        var candidates: UInt32 = 0
         var current = [UInt8]()
         current.reserveCapacity(256)
 
@@ -50,19 +51,40 @@ public enum FlagsScanner {
             // Most flag identifiers are short. Don't bother scanning
             // strings shorter than 6 chars — every match would be a
             // false positive in libstdc++ symbols.
-            if current.count >= 6, let s = String(bytes: current, encoding: .ascii) {
-                applyRules(to: s, into: &findings, seen: &seen)
+            if candidates != 0, current.count >= 6 {
+                let s = String(decoding: current, as: UTF8.self)
+                applyRules(to: s, candidates: candidates, into: &findings, seen: &seen)
             }
             current.removeAll(keepingCapacity: true)
+            candidates = 0
         }
 
-        for b in data {
-            if b >= 0x20 && b < 0x7F {
-                current.append(b)
-            } else {
-                flush()
-                if Date() > deadline { break }
+        // Every rule starts at an ASCII word boundary. Two leading bytes
+        // cheaply exclude most rules before creating a string or calling ICU.
+        var previousIsWord = false
+        var wordStart: UInt8?
+        for region in data.regions {
+            let expired = region.withUnsafeBytes { raw in
+                for b in raw {
+                    if b >= 0x20 && b < 0x7F {
+                        if let first = wordStart {
+                            candidates |= prefixMasks[Int(first) * 128 + Int(b)]
+                        }
+                        let folded = b | 0x20
+                        let isWord = (97...122).contains(folded) || (48...57).contains(b) || b == 95
+                        wordStart = isWord && !previousIsWord ? b : nil
+                        previousIsWord = isWord
+                        current.append(b)
+                    } else {
+                        flush()
+                        previousIsWord = false
+                        wordStart = nil
+                        if Date() > deadline { return true }
+                    }
+                }
+                return false
             }
+            if expired { break }
         }
         flush()
         return Result(findings: findings)
@@ -70,11 +92,17 @@ public enum FlagsScanner {
 
     // MARK: - Rules
 
-    private static func applyRules(to s: String,
+    private static func applyRules(to s: String, candidates: UInt32,
                                    into findings: inout [FlagFinding],
                                    seen: inout Set<String>) {
-        for rule in rules {
-            guard let m = rule.matcher(s) else { continue }
+        var remaining = candidates
+        let range = NSRange(location: 0, length: s.utf8.count) // printable ASCII
+        while remaining != 0 {
+            let rule = rules[remaining.trailingZeroBitCount]
+            remaining &= remaining - 1
+            guard let match = rule.regex.firstMatch(in: s, range: range),
+                  let matched = Range(match.range, in: s) else { continue }
+            let m = String(s[matched])
             let key = "\(rule.kind.rawValue):\(m.lowercased())"
             if seen.insert(key).inserted {
                 findings.append(FlagFinding(
@@ -89,15 +117,29 @@ public enum FlagsScanner {
     private struct Rule {
         let kind: FlagFinding.Kind
         let kbArticleID: String?
-        /// Returns the matched substring, or nil if no match.
-        let matcher: @Sendable (String) -> String?
+        let prefixes: [String]
+        let regex: NSRegularExpression
+
+        init(kind: FlagFinding.Kind, kbArticleID: String, prefixes: [String], pattern: String) {
+            self.kind = kind
+            self.kbArticleID = kbArticleID
+            self.prefixes = prefixes
+            self.regex = try! NSRegularExpression(pattern: pattern)
+        }
     }
 
-    /// Whole-string regex helper.
-    private static func first(in s: String, pattern: String) -> String? {
-        guard let r = s.range(of: pattern, options: .regularExpression) else { return nil }
-        return String(s[r])
-    }
+    private static let prefixMasks: [UInt32] = {
+        precondition(rules.count <= UInt32.bitWidth)
+        var masks = [UInt32](repeating: 0, count: 128 * 128)
+        for (index, rule) in rules.enumerated() {
+            for prefix in rule.prefixes {
+                let bytes = Array(prefix.utf8)
+                precondition(bytes.count == 2 && bytes.allSatisfy { $0 < 128 })
+                masks[Int(bytes[0]) * 128 + Int(bytes[1])] |= 1 << index
+            }
+        }
+        return masks
+    }()
 
     // MARK: - Rule table
 
@@ -106,75 +148,59 @@ public enum FlagsScanner {
         // ─── Trial / licensing ─────────────────────────────────────────────
 
         // Boolean-y trial / pro / premium state. snake_case + camelCase.
-        Rule(kind: .trialState, kbArticleID: "flag-trial-state") { s in
-            first(in: s, pattern: #"\b(?:is[_]?(?:trial|pro|premium|paid|free|registered|activated|expired)|has[_]?(?:trial|premium|license))\b"#)
-        },
-        Rule(kind: .trialState, kbArticleID: "flag-trial-state") { s in
-            first(in: s, pattern: #"\bIs(?:Trial|Pro|Premium|Paid|Registered|Activated|Expired|InTrial|TrialActive)\b"#)
-        },
+        Rule(kind: .trialState, kbArticleID: "flag-trial-state", prefixes: ["is", "ha"],
+             pattern: #"\b(?:is[_]?(?:trial|pro|premium|paid|free|registered|activated|expired)|has[_]?(?:trial|premium|license))\b"#),
+        Rule(kind: .trialState, kbArticleID: "flag-trial-state", prefixes: ["Is"],
+             pattern: #"\bIs(?:Trial|Pro|Premium|Paid|Registered|Activated|Expired|InTrial|TrialActive)\b"#),
 
         // Trial expiry / day counters.
-        Rule(kind: .trialExpiry, kbArticleID: "flag-trial-expiry") { s in
-            first(in: s, pattern: #"\b(?:trial[_]?(?:days|end|start|expir(?:y|es|ed|ation)|remaining)|days[_]?(?:remaining|left)|trialEnd|trialStart|trialExpir\w*)\b"#)
-        },
+        Rule(kind: .trialExpiry, kbArticleID: "flag-trial-expiry", prefixes: ["tr", "da"],
+             pattern: #"\b(?:trial[_]?(?:days|end|start|expir(?:y|es|ed|ation)|remaining)|days[_]?(?:remaining|left)|trialEnd|trialStart|trialExpir\w*)\b"#),
 
         // Subscription state.
-        Rule(kind: .subscription, kbArticleID: "flag-subscription") { s in
-            first(in: s, pattern: #"\bsubscription[_]?(?:status|state|expir\w*|renewal|period|tier|plan)\b"#)
-        },
+        Rule(kind: .subscription, kbArticleID: "flag-subscription", prefixes: ["su"],
+             pattern: #"\bsubscription[_]?(?:status|state|expir\w*|renewal|period|tier|plan)\b"#),
 
         // License keys / activation codes (the *names*, not the values —
         // SecretsScanner handles values).
-        Rule(kind: .licenseKey, kbArticleID: "flag-license-key") { s in
-            first(in: s, pattern: #"\b(?:license|activation|registration)[_]?(?:key|code|token|id)\b"#)
-        },
+        Rule(kind: .licenseKey, kbArticleID: "flag-license-key", prefixes: ["li", "ac", "re"],
+             pattern: #"\b(?:license|activation|registration)[_]?(?:key|code|token|id)\b"#),
 
         // Pro / Premium / Tier-related flags.
-        Rule(kind: .proPremium, kbArticleID: "flag-pro-premium") { s in
-            first(in: s, pattern: #"\b(?:pro[_]?(?:feature|mode|user|version|enabled)|premium[_]?(?:feature|mode|user|tier|enabled)|paid[_]?(?:feature|user|tier))\b"#)
-        },
+        Rule(kind: .proPremium, kbArticleID: "flag-pro-premium", prefixes: ["pr", "pa"],
+             pattern: #"\b(?:pro[_]?(?:feature|mode|user|version|enabled)|premium[_]?(?:feature|mode|user|tier|enabled)|paid[_]?(?:feature|user|tier))\b"#),
 
         // ─── Feature flag platforms ────────────────────────────────────────
 
-        Rule(kind: .launchDarkly, kbArticleID: "flag-launchdarkly") { s in
-            first(in: s, pattern: #"\b(?:LDClient|launchdarkly|LaunchDarkly|ld_user|LDValue|LDFlagKey)\b"#)
-        },
-        Rule(kind: .optimizely, kbArticleID: "flag-optimizely") { s in
-            first(in: s, pattern: #"\b(?:OptimizelyClient|optimizely|OPTIMIZELY|optly)\b"#)
-        },
-        Rule(kind: .firebaseRemoteConfig, kbArticleID: "flag-firebase-remote-config") { s in
-            first(in: s, pattern: #"\b(?:FIRRemoteConfig|firebase[_]?remote[_]?config|getRemoteConfig)\b"#)
-        },
-        Rule(kind: .posthogFlag, kbArticleID: "flag-posthog") { s in
-            first(in: s, pattern: #"\b(?:PHGPostHog|posthog)\b"#)
-        },
-        Rule(kind: .statsig, kbArticleID: "flag-statsig") { s in
-            first(in: s, pattern: #"\b(?:StatsigClient|statsig|checkGate|getExperiment|getDynamicConfig)\b"#)
-        },
-        Rule(kind: .unleash, kbArticleID: "flag-unleash") { s in
-            first(in: s, pattern: #"\b(?:UnleashClient|getunleash|unleash[_]?(?:toggle|api|context))\b"#)
-        },
+        Rule(kind: .launchDarkly, kbArticleID: "flag-launchdarkly", prefixes: ["LD", "la", "La", "ld"],
+             pattern: #"\b(?:LDClient|launchdarkly|LaunchDarkly|ld_user|LDValue|LDFlagKey)\b"#),
+        Rule(kind: .optimizely, kbArticleID: "flag-optimizely", prefixes: ["Op", "op", "OP"],
+             pattern: #"\b(?:OptimizelyClient|optimizely|OPTIMIZELY|optly)\b"#),
+        Rule(kind: .firebaseRemoteConfig, kbArticleID: "flag-firebase-remote-config", prefixes: ["FI", "fi", "ge"],
+             pattern: #"\b(?:FIRRemoteConfig|firebase[_]?remote[_]?config|getRemoteConfig)\b"#),
+        Rule(kind: .posthogFlag, kbArticleID: "flag-posthog", prefixes: ["PH", "po"],
+             pattern: #"\b(?:PHGPostHog|posthog)\b"#),
+        Rule(kind: .statsig, kbArticleID: "flag-statsig", prefixes: ["St", "st", "ch", "ge"],
+             pattern: #"\b(?:StatsigClient|statsig|checkGate|getExperiment|getDynamicConfig)\b"#),
+        Rule(kind: .unleash, kbArticleID: "flag-unleash", prefixes: ["Un", "ge", "un"],
+             pattern: #"\b(?:UnleashClient|getunleash|unleash[_]?(?:toggle|api|context))\b"#),
 
         // ─── Generic feature flag patterns ─────────────────────────────────
 
-        Rule(kind: .featureFlag, kbArticleID: "flag-generic") { s in
-            first(in: s, pattern: #"\b(?:feature[_]?flag(?:s)?|featureFlag(?:s)?|FeatureFlag(?:s)?|feature[_]?toggle|FeatureToggle|kFeature\w+|isFeatureEnabled|getFeatureFlag)\b"#)
-        },
+        Rule(kind: .featureFlag, kbArticleID: "flag-generic", prefixes: ["fe", "Fe", "kF", "is", "ge"],
+             pattern: #"\b(?:feature[_]?flag(?:s)?|featureFlag(?:s)?|FeatureFlag(?:s)?|feature[_]?toggle|FeatureToggle|kFeature\w+|isFeatureEnabled|getFeatureFlag)\b"#),
 
         // ─── A/B experiments ───────────────────────────────────────────────
 
-        Rule(kind: .experiment, kbArticleID: "flag-experiment") { s in
-            first(in: s, pattern: #"\b(?:experiment[_]?(?:id|name|variant|key|group)|abtest|ab[_]?test|abTest|variant[_]?(?:id|name|group)|treatment[_]?(?:group|name))\b"#)
-        },
+        Rule(kind: .experiment, kbArticleID: "flag-experiment", prefixes: ["ex", "ab", "va", "tr"],
+             pattern: #"\b(?:experiment[_]?(?:id|name|variant|key|group)|abtest|ab[_]?test|abTest|variant[_]?(?:id|name|group)|treatment[_]?(?:group|name))\b"#),
 
         // ─── Debug / dev / internal-only ───────────────────────────────────
 
-        Rule(kind: .debugFlag, kbArticleID: "flag-debug") { s in
-            first(in: s, pattern: #"\b(?:DEBUG[_]?(?:MODE|ENABLED|BUILD)|isDebug\w*|debug[_]?mode|debug[_]?enabled|kDebug\w+)\b"#)
-        },
-        Rule(kind: .internalOnly, kbArticleID: "flag-internal-only") { s in
-            first(in: s, pattern: #"\b(?:internal[_]?(?:only|build|user|tier|feature)|staff[_]?(?:only|user|mode)|employee[_]?(?:only|build))\b"#)
-        }
+        Rule(kind: .debugFlag, kbArticleID: "flag-debug", prefixes: ["DE", "is", "de", "kD"],
+             pattern: #"\b(?:DEBUG[_]?(?:MODE|ENABLED|BUILD)|isDebug\w*|debug[_]?mode|debug[_]?enabled|kDebug\w+)\b"#),
+        Rule(kind: .internalOnly, kbArticleID: "flag-internal-only", prefixes: ["in", "st", "em"],
+             pattern: #"\b(?:internal[_]?(?:only|build|user|tier|feature)|staff[_]?(?:only|user|mode)|employee[_]?(?:only|build))\b"#)
     ]
 }
 

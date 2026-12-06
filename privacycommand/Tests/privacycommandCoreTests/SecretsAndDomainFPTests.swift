@@ -58,6 +58,17 @@ final class SecretsAndDomainFPTests: XCTestCase {
         XCTAssertTrue(secretKinds("-----BEGIN RSA PRIVATE KEY-----").contains(.pemPrivateKey))
     }
 
+    func testOverlongRunIsSkippedWithoutLosingNextOffset() {
+        let header = "-----BEGIN RSA PRIVATE KEY-----"
+        let overlong = String(repeating: "a", count: 9000) + header
+        var bytes = Data(overlong.utf8)
+        bytes.append(0)
+        bytes.append(contentsOf: header.utf8)
+        let findings = SecretsScanner.scan(data: bytes).findings
+        XCTAssertEqual(findings.map(\.kind), [.pemPrivateKey])
+        XCTAssertEqual(findings.first?.byteOffset, overlong.utf8.count + 1)
+    }
+
     // MARK: - Domain reclassification
 
     func testDomainReclassifications() {
