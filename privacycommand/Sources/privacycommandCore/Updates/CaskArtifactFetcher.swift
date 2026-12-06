@@ -141,16 +141,37 @@ public enum CaskArtifactFetcher {
         token: String, preferredAppName: String? = nil, pkgPath: String? = nil,
         expectedSHA256: String? = nil, progress: ((Phase) -> Void)? = nil, _ body: (URL, String) throws -> T
     ) async throws -> T {
-        guard let brew = HomebrewCaskInventory.brewExecutable() else { throw FetchError.brewNotFound }
-
-        return try await withDownloadedApp(brew: brew, token: token, preferredAppName: preferredAppName,
-                                           pkgPath: pkgPath, expectedSHA256: expectedSHA256, progress: progress, body)
+        let download = try prepareDownload(token: token, expectedSHA256: expectedSHA256, progress: progress)
+        return try await download.withApp(preferredAppName: preferredAppName, pkgPath: pkgPath, body)
     }
 
     static func withDownloadedApp<T>(
         brew: URL, token: String, preferredAppName: String? = nil, pkgPath: String? = nil,
         expectedSHA256: String?, progress: ((Phase) -> Void)? = nil, _ body: (URL, String) throws -> T
     ) async throws -> T {
+        let download = try prepareDownload(brew: brew, token: token, expectedSHA256: expectedSHA256, progress: progress)
+        return try await download.withApp(preferredAppName: preferredAppName, pkgPath: pkgPath, body)
+    }
+
+    /// Owns the private archive whose checksum was checked during preparation.
+    public struct PreparedDownload: Sendable {
+        fileprivate let archive: HashedArchive
+        fileprivate let format: Format
+
+        public func withApp<T>(preferredAppName: String?, pkgPath: String?,
+                               _ body: (URL, String) throws -> T) async throws -> T {
+            try await withArchivedApp(archive, format: format, preferredAppName: preferredAppName, pkgPath: pkgPath, body)
+        }
+    }
+
+    public static func prepareDownload(token: String, expectedSHA256: String?,
+                                       progress: ((Phase) -> Void)? = nil) throws -> PreparedDownload {
+        guard let brew = HomebrewCaskInventory.brewExecutable() else { throw FetchError.brewNotFound }
+        return try prepareDownload(brew: brew, token: token, expectedSHA256: expectedSHA256, progress: progress)
+    }
+
+    static func prepareDownload(brew: URL, token: String, expectedSHA256: String?,
+                                progress: ((Phase) -> Void)? = nil) throws -> PreparedDownload {
         // 1. Resolve the cache path (no download) and decide if we can open it.
         let cacheData: Data
         do {
@@ -171,8 +192,7 @@ public enum CaskArtifactFetcher {
            FileManager.default.fileExists(atPath: cacheURL.path),
            let cached = try? HashedArchive(at: cacheURL), cached.digest == pin.lowercased() {
             progress?(.unpacking)
-            return try await withArchivedApp(cached, format: format, preferredAppName: preferredAppName,
-                                             pkgPath: pkgPath, body)
+            return PreparedDownload(archive: cached, format: format)
         }
 
         // 2. Download. Idempotent + validates the checksum; runChecked throws on
@@ -189,17 +209,14 @@ public enum CaskArtifactFetcher {
             throw FetchError.fetchFailed("brew fetch reported success but left nothing in the cache.")
         }
 
-        // 3. Acquire the .app + a teardown thunk, then run body with guaranteed
-        //    cleanup. `defer` can't `await` (DMGMounter.detach is async), so the
-        //    do/catch invokes cleanup explicitly on both paths.
+        // Freeze the downloaded bytes before exposing them to analysis.
         progress?(.unpacking)
         let archive = try HashedArchive(at: cacheURL)
         if let expectedSHA256, !["no_check", ":no_check"].contains(expectedSHA256),
            archive.digest != expectedSHA256.lowercased() {
             throw FetchError.fetchFailed("Downloaded artifact differs from the SHA-256 declared by Homebrew.")
         }
-        return try await withArchivedApp(archive, format: format, preferredAppName: preferredAppName,
-                                         pkgPath: pkgPath, body)
+        return PreparedDownload(archive: archive, format: format)
     }
 
     /// Reopen an explicitly selected local archive only when the private copy matches the saved scan.
@@ -213,7 +230,7 @@ public enum CaskArtifactFetcher {
                                          pkgPath: nil) { app, _ in try body(app) }
     }
 
-    private struct HashedArchive {
+    fileprivate struct HashedArchive: Sendable {
         let snapshot: ArtifactSnapshot
         let digest: String
 

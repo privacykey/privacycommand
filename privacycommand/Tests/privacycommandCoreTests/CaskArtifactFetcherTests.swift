@@ -165,12 +165,23 @@ final class CaskArtifactFetcherTests: XCTestCase {
         }
         XCTAssertEqual(try calls(), 7)
 
+        // Lookahead keeps its private, verified bytes across an arbitrary delay.
+        // Opening the prepared app must never fetch again or reopen the cache.
+        let prepared = try CaskArtifactFetcher.prepareDownload(brew: brew, token: "fixture", expectedSHA256: nil)
+        XCTAssertEqual(try calls(), 8)
+        try fm.removeItem(at: cache)
+        try await prepared.withApp(preferredAppName: "Fixture.app", pkgPath: nil) { app, scannedDigest in
+            XCTAssertEqual(scannedDigest, digest)
+            XCTAssertEqual(try String(contentsOf: app.appendingPathComponent("marker"), encoding: .utf8), "fixture")
+        }
+        XCTAssertEqual(try calls(), 8)
+
         let invalidZip = Data("not a zip".utf8)
         try invalidZip.write(to: cache, options: .atomic)
         do { try await run(ProvenanceReader.sha256(of: cache)); XCTFail("Expected extraction failure") }
         catch CaskArtifactFetcher.FetchError.extractionFailed {}
         XCTAssertEqual(phases, ["unpacking"])
-        XCTAssertEqual(try calls(), 7)
+        XCTAssertEqual(try calls(), 8)
     }
 
     /// Live end-to-end `.pkg`-in-`.dmg` check (downloads GPG Suite, ~30 MB).
