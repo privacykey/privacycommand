@@ -28,13 +28,20 @@ def check(binary, root):
     new = make_app(root / "after", 2, "https://stable.example.net wss://socket.example.org/?to=new.example.net new-api.example.org")
     for app in (old, new):
         (app / "Contents/Resources/Retained.txt").write_text("arm.example.org")
+        (app / "Contents/Resources/URLs.txt").write_text(
+            r"//user.example.net:secret.example.net@real.example.org/path.example.org?key=query.example.org "
+            r"https:\/\/escaped.example.org\/path.example.org?q=escapedquery.example.org")
     # The incoming Intel slice is byte-for-byte identical to the one in the installed universal app.
     source = root / "fixture.c"
-    source.write_text('#include <netdb.h>\nint main(void) { struct addrinfo *a = 0; return getaddrinfo(HOST, "443", 0, &a); }')
+    source.write_text('#include <netdb.h>\n__attribute__((used)) static const char shared[] = "shared.example.net";\nint main(void) { struct addrinfo *a = 0; return getaddrinfo(HOST, "443", 0, &a); }')
     for arch, host in [("arm64", "arm.example.org"), ("x86_64", "intel.example.org")]:
         subprocess.run(["xcrun", "clang", "-arch", arch, "-O0", f'-DHOST="{host}"', source, "-o", root / arch], check=True)
     subprocess.run(["lipo", "-create", root / "arm64", root / "x86_64", "-output", old / "Contents/MacOS/Example"], check=True)
     shutil.copyfile(root / "x86_64", new / "Contents/MacOS/Example")
+    for app in (old, new):
+        helper = app / "Contents/Helpers/Worker"
+        helper.parent.mkdir()
+        shutil.copyfile(root / "x86_64", helper)
     archive = root / "incoming.zip"
     subprocess.run(["ditto", "-c", "-k", "--keepParent", new, archive], check=True)
     brew = root / "bin" / "brew"
@@ -61,7 +68,24 @@ esac
     installed = json.loads(run("audit", old, "--json"))
     hints = {h["architecture"]: h["nearbyHostnames"] for h in installed["nearbyCodeHints"] if h["function"] == "_main"}
     assert hints == {"arm64": ["arm.example.org"], "x86_64": ["intel.example.org"]}, hints
-    fetched = json.loads(run("preview", "--fetch", "--json"))[0]["fetched"]
+    saved = root / "review.json"
+    saved.write_text(run("preview", "--fetch", "--json"))
+    fetched = json.loads(saved.read_text())[0]["fetched"]
+    component = "Contents/MacOS/Example"
+    inspect_args = ["inspect", saved, "fixture", "incoming", "intel.example.org", component]
+    context = json.loads(run(*inspect_args, "--json"))
+    assert context["architecture"] == "x86_64" and context["verifiedArchiveSHA256"] == declared
+    assert context["nearbyFunctions"] == ["_main"] and context["instructionReferences"]["total"] >= 1
+    assert context["fileSHA256"] == hashlib.sha256((new / component).read_bytes()).hexdigest()
+    installed_context = json.loads(run("inspect", saved, "fixture", "installed", "arm.example.org", component, "--app", old, "--json"))
+    assert installed_context["architecture"] == "arm64" and "verifiedArchiveSHA256" not in installed_context
+    wrong_parent = subprocess.run([binary, "inspect", saved, "fixture", "installed", "intel.example.org",
+                                   "Contents/Helpers/Worker", "--app", new], env=env, capture_output=True)
+    assert wrong_parent.returncode != 0 and not wrong_parent.stdout
+    wrong_slice = subprocess.run([binary, *inspect_args, "--arch", "arm64"], env=env, capture_output=True)
+    assert wrong_slice.returncode != 0 and not wrong_slice.stdout
+    wrong_app = subprocess.run([binary, *inspect_args, "--app", old], env=env, capture_output=True)
+    assert wrong_app.returncode != 0 and not wrong_app.stdout
     # Compare real CLI batching against the same bytes submitted as a single upgrade.
     # Each cask has its own installed bundle but shares the same immutable archive.
     siblings = ["peer-a", "peer-b", "peer-c"]
@@ -88,11 +112,18 @@ esac
         source = next(f for f in evidence["files"] if f["path"] == "Contents/Resources/Settings.txt")
         assert {m["host"] for m in source["matches"]} == {"stable.example.net", "socket.example.org", "new-api.example.org"}
         assert all(m["offset"] >= 0 for m in source["matches"])
+        urls = next(f for f in evidence["files"] if f["path"] == "Contents/Resources/URLs.txt")
+        assert {m["host"] for m in urls["matches"]} == {"real.example.org", "escaped.example.org"}
+        assert all(m["inURL"] for m in urls["matches"])
     changes = next(s for s in fetched["changedSections"] if s["title"] == "Hostname sources")
     assert all(s["title"] != "Main executable code hints" for s in fetched["changedSections"])
     assert len(changes["added"]) == 1 and "new-api.example.org" in changes["added"][0], changes
     assert all("Contents/Resources/Settings.txt" not in row for row in changes["removed"] + changes["modified"]), changes
     records = fetched["hostnameChanges"]
+    shared_slice = next(r for r in records if r["host"] == "shared.example.net" and r["kind"] == "sliceChanged")
+    assert shared_slice["architecture"] == "arm64" and shared_slice["sliceChange"] == "sliceDropped"
+    shared = json.loads(run("inspect", saved, "fixture", "installed", "shared.example.net", component, "--arch", "arm64", "--app", old, "--json"))
+    assert shared["architecture"] == "arm64" and shared["sliceSHA256"] == installed_context["sliceSHA256"]
     removal = next(r for r in records if r["kind"] == "removed" and r["host"] == "arm.example.org")
     assert removal["path"] == "Contents/MacOS/Example" and removal["laterOtherFileCount"] == 1 and removal["laterScanComplete"]
     assert "still recorded in 1 other file" in removal["display"]
@@ -112,6 +143,8 @@ esac
     subprocess.run(["ditto", "-c", "-k", "--keepParent", new, archive], check=True)
     mismatch = json.loads(run("preview", "--fetch", "--json"))[0]["fetched"]
     assert mismatch["status"] == "failed" and "SHA-256" in mismatch["reason"], mismatch
+    changed_archive = subprocess.run([binary, *inspect_args], env=env, capture_output=True, text=True)
+    assert changed_archive.returncode != 0 and "SHA-256" in changed_archive.stderr
     inventory["casks"][0]["sha256"] = "no_check"
     env["FIXTURE_CASK_INFO"] = json.dumps(inventory)
     human = run("preview", "--fetch", "--no-color")

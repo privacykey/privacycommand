@@ -7,7 +7,6 @@ import privacycommandCore
 /// Discards everything when dismissed.
 struct UpdateComparisonSheet: View {
     @StateObject var fetcher: UpdateFetcher
-    @State private var expandedSections = Set<String>()
 
     let currentReport: StaticReport
     let onClose: () -> Void
@@ -189,7 +188,8 @@ struct UpdateComparisonSheet: View {
         // ReportDiffer (which already handles missing dynamic data).
         let leftRun = wrap(currentReport, label: "Current bundle")
         let rightRun = wrap(newReport, label: "Downloaded preview")
-        let diff = ReportDiffer().diff(left: leftRun, right: rightRun)
+        let comparison = DesktopRunComparison(left: leftRun, right: rightRun)
+        let diff = comparison.diff
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -200,6 +200,9 @@ struct UpdateComparisonSheet: View {
                 if let digest = diff.right.artifactSHA256 {
                     Text("Incoming artifact SHA-256 · " + digest)
                         .font(.caption.monospaced()).textSelection(.enabled)
+                } else {
+                    Text(newReport.hostnameEvidence?.artifactIdentityNote ?? "Incoming archive digest unavailable for this report.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 ForEach(diff.coverageNotes, id: \.self) { note in
                     Text(note).font(.caption).foregroundStyle(.secondary)
@@ -217,7 +220,7 @@ struct UpdateComparisonSheet: View {
                     .frame(maxWidth: .infinity)
                 } else {
                     ForEach(diff.changedSections) { section in
-                        sectionView(section, diff: diff)
+                        sectionView(section, comparison: comparison)
                     }
                 }
             }
@@ -316,18 +319,15 @@ struct UpdateComparisonSheet: View {
         }
     }
 
-    private func sectionView(_ s: ReportDiff.DiffSection, diff: ReportDiff) -> some View {
+    private func sectionView(_ s: ReportDiff.DiffSection, comparison: DesktopRunComparison) -> some View {
         GroupBox(label: HStack {
             Text(s.title)
             Text("\(s.totalChanges) change\(s.totalChanges == 1 ? "" : "s")")
                 .font(.caption).foregroundStyle(.secondary)
         }) {
             VStack(alignment: .leading, spacing: 4) {
-                if !expandedSections.contains(s.title), let rows = diff.hostnamePreview(for: s) {
-                    HostnameChangePreview(rows: rows)
-                    if rows.count < s.totalChanges {
-                        Button("Show all \(s.totalChanges) changes") { expandedSections.insert(s.title) }
-                    }
+                if let rows = comparison.diff.hostnamePreview(for: s) {
+                    HostnameChangePreview(rows: rows, section: s, comparison: comparison)
                 } else {
                     if !s.added.isEmpty { diffList("Added", items: s.added, color: .green, symbol: "plus") }
                     if !s.removed.isEmpty { diffList("Removed", items: s.removed, color: .red, symbol: "minus") }

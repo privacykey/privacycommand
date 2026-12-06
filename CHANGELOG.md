@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Hostname summaries distinguish explicit authorities, bare candidates and signing or document metadata. A removal shows how many other later files retain that host. In the desktop inspector, a selected hostname can reveal instruction references to its string even when no function names are available.
+- A saved CLI upgrade preview can reopen a matching build and inspect the selected hostname in its recorded executable slice. Hostname evidence recognizes scheme-relative URLs and JSON-escaped slashes and excludes their credentials, path and query values.
+- Bare executable hostname candidates use Mach-O data sections when available, excluding instruction bytes and trailing packed data. Hostname summaries distinguish explicit authorities, bare candidates and signing or document metadata. A removal shows how many other later files retain that host. In the desktop inspector, a selected hostname can reveal instruction references to its string even when no function names are available.
 - Upgrade previews scan the same hostname bytes when an app is checked alone or alongside other casks. The report lists files that exceed the scan budget.
 
 - CLI audits show how many files contain hostname strings. Use `audit --verbose` for locations or `audit --json` for the index. Upgrade previews show a short list of hostname changes. Their JSON includes both file indexes, the installed executable digest when available, and the digest of the incoming archive. Previews verify the archive against Homebrew’s checksum when the cask declares one.

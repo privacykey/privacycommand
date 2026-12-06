@@ -146,7 +146,7 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
 
     public static let currentVersion = 1
     /// Extraction and retention rules used to compare saved scans.
-    public internal(set) var scannerRevision: Int? = 6
+    public internal(set) var scannerRevision: Int? = 7
     public private(set) var resourceExtensions: [String]? = EmbeddedResourceScanner.supportedExtensions.sorted()
     public let version: Int
     public internal(set) var artifactSHA256: String? = nil
@@ -164,6 +164,82 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
         public let file: File
         public let match: Match
         public var id: String { file.path + "\0" + match.host }
+    }
+
+    public enum ComparisonSide: String, CaseIterable, Sendable {
+        case earlier, later
+    }
+
+    /// Index one side once so expanding a comparison does not search every bundle file per row.
+    public struct InspectionBuild: Sendable {
+        private let bundle: AppBundle
+        private let files: [String: [File]]
+        private let main: File?
+
+        public init(_ report: StaticReport) {
+            bundle = report.bundle
+            guard let index = report.hostnameEvidence, index.version == HostnameEvidence.currentVersion else {
+                files = [:]
+                main = nil
+                return
+            }
+            let byPath = Dictionary(grouping: index.files, by: \.path)
+            files = byPath
+            if let path = index.mainExecutablePath, let entries = byPath[path], entries.count == 1,
+               let file = entries.first, file.executable, file.verifiedDigest != nil {
+                main = file
+            } else { main = nil }
+        }
+
+        public func target(for change: ReportDiff.HostnameChange, side: ComparisonSide) -> InspectionTarget? {
+            let path: String
+            switch (change.kind, side) {
+            case (.removed, .later), (.earlierOnly, .later), (.laterOnly, .earlier),
+                 (.newHostname, .earlier), (.newInFile, .earlier), (.knownInNewFile, .earlier):
+                return nil
+            case (.sliceChanged, _):
+                guard change.architecture != nil else { return nil }
+                switch (change.sliceChange, side) {
+                case (.sliceIntroduced, .later), (.occurrenceAdded, .later), (.laterOnly, .later),
+                     (.sliceDropped, .earlier), (.occurrenceRemoved, .earlier), (.earlierOnly, .earlier):
+                    path = change.path
+                default: return nil
+                }
+            case (.possibleMove, .earlier):
+                guard let previous = change.previousPath else { return nil }
+                path = previous
+            default: path = change.path
+            }
+            guard let entries = files[path], entries.count == 1, let file = entries.first,
+                  file.executable, file.verifiedDigest != nil else { return nil }
+            let matches = file.matches.filter { $0.host == change.host }
+            guard matches.count == 1, let match = matches.first,
+                  let slice = match.recordedSlice(named: change.kind == .sliceChanged ? change.architecture : nil, in: file) else { return nil }
+            return InspectionTarget(bundle: bundle, file: file, match: match, side: side, slice: slice, main: main)
+        }
+    }
+
+    public struct InspectionTarget: Identifiable, Sendable {
+        public var id: String { [side.rawValue, file.path, match.host, slice.architecture, String(slice.offset)].joined(separator: "\0") }
+        public let bundle: AppBundle
+        public let file: File
+        public let match: Match
+        public let side: ComparisonSide
+        public let slice: Slice
+        fileprivate let main: File?
+
+        /// A preview bundle may have been discarded or replaced. Verify the selected app's
+        /// recorded identifiers and main executable (when available), then pin the actual slice.
+        public func verifiedSnapshot(in app: URL) throws -> VerifiedSnapshot {
+            guard app.isFileURL, let selected = try? AppBundle.resolve(bundleURL: app),
+                  bundle.bundleID == nil || bundle.bundleID == selected.bundleID,
+                  bundle.bundleVersion == nil || bundle.bundleVersion == selected.bundleVersion,
+                  bundle.buildNumber == nil || bundle.buildNumber == selected.buildNumber else {
+                throw VerificationError.unverified
+            }
+            if let main, main.path != file.path { _ = try main.verifiedExecutable(in: selected.url) }
+            return try file.verifiedSnapshot(in: selected.url, slice: slice)
+        }
     }
 
     /// Each retained hostname/file pair contributes once, using its strongest evidence outside metadata.
@@ -208,8 +284,10 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
 
     public var scopeSummary: String {
         guard let resourceExtensions else { return "Selected app bundle. Resource types were not recorded in this report." }
-        return "Selected app bundle. Mach-O executables and resources with these extensions: "
+        let selection = "Selected app bundle. Mach-O executables and resources with these extensions: "
             + resourceExtensions.joined(separator: ", ") + ". String tables are searched for URLs. Archives and other resource types are outside this scan."
+        guard (scannerRevision ?? 0) >= 7 else { return selection }
+        return selection + " Bare executable candidates use string and constant-data sections where available. URL authorities cover HTTP(S), WS(S) and scheme-relative references."
     }
 
     /// A missing file can be compared only if its own inventory finished.
@@ -455,7 +533,7 @@ struct HostnameSample: Hashable, Sendable {
     private static let propertyListDTD = try! NSRegularExpression(
         pattern: #"(?i)<!DOCTYPE\s+plist\s+PUBLIC\s+["'][^"'<>]*["']\s+["']https?://www\.apple\.com/DTDs/PropertyList-1\.0\.dtd["']\s*>"#)
     private static let tokens = try! NSRegularExpression(
-        pattern: #"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>\\]+|(?:applinks|webcredentials|activitycontinuation|appclips):[^\s"'<>\\]+|[a-z0-9][a-z0-9_.-]*"#)
+        pattern: #"(?i)((?:[a-z][a-z0-9+.-]*:)?(?:\\?/){2}[^\s"'<>]*)|((?:applinks|webcredentials|activitycontinuation|appclips):[^\s"'<>\\]+)|(?:mailto:|[/?#])[^\s"'<>]*|([a-z0-9][a-z0-9_.-]*)"#)
 
     mutating func collect(_ text: String, encoding: String, offset: Int? = nil,
                           stride: Int = 1, plistKey: String? = nil, bareHosts: Bool = true,
@@ -466,12 +544,14 @@ struct HostnameSample: Hashable, Sendable {
             guard let match, !truncatedEnd || NSMaxRange(match.range) < ns.length else { return }
             let token = ns.substring(with: match.range)
             let rawHost: String
-            let isURL = token.contains("://")
-            let association = !isURL && token.contains(":")
+            let isURL = match.range(at: 1).location != NSNotFound
+            let association = match.range(at: 2).location != NSNotFound
             if isURL {
-                let url = token.trimmingCharacters(in: Self.urlTerminators)
+                // JSON may escape solidi. Keep match.range in source coordinates.
+                let url = token.replacingOccurrences(of: #"\/"#, with: "/")
+                    .trimmingCharacters(in: Self.urlTerminators)
                 guard let parts = URLComponents(string: url),
-                      ["https", "http", "ws", "wss"].contains(parts.scheme?.lowercased()),
+                      url.hasPrefix("//") || ["https", "http", "ws", "wss"].contains(parts.scheme?.lowercased()),
                       let name = parts.host else { return }
                 rawHost = name.lowercased()
             } else if association {
@@ -479,7 +559,8 @@ struct HostnameSample: Hashable, Sendable {
                 guard let authority = value.split(separator: "?", maxSplits: 1).first else { return }
                 rawHost = (authority.hasPrefix("*.") ? authority.dropFirst(2) : authority).lowercased()
             } else {
-                guard bareHosts, !wholeBareLiteral || match.range == NSRange(location: 0, length: ns.length) else { return }
+                // Ignore relative paths, fragments, queries and mailto payloads as a unit.
+                guard match.range(at: 3).location != NSNotFound, bareHosts, !wholeBareLiteral || match.range == NSRange(location: 0, length: ns.length) else { return }
                 // A path component can be a valid DNS name (for example an
                 // Xcode target ending in .build). It is not a bare hostname.
                 let start = match.range.location, end = NSMaxRange(match.range)
@@ -506,6 +587,10 @@ struct HostnameSample: Hashable, Sendable {
                 }
                 if candidates.count == 1, let one = candidates.first {
                     slice = one.slice
+                    if !isURL, !association, let ranges = one.bareStringRanges,
+                       !ranges.contains(where: { $0.contains(location) && $0.contains(location + length - 1) }) {
+                        return
+                    }
                     if one.cmsRange.map({ $0.contains(location) && $0.contains(location + length - 1) }) == true {
                         region = "CMS signature"
                     } else if one.entitlementRanges.contains(where: { $0.contains(location) && $0.contains(location + length - 1) }) {
@@ -594,6 +679,16 @@ public extension HostnameEvidence.Match {
         case .metadata: inURL.map { $0 || associatedDomain == true }
         case .unclassified: nil
         }
+    }
+
+    /// Select only an architecture in which this specific hostname was recorded.
+    func recordedSlice(named architecture: String?, in file: HostnameEvidence.File) -> HostnameEvidence.Slice? {
+        guard let architecture, architecture != slice?.architecture else {
+            return slice?.headerRead == true ? slice : nil
+        }
+        guard otherArchitectures?.contains(architecture) == true else { return nil }
+        let candidates = (file.slices ?? []).filter { $0.architecture == architecture && $0.headerRead == true }
+        return candidates.count == 1 ? candidates.first : nil
     }
 
     var locationSummary: String {

@@ -62,6 +62,7 @@ public enum ShellCompletion {
 
     public static let subcommands: [Subcommand] = [
         Subcommand(name: "audit", help: "static audit of one app"),
+        Subcommand(name: "inspect", help: "inspect hostname evidence from an upgrade preview"),
         Subcommand(name: "preview", help: "preview apps before you update them"),
         Subcommand(name: "upgrade", help: "apply brew upgrades under a risk limit, review the rest"),
         Subcommand(name: "interactive", help: "open the interactive browser"),

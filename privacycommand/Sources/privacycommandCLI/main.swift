@@ -37,6 +37,7 @@ usage:
   privacycommand audit <target>        same, explicit
   privacycommand -i, interactive       force the interactive browser
   privacycommand preview [options]     preview apps before you update them
+  privacycommand inspect <review> ...  inspect an executable from a saved upgrade preview
   privacycommand upgrade [options]     show what `brew upgrade` would change, or gate it by risk
   privacycommand completion <shell>    print a tab-completion script (zsh, bash, fish)
 
@@ -63,6 +64,9 @@ case "upgrade":
     PreviewCommand.run(Array(arguments.dropFirst()), upgrade: true)
 case "audit":
     AuditCommand.run(Array(arguments.dropFirst()))
+case "inspect":
+    do { try await InspectCommand.run(Array(arguments.dropFirst())) }
+    catch { die("Hostname inspection failed. " + error.localizedDescription, code: 1) }
 case "completion":
     CompletionCommand.run(Array(arguments.dropFirst()))
 case "-i", "--interactive", "interactive":

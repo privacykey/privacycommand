@@ -127,6 +127,8 @@ public enum MachOInspector {
         let signatureRange: Range<Int>?
         var cmsRange: Range<Int>? = nil
         var entitlementRanges: [Range<Int>] = []
+        /// Nil for inputs without a usable section table. A known empty list contains no static string data.
+        var bareStringRanges: [Range<Int>]? = nil
     }
 
     /// Coordinates from the prefix already read by the string scanner.
@@ -162,6 +164,15 @@ public enum MachOInspector {
                 }
                 let end = cursor + commandsSize
                 var signature: Range<Int>?
+                var stringRanges: [Range<Int>]? = nil
+                func width(_ offset: Int, wide: Bool) -> UInt64 {
+                    if !wide { return UInt64(u32(offset)) }
+                    let value = bytes.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+                    return swap ? value.byteSwapped : value
+                }
+                func name(at offset: Int) -> String {
+                    String(decoding: bytes[offset..<(offset + 16)].prefix(while: { $0 != 0 }), as: UTF8.self)
+                }
                 for _ in 0..<min(u32(start + 16), commandsSize / 8) {
                     guard end - cursor >= 8 else { break }
                     let length = u32(cursor + 4)
@@ -173,9 +184,36 @@ public enum MachOInspector {
                             signature = (start + offset)..<(start + offset + count)
                         }
                     }
+                    if u32(cursor) == (is64 ? 0x19 : 0x1) {
+                        let fixed = is64 ? 72 : 56
+                        let stride = is64 ? 80 : 68
+                        if length >= fixed {
+                            let count = u32(cursor + (is64 ? 64 : 48))
+                            let segment = name(at: cursor + 8)
+                            let fileOffset = width(cursor + (is64 ? 40 : 32), wide: is64)
+                            let fileLength = width(cursor + (is64 ? 48 : 36), wide: is64)
+                            if count > 0, count <= (length - fixed) / stride,
+                               fileOffset <= UInt64(size), fileLength <= UInt64(size) - fileOffset {
+                                if stringRanges == nil { stringRanges = [] }
+                                for index in 0..<count {
+                                    let section = cursor + fixed + index * stride
+                                    let sectionName = name(at: section)
+                                    let flags = u32(section + (is64 ? 64 : 56))
+                                    let offset = UInt64(u32(section + (is64 ? 48 : 40)))
+                                    let span = width(section + (is64 ? 40 : 36), wide: is64)
+                                    guard name(at: section + 16) == segment, flags & 0x80000400 == 0,
+                                          flags & 0xff == 2 || ["__const", "__data", "__ustring", "__swift5_reflstr"].contains(sectionName),
+                                          offset >= fileOffset, offset <= fileOffset + fileLength,
+                                          span > 0, span <= fileOffset + fileLength - offset else { continue }
+                                    stringRanges?.append((start + Int(offset))..<(start + Int(offset + span)))
+                                }
+                            }
+                        }
+                    }
                     cursor += length
                 }
                 var result = EvidenceSlice(slice: slice, signatureRange: signature)
+                result.bareStringRanges = stringRanges
                 // Embedded-signature superblob indices and subblob lengths are big-endian.
                 // Entitlements share the signature command but are application configuration.
                 if let range = signature, range.count >= 12, range.upperBound <= data.count {

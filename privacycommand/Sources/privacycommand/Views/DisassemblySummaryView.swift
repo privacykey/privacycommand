@@ -82,6 +82,22 @@ struct DisassemblySummaryView: View {
 
     @ViewBuilder
     private var content: some View {
+        if let selectedHostname {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Code evidence for " + selectedHostname).font(.headline)
+                    disassemblyEnrichmentCard()
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+            }
+        } else {
+            capabilitySummary
+        }
+    }
+
+    @ViewBuilder
+    private var capabilitySummary: some View {
         switch runner.phase {
         case .idle, .running:
             VStack(spacing: 12) {
@@ -94,14 +110,13 @@ struct DisassemblySummaryView: View {
         case .ready(let report):
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if selectedHostname != nil { disassemblyEnrichmentCard() }
                     statsRow(report)
                     narrativeCard(report)
                     linkedCapabilitiesCard(report)
                     patternsCard(report.patterns)
                     importedCallsCard(report)
                     networkLiteralsCard(report)
-                    if selectedHostname == nil { disassemblyEnrichmentCard() }
+                    disassemblyEnrichmentCard()
                 }
                 .padding()
             }
@@ -340,11 +355,13 @@ struct DisassemblySummaryView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 case .ready(let summary, let tool, let limits, let references):
-                    HStack(spacing: 16) {
-                        statBox(value: "\(summary.totalInstructions)", label: "instructions")
-                        statBox(value: "\(summary.totalFunctions)", label: "functions")
-                        statBox(value: "\(summary.externalCalls.count)", label: "call symbols")
-                        statBox(value: "\(summary.networkCallSites.count)", label: "network sites")
+                    if selectedHostname == nil {
+                        HStack(spacing: 16) {
+                            statBox(value: "\(summary.totalInstructions)", label: "instructions")
+                            statBox(value: "\(summary.totalFunctions)", label: "functions")
+                            statBox(value: "\(summary.externalCalls.count)", label: "call symbols")
+                            statBox(value: "\(summary.networkCallSites.count)", label: "network sites")
+                        }
                     }
                     Text(([tool] + limits).joined(separator: " · "))
                         .font(.caption2).foregroundStyle(.tertiary)
@@ -362,9 +379,12 @@ struct DisassemblySummaryView: View {
                         }
                         Text("These addresses refer to strings in the selected slice. Network use requires separate evidence.")
                             .font(.caption).foregroundStyle(.secondary)
+                    } else if let host = selectedHostname {
+                        Text("No direct instruction annotation for \(host) was found in the disassembly examined. Indirect references through data such as global pointers can remain unresolved.")
+                            .font(.callout)
                     }
                     networkCallSitesCard(summary)
-                    literalsCard(summary)
+                    if selectedHostname == nil { literalsCard(summary) }
                 case .unavailable(let why):
                     Text(why)
                         .font(.caption).foregroundStyle(.secondary)
@@ -428,7 +448,7 @@ struct DisassemblySummaryView: View {
                                 decompileTarget = DecompileTarget(function: site.function,
                                                                   address: site.address)
                             } label: {
-                                Label("Decompile", systemImage: "curlybraces")
+                                Label(selectedHostname == nil ? "Decompile" : "Decompile full function", systemImage: "curlybraces")
                             }
                             .buttonStyle(.borderless)
                             .controlSize(.small)
@@ -442,7 +462,7 @@ struct DisassemblySummaryView: View {
                         Text("Multiple functions share this symbol. Attribution to one function is unresolved.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    let hostnames = site.nearbyHostnames
+                    let hostnames = selectedHostname.map { [$0] } ?? site.nearbyHostnames
                     if !hostnames.isEmpty {
                         Text("Code evidence · Nearby hostname literals · \(hostnames.prefix(5).joined(separator: ", "))")
                             .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
@@ -519,15 +539,17 @@ final class ForensicSummaryRunner: ObservableObject {
         phase = .running
         // Primary: structured capability report. Off the main actor because
         // it mmaps + scans the whole binary.
-        let report = await Task.detached(priority: .userInitiated) {
-            BinaryCapabilityAnalyzer.analyse(executable: executable)
-        }.value
-        phase = .ready(report)
+        if hostname == nil {
+            let report = await Task.detached(priority: .userInitiated) {
+                BinaryCapabilityAnalyzer.analyse(executable: executable)
+            }.value
+            phase = .ready(report)
+        }
 
         // Enrichment: best-effort disassembly. Never surfaced as a hard error.
         disassembly = .running
         guard let tool = await Self.pickTool() else {
-            disassembly = .unavailable("No `objdump` or `otool` found on disk, so instruction-level detail isn't available. Install Xcode Command Line Tools (`xcode-select --install`) for the extra detail — the capability summary above doesn't need it.")
+            disassembly = .unavailable("Install Xcode Command Line Tools to inspect instruction-level evidence with objdump or otool.")
             return
         }
         do {
@@ -538,12 +560,14 @@ final class ForensicSummaryRunner: ObservableObject {
                 return (summary, refs)
             }.value
             if summary.totalInstructions == 0 && summary.externalCalls.isEmpty && (refs?.total ?? 0) == 0 {
-                disassembly = .unavailable("The disassembler ran but produced no analysable instructions (the binary may be encrypted or in a format the tool doesn't decode). The capability summary above is derived from the import table and is unaffected.")
+                disassembly = .unavailable("The disassembler produced no analysable instructions. The binary may be encrypted or use an unsupported format.")
             } else {
                 disassembly = .ready(summary, tool: tool.label, limits: raw.limits, references: refs)
             }
         } catch {
-            disassembly = .unavailable("Instruction-level disassembly is unavailable: \(error.localizedDescription) The capability summary above doesn't depend on it.")
+            disassembly = .unavailable(hostname == nil
+                ? "Instruction-level disassembly is unavailable: \(error.localizedDescription)"
+                : "The disassembler could not read instruction-level evidence for this hostname.")
         }
     }
 

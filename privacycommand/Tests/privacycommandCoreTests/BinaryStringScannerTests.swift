@@ -48,6 +48,24 @@ final class BinaryStringScannerTests: XCTestCase {
                        "only the real hostname should survive; got \(result.domains.sorted())")
     }
 
+    func testNetworkPathAndEscapedURLRetainOnlyAuthoritiesAndSourceCoordinates() throws {
+        let escaped = #"https:\/\/escaped.example.org\/path.example.org?token=query.example.org"#
+        let networkPath = "//user.example.net:secret.example.net@real.example.org/path.example.org?token=query.example.org"
+        let cases = [networkPath, escaped, #"\/\/relative.example.org\/path.example.org?key=query.example.org"#,
+                     "/path.example.org?token=relativequery.example.org", "mailto:person@example.org?body=mailbody.example.org",
+                     "#user=fragment.example.org", "?next=queryonly.example.org", "wss://socket.example.org"]
+        let input = "Résumé " + cases.joined(separator: " ")
+        var sample = HostnameSample()
+        sample.collect(input, encoding: "Text", offset: 0)
+        XCTAssertEqual(Set(sample.hits.keys), ["real.example.org", "escaped.example.org", "relative.example.org", "socket.example.org"])
+        for (literal, host) in [(networkPath, "real.example.org"), (escaped, "escaped.example.org")] {
+            let hit = try XCTUnwrap(sample.hits[host])
+            XCTAssertEqual(hit.inURL, true)
+            XCTAssertEqual(hit.offset, input[..<(try XCTUnwrap(input.range(of: literal))).lowerBound].utf8.count)
+            XCTAssertEqual(hit.byteLength, literal.utf8.count)
+        }
+    }
+
     func testEvidenceDropsHostnameCutOffByScanBudget() {
         let prefix = Data("zoom.us\0api.example.co".utf8)
         let result = BinaryStringScanner.scan(data: prefix, truncatedEnd: true, expired: { false })
@@ -66,6 +84,34 @@ final class BinaryStringScannerTests: XCTestCase {
         XCTAssertEqual(Set(result.sample.hits.keys), ["zoom.us"])
         XCTAssertEqual(result.sample.coverage.map(\.length), [15, 0])
         XCTAssertTrue(result.sample.limits.contains("Scan deadline"))
+    }
+
+    func testMachOSeparatesBareStringDataFromInstructionsAndTrailingPackedData() throws {
+        func little(_ value: Int, bytes: Int) -> Data {
+            Data((0..<bytes).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) })
+        }
+        func name(_ value: String) -> Data { Data(value.utf8) + Data(count: 16 - value.utf8.count) }
+        let code = Data("\0scenes.ph\0https://code.example.org/help\0".utf8)
+        let strings = Data("real.example.org\0".utf8)
+        let commandSize = 72 + 2 * 80
+        let codeStart = 32 + commandSize
+        let segmentSize = codeStart + code.count + strings.count
+        let header = [0xfeedfacf, 0x01000007, 3, 2, 1, commandSize, 0, 0].reduce(into: Data()) { $0 += little($1, bytes: 4) }
+        var segment = little(0x19, bytes: 4) + little(commandSize, bytes: 4) + name("__TEXT")
+        for value in [0, segmentSize, 0, segmentSize] { segment += little(value, bytes: 8) }
+        for value in [7, 5, 2, 0] { segment += little(value, bytes: 4) }
+        for (section, pos, count, flags) in [("__text", codeStart, code.count, 0x80000400),
+                                              ("__cstring", codeStart + code.count, strings.count, 2)] {
+            segment += name(section) + name("__TEXT") + little(pos, bytes: 8) + little(count, bytes: 8)
+            for value in [pos, 0, 0, 0, flags, 0, 0, 0] { segment += little(value, bytes: 4) }
+        }
+        let bytes = header + segment + code + strings + Data("2l.bs\0".utf8)
+        let url = makeFixture(named: "section-types", contents: "")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try bytes.write(to: url)
+        let hits = BinaryStringScanner.scan(executable: url).sample.hits
+        XCTAssertEqual(Set(hits.keys), ["code.example.org", "real.example.org"])
+        XCTAssertEqual(hits["real.example.org"]?.offset, codeStart + code.count)
     }
 
     func testEvidenceIdentifiesSignatureBytesInThinSlice() throws {

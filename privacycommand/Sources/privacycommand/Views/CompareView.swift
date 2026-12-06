@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 #if SWIFT_PACKAGE
 import privacycommandCore
 #endif
@@ -11,9 +12,8 @@ struct CompareView: View {
 
     @State private var leftID: UUID?
     @State private var rightID: UUID?
-    @State private var diff: ReportDiff?
+    @State private var comparison: DesktopRunComparison?
     @State private var showOnlyChanges = true
-    @State private var expandedSections = Set<String>()
     @State private var loadError: String?
 
     let onClose: () -> Void
@@ -108,7 +108,8 @@ struct CompareView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding()
-        } else if let diff {
+        } else if let comparison {
+            let diff = comparison.diff
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     headlineCard(diff)
@@ -120,7 +121,7 @@ struct CompareView: View {
                         emptyState
                     } else {
                         ForEach(sections) { section in
-                            sectionView(section, diff: diff)
+                            sectionView(section, comparison: comparison)
                         }
                     }
                 }
@@ -215,8 +216,8 @@ struct CompareView: View {
         }
     }
 
-    private func sectionView(_ s: ReportDiff.DiffSection, diff: ReportDiff) -> some View {
-        let rightName = diff.right.displayName
+    private func sectionView(_ s: ReportDiff.DiffSection, comparison: DesktopRunComparison) -> some View {
+        let rightName = comparison.diff.right.displayName
         return GroupBox(label: HStack(spacing: 8) {
             Text(s.title)
             Spacer()
@@ -236,11 +237,9 @@ struct CompareView: View {
             VStack(alignment: .leading, spacing: 6) {
                 if s.isEmpty {
                     Text("No changes").font(.callout).foregroundStyle(.secondary)
-                } else if !expandedSections.contains(s.title), let rows = diff.hostnamePreview(for: s) {
-                    HostnameChangePreview(rows: rows)
-                    if rows.count < s.totalChanges {
-                        Button("Show all \(s.totalChanges) changes") { expandedSections.insert(s.title) }
-                    }
+                } else if let rows = comparison.diff.hostnamePreview(for: s) {
+                    HostnameChangePreview(rows: rows, section: s, comparison: comparison)
+                        .id([comparison.diff.left.id, comparison.diff.right.id])
                 } else {
                     diffList("Added in \(rightName)", items: s.added, color: .green, symbol: "plus")
                     diffList("Removed in \(rightName)", items: s.removed, color: .red, symbol: "minus")
@@ -337,15 +336,14 @@ struct CompareView: View {
     }
 
     private func recomputeDiff() {
-        expandedSections.removeAll()
         loadError = nil
-        guard let leftID, let rightID else { diff = nil; return }
+        guard let leftID, let rightID else { comparison = nil; return }
         do {
             let l = try RunStore.shared.load(id: leftID)
             let r = try RunStore.shared.load(id: rightID)
-            diff = ReportDiffer().diff(left: l, right: r)
+            comparison = DesktopRunComparison(left: l, right: r)
         } catch {
-            diff = nil
+            comparison = nil
             loadError = error.localizedDescription
         }
     }
@@ -369,26 +367,148 @@ struct CompareView: View {
     }
 }
 
-/// Desktop previews and the CLI show the same representative file changes.
+struct DesktopRunComparison {
+    let diff: ReportDiff
+    let earlier: HostnameEvidence.InspectionBuild
+    let later: HostnameEvidence.InspectionBuild
+
+    init(left: RunReport, right: RunReport) {
+        diff = ReportDiffer().diff(left: left, right: right)
+        earlier = .init(left.staticReport)
+        later = .init(right.staticReport)
+    }
+}
+
 struct HostnameChangePreview: View {
     let rows: [ReportDiff.HostnamePreviewRow]
+    let section: ReportDiff.DiffSection
+    let comparison: DesktopRunComparison
+    @State private var expanded = false
+    @State private var selected: HostnameEvidence.InspectionTarget?
 
     var body: some View {
-        ForEach(rows) { row in
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Group {
-                    switch row.change.kind {
-                    case .newHostname, .newInFile, .knownInNewFile:
-                        Image(systemName: "plus").foregroundStyle(.green)
-                    case .removed:
-                        Image(systemName: "minus").foregroundStyle(.red)
-                    default:
-                        Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.orange)
-                    }
+        VStack(alignment: .leading, spacing: 6) {
+            if expanded {
+                let metadata = section.title == "Signing and document metadata"
+                let changes = comparison.diff.hostnameChanges.filter { $0.metadataOnly == metadata }
+                group("Added", changes: changes.filter { [.newHostname, .newInFile, .knownInNewFile].contains($0.kind) })
+                group("Removed", changes: changes.filter { $0.kind == .removed })
+                group("Evidence comparison", changes: changes.filter {
+                    [.authorityChanged, .regionChanged, .possibleMove, .sliceChanged, .earlierOnly, .laterOnly].contains($0.kind)
+                })
+            } else {
+                ForEach(rows) { item in row(item.change, display: item.display) }
+                if rows.count < section.totalChanges {
+                    Button("Show all \(section.totalChanges) changes") { expanded = true }
                 }
-                .font(.caption2).accessibilityHidden(true)
-                Text(row.display).font(.callout).textSelection(.enabled)
             }
         }
+        .sheet(item: $selected) { target in
+            ComparisonExecutableInspector(target: target)
+        }
+    }
+
+    @ViewBuilder
+    private func group(_ label: String, changes: [ReportDiff.HostnameChange]) -> some View {
+        if !changes.isEmpty {
+            Text(label).font(.caption.bold())
+            ForEach(changes, id: \.self) { change in row(change, display: change.display) }
+        }
+    }
+
+    private func row(_ change: ReportDiff.HostnameChange, display: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Group {
+                switch change.kind {
+                case .newHostname, .newInFile, .knownInNewFile:
+                    Image(systemName: "plus").foregroundStyle(.green)
+                case .removed:
+                    Image(systemName: "minus").foregroundStyle(.red)
+                default:
+                    Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.orange)
+                }
+            }
+            .font(.caption2).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(display).font(.callout).textSelection(.enabled)
+                HStack {
+                    inspectButton(comparison.earlier.target(for: change, side: .earlier))
+                    inspectButton(comparison.later.target(for: change, side: .later))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func inspectButton(_ target: HostnameEvidence.InspectionTarget?) -> some View {
+        if let target {
+            Button("Inspect \(target.side.rawValue) executable") { selected = target }
+                .controlSize(.small)
+                .help("\(target.file.path) · \(target.slice.architecture) · \(target.match.host)")
+        }
+    }
+}
+
+private struct ComparisonExecutableInspector: View {
+    let target: HostnameEvidence.InspectionTarget
+    @Environment(\.dismiss) private var dismiss
+    @State private var replacement: URL?
+    @State private var attempt = UUID()
+    @State private var failed = false
+    @State private var verified: HostnameEvidence.VerifiedSnapshot?
+
+    private var sourceLabel: String {
+        [target.side.rawValue.capitalized + " build", target.bundle.bundleID ?? target.bundle.url.lastPathComponent,
+         target.bundle.bundleVersion.map { "v" + $0 }, target.bundle.buildNumber.map { "build " + $0 },
+         target.file.path, target.slice.architecture].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    var body: some View {
+        Group {
+            if let verified {
+                DisassemblySummaryView(executableURL: verified.url, onClose: { dismiss() },
+                                       selectedHostname: target.match.host, verifiedSHA256: verified.digest,
+                                       sourceLabel: sourceLabel)
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(target.match.host).font(.headline)
+                    Text(sourceLabel).font(.caption.monospaced()).textSelection(.enabled)
+                    if failed {
+                        Text("Choose the matching .app to verify this executable against the saved scan.")
+                        Button("Choose matching app…") { chooseApp() }
+                    } else {
+                        ProgressView("Verifying executable…")
+                    }
+                    Button("Close") { dismiss() }.keyboardShortcut(.escape)
+                }
+                .padding(20)
+                .frame(minWidth: 460)
+            }
+        }
+        .task(id: attempt) {
+            failed = false
+            let app = replacement ?? target.bundle.url
+            do {
+                let snapshot = try await Task.detached(priority: .userInitiated) { [target] in
+                    let scoped = app.startAccessingSecurityScopedResource()
+                    defer { if scoped { app.stopAccessingSecurityScopedResource() } }
+                    return try target.verifiedSnapshot(in: app)
+                }.value
+                try Task.checkCancellation()
+                verified = snapshot
+            } catch {
+                guard !Task.isCancelled else { return }
+                failed = true
+            }
+        }
+    }
+
+    private func chooseApp() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application]
+        panel.message = "Choose the \(target.side.rawValue) build containing \(target.file.path)."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        replacement = url
+        attempt = UUID()
     }
 }

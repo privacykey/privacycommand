@@ -12,8 +12,13 @@ public struct ReportDiff: Hashable, Sendable {
 
     public struct HostnameChange: Codable, Hashable, Sendable {
         public enum Kind: String, Codable, Sendable {
-            case newHostname, newInFile, knownInNewFile, removed, earlierOnly, laterOnly, possibleMove, regionChanged, authorityChanged
+            case newHostname, newInFile, knownInNewFile, removed, earlierOnly, laterOnly, possibleMove, regionChanged, authorityChanged, sliceChanged
         }
+        public enum SliceChange: String, Codable, Sendable {
+            case sliceIntroduced, sliceDropped, occurrenceAdded, occurrenceRemoved, earlierOnly, laterOnly
+        }
+        public var architecture: String? = nil
+        public var sliceChange: SliceChange? = nil
         public let host: String
         public let path: String
         public var previousPath: String? = nil
@@ -32,7 +37,7 @@ public struct ReportDiff: Hashable, Sendable {
             case .newHostname: 0
             case .newInFile: 1
             case .authorityChanged: 2
-            case .regionChanged: 3
+            case .regionChanged, .sliceChanged: 3
             case .knownInNewFile: 4
             case .removed: 5
             case .possibleMove: 6
@@ -41,15 +46,20 @@ public struct ReportDiff: Hashable, Sendable {
             }
         }
         fileprivate var isAddition: Bool { kind == .newHostname || kind == .newInFile || kind == .knownInNewFile }
-        public var inconclusive: Bool { kind == .earlierOnly || kind == .laterOnly }
-        fileprivate var previewRank: (Int, Int, Int, String, String) {
+        public var inconclusive: Bool {
+            kind == .earlierOnly || kind == .laterOnly || sliceChange == .earlierOnly || sliceChange == .laterOnly
+        }
+        fileprivate var previewGroup: String {
+            [kind.rawValue, host, architecture, sliceChange?.rawValue].compactMap { $0 }.joined(separator: ":")
+        }
+        fileprivate var previewRank: (Int, Int, Int, String, String, String) {
             (explicitAuthority == true || kind == .authorityChanged ? 0 : 1, inconclusive ? 1 : 0,
-             kindPriority, host, path)
+             kindPriority, host, path, previewGroup)
         }
     }
 
     public struct HostnamePreviewRow: Identifiable, Sendable {
-        public var id: String { change.kind.rawValue + ":" + change.host }
+        public var id: String { change.previewGroup }
         public let change: HostnameChange
         public let fileCount: Int
         public var display: String {
@@ -63,7 +73,7 @@ public struct ReportDiff: Hashable, Sendable {
         guard ["Hostname sources", "Signing and document metadata"].contains(section.title) else { return nil }
         let metadata = section.title == "Signing and document metadata"
         let changes = hostnameChanges.filter { $0.metadataOnly == metadata }
-        let groups = Dictionary(grouping: changes) { $0.kind.rawValue + ":" + $0.host }
+        let groups = Dictionary(grouping: changes, by: \.previewGroup)
         let ordered = groups.values.compactMap { group -> HostnamePreviewRow? in
             guard let first = group.min(by: { $0.previewRank < $1.previewRank }) else { return nil }
             return HostnamePreviewRow(change: first, fileCount: Set(group.map(\.path)).count)
@@ -318,8 +328,23 @@ public struct ReportDiffer: Sendable {
             let comparable = covered(a, in: old) && covered(b, in: new)
             if a.count == 1, b.count == 1 {
                 let previous = Dictionary(a[0].matches.map { ($0.host, $0) }, uniquingKeysWith: { first, _ in first })
+                // Revision 6 first preserved Mach-O subtypes in secondary occurrence labels.
+                let compareSlices = sameRules && (old?.scannerRevision ?? 0) >= 6
+                let oldSlices = compareSlices ? SliceCoverage(a[0]) : nil
+                let newSlices = compareSlices ? SliceCoverage(b[0]) : nil
                 for match in b[0].matches {
                     guard let earlier = previous[match.host] else { continue }
+                    if !compareSlices, sameRules, a[0].executable, b[0].executable,
+                       earlier.slice != nil || match.slice != nil {
+                        let note = "Saved hostname occurrences lack comparable subtype-aware slice labels."
+                        if !notes.contains(note) { notes.append(note) }
+                    }
+                    if let oldSlices, let newSlices {
+                        for change in sliceChanges(earlier, match, old: oldSlices, new: newSlices) {
+                            groups[change.record.metadataOnly]?.modified.append(change.row)
+                            records.append(change.record)
+                        }
+                    }
                     if sameRules, earlier.metadataOnly == match.metadataOnly,
                        let wasAuthority = earlier.explicitAuthority, let isAuthority = match.explicitAuthority {
                         if wasAuthority != isAuthority {
@@ -388,6 +413,93 @@ public struct ReportDiffer: Sendable {
         }
         return (groups[false, default: HostRows()].section("Hostname sources"),
                 groups[true, default: HostRows()].section(metadataTitle), notes, records)
+    }
+
+    /// A match keeps one exact occurrence and the names of other observed architectures.
+    /// An architecture name must select one checked slice to be usable as evidence.
+    private struct SliceCoverage {
+        let file: HostnameEvidence.File
+        let slices: [String: HostnameEvidence.Slice]
+        let inventoryComplete: Bool
+        let searched: Set<String>
+
+        init?(_ file: HostnameEvidence.File) {
+            guard file.executable, let inventory = file.slices, !inventory.isEmpty,
+                  let size = file.size, size > 0, (0...size).contains(file.bytesRead) else { return nil }
+            self.file = file
+            let grouped = Dictionary(grouping: inventory, by: \.architecture)
+            slices = grouped.compactMapValues { entries in
+                guard entries.count == 1, let s = entries.first, s.headerRead == true,
+                      MachOInspector.DisassemblyArchitecture(cpu: s.cpuType, subtype: s.cpuSubtype)?.rawValue == s.architecture,
+                      s.offset >= 0, s.offset <= file.bytesRead - 28, s.length >= 28, s.length <= size - s.offset else { return nil }
+                return s
+            }
+            // Only a checked whole-file thin header proves the slice list on a partial read.
+            let thin = inventory.count == 1 && inventory[0].offset == 0 && inventory[0].length == size
+            inventoryComplete = slices.count == inventory.count && (thin || file.bytesRead == size)
+            let rangeLimits: Set<String> = ["Byte limit", "Embedded executable byte budget", "Scan deadline"]
+            let modes = file.coverage ?? []
+            let hasOnlyRangeLimits = Set(file.limits).isSubset(of: rangeLimits)
+            searched = Set(slices.values.compactMap { slice in
+                guard hasOnlyRangeLimits else { return nil }
+                let end = slice.offset + slice.length
+                let complete = ["ASCII", "UTF-16LE"].allSatisfy { mode in
+                    modes.contains { range in
+                        guard range.mode == mode, range.offset == 0, range.length <= file.bytesRead else { return false }
+                        // A token touching a clipped prefix can be discarded by the scanner.
+                        return range.length > end || (range.length == size && end <= size)
+                    }
+                }
+                return complete ? slice.architecture : nil
+            })
+        }
+
+        func observed(_ match: HostnameEvidence.Match) -> Set<String> {
+            var names = Set((match.otherArchitectures ?? []).filter { slices[$0] != nil })
+            if let first = match.slice, slices[first.architecture] == first,
+               let offset = match.offset, let length = match.byteLength, length > 0,
+               offset >= first.offset, offset <= first.offset + first.length,
+               length <= first.offset + first.length - offset {
+                names.insert(first.architecture)
+            }
+            return names
+        }
+    }
+
+    private func sliceChanges(_ earlier: HostnameEvidence.Match, _ later: HostnameEvidence.Match,
+                              old: SliceCoverage, new: SliceCoverage)
+        -> [(record: ReportDiff.HostnameChange, row: ReportDiff.DiffSection.Change)] {
+        let before = old.observed(earlier), after = new.observed(later)
+        guard before != after else { return [] }
+        let label = "Found in file · " + later.host + " · " + new.file.sourceLabel
+        let from = "earlier slice matches · " + (before.isEmpty ? "none attributed" : before.sorted().joined(separator: ", "))
+        let to = "later slice matches · " + (after.isEmpty ? "none attributed" : after.sorted().joined(separator: ", "))
+        return before.symmetricDifference(after).sorted().map { arch in
+            let gain = after.contains(arch)
+            let opposite = gain ? old : new
+            let match = gain ? earlier : later
+            let observed = gain ? before : after
+            let kind: ReportDiff.HostnameChange.SliceChange
+            let detail: String
+            if opposite.slices[arch] == nil, opposite.inventoryComplete {
+                kind = gain ? .sliceIntroduced : .sliceDropped
+                detail = gain ? "new executable slice with a match" : "executable slice with a match dropped"
+            } else if opposite.searched.contains(arch), observed.count == match.count {
+                // More detections than named slices can include an unlocated decoded occurrence.
+                kind = gain ? .occurrenceAdded : .occurrenceRemoved
+                detail = gain ? "hostname gained in the scanned slice" : "hostname lost from the scanned slice"
+            } else {
+                kind = gain ? .laterOnly : .earlierOnly
+                detail = gain ? "later slice match only · coverage or attribution incomplete"
+                              : "earlier slice match only · coverage or attribution incomplete"
+            }
+            let display = label + " · " + arch + " · " + detail + " · " + from + " → " + to
+            let record = ReportDiff.HostnameChange(architecture: arch, sliceChange: kind, host: later.host,
+                path: new.file.path, kind: .sliceChanged, metadataOnly: earlier.metadataOnly == true && later.metadataOnly == true,
+                display: display)
+            return (record, .init(before: label + " · " + arch + " · " + from,
+                                  after: label + " · " + arch + " · " + to, display: display))
+        }
     }
 
     // A valid signature and unique team and signing identifier on both sides

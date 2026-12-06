@@ -67,14 +67,14 @@ public enum DisassemblyAnalyzer {
 
     /// A disassembler annotation ties an instruction address to a literal in this slice.
     /// Only the exact selected hostname is queried. Application strings are not retained here.
-    public struct HostnameReference: Hashable, Sendable {
+    public struct HostnameReference: Hashable, Sendable, Codable {
         public let address: UInt64
         public let isObjectiveCString: Bool
         public let inLongerText: Bool
         public let isURLAuthority: Bool
     }
 
-    public struct HostnameReferences: Hashable, Sendable {
+    public struct HostnameReferences: Hashable, Sendable, Codable {
         public let shown: [HostnameReference]
         public let total: Int
     }
@@ -422,7 +422,7 @@ public enum DisassemblyAnalyzer {
 
     /// Drain stdout as the tool runs. A full pipe can otherwise stall objdump
     /// before its first useful page of output reaches the report.
-    static func scanDisassembly(executable: URL, architecture: String? = nil, maxBytes: Int = 4 * 1024 * 1024,
+    public static func scanDisassembly(executable: URL, architecture: String? = nil, maxBytes: Int = 4 * 1024 * 1024,
                                 timeout: TimeInterval = 20) -> (text: String?, limit: String?) {
         let roots = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin",
                      "/Library/Developer/CommandLineTools/usr/bin"]
