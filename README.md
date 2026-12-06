@@ -81,7 +81,9 @@ eval "$(privacycommand completion zsh)"
 
 For a single app, `privacycommand audit <app> --json` includes the file index in `hostnameEvidence` and per-function `nearbyCodeHints`. A bare hostname candidate is weaker evidence than a URL authority. Neither establishes that the app connected.
 
-For an upgrade, `privacycommand preview --fetch --json <cask>` includes `fetched.hostnameChanges`. Each row has a hostname, bundle-relative path, change kind, metadata flag and display text. `earlierOnly` and `laterOnly` indicate incomplete coverage. `installedHostnameEvidence` and `incomingHostnameEvidence` carry the locations and file coverage for both sides. `incomingArtifactSHA256` identifies the downloaded artifact used for extraction.
+For an upgrade, `privacycommand preview --fetch --json <cask>` includes `fetched.hostnameChanges`. Each row has a hostname, bundle-relative path, change kind, metadata flag and display text. An `authorityChanged` row marks a change between a bare candidate and an explicit URL authority or associated-domain entry in the same file. `earlierOnly` and `laterOnly` indicate incomplete coverage. `installedHostnameEvidence` and `incomingHostnameEvidence` carry the locations and file coverage for both sides. `installedMainExecutableSHA256` identifies the installed main executable when hashing succeeds. `incomingArtifactSHA256` identifies the archive used for extraction. If Homebrew declares a checksum, privacycommand verifies the archive before opening it and records the result in `matchesDeclaredSHA256`. A mismatch stops the comparison.
+
+In the desktop Network tab, a connection with a TLS server name can show files containing that exact hostname in the selected static scan. The lookup identifies where the string occurred. It leaves the connection’s caller and build identity open.
 
 ## Docs
 

@@ -138,8 +138,21 @@ public struct NetworkEvent: Codable, Hashable, Sendable, Identifiable {
     public var connectionHostname: String? {
         guard var name = tlsSNI?.lowercased() else { return nil }
         if name.hasSuffix(".") { name.removeLast() }
-        guard name.utf8.count <= 253, DomainValidator.isLikelyDomain(name) else { return nil }
+        guard DomainValidator.isRegisteredHostname(name) else { return nil }
         return name
+    }
+
+    /// Classification may use a labelled reverse lookup. Static name comparisons use connectionHostname.
+    public var reverseLookupName: String? {
+        guard remoteHostnameSource == .reverseDNS, let name = remoteHostname?.lowercased(),
+              DomainValidator.isLikelyDomain(name) else { return nil }
+        return name
+    }
+
+    public func matchingFiles(in report: StaticReport) -> [HostnameEvidence.File] {
+        guard let host = connectionHostname, let evidence = report.hostnameEvidence,
+              evidence.version == HostnameEvidence.currentVersion else { return [] }
+        return evidence.files.filter { $0.matches.contains { $0.host == host } }
     }
 
     public var observedNameLabel: String? {

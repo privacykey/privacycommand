@@ -32,6 +32,21 @@ final class ConnectionTracerTests: XCTestCase {
         XCTAssertTrue(report.anomalies.isEmpty)
     }
 
+    func testLookupShowsSelectedBuildFilesOnlyForExactConnectionName() {
+        let root = Fix.bundle().url
+        var index = HostnameEvidence()
+        var sample = HostnameSample()
+        sample.collect("updates.example.com", encoding: "ASCII")
+        index.record(root.appendingPathComponent("Helper"), in: root, executable: true, sample: sample)
+        let report = Fix.report(hostnameEvidence: index)
+        let ptr = endpoint(name: "updates.example.com", source: .reverseDNS)
+        XCTAssertTrue(ptr.matchingFiles(in: report).isEmpty)
+        XCTAssertEqual(HostFrequency.summarize([ptr]).first?.reverseLookupName, "updates.example.com")
+        XCTAssertEqual(HostFrequency.summarize([ptr]).first?.host, "2001:db8::1")
+        XCTAssertEqual(endpoint(sni: "UPDATES.EXAMPLE.COM.").matchingFiles(in: report).map(\.path), ["Helper"])
+        XCTAssertTrue(endpoint(sni: "sub.updates.example.com").matchingFiles(in: report).isEmpty)
+    }
+
     func testSocketTLSNameComparedExactlyAsAnObservation() {
         let app = Fix.report(hardcodedDomains: ["example.com", "updates.example.com"])
         let shared = endpoint(name: "cdn.example.com", source: .reverseDNS,

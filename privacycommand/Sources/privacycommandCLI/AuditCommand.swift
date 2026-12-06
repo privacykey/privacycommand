@@ -232,7 +232,7 @@ enum AuditCommand {
             let sources = evidence.files.filter { !$0.matches.isEmpty }
             let total = sources.reduce(0) { $0 + $1.matches.count }
             field("Hostnames", "\(total) host/file matches in \(sources.count) files"
-                  + (evidence.complete ? "" : " · partial scan") + " · --verbose for locations")
+                  + (evidence.complete ? "" : " · partial scan") + (verbose ? "" : " · --verbose for locations"))
             if verbose {
                 print("  " + evidence.scopeSummary)
                 let reasons = Set(evidence.limits + evidence.files.flatMap(\.limits)).sorted()
@@ -378,6 +378,7 @@ enum AuditCommand {
         let capabilities: [Capability]
         let components: Components
         let signals: [String]
+        let mainExecutableSHA256: String?
         let hostnameEvidence: HostnameEvidence?
         let nearbyCodeHints: [CodeHint]
         let codeCoverageLimit: String?
@@ -431,6 +432,7 @@ enum AuditCommand {
             components: .init(frameworks: r.frameworks.count, xpcServices: r.xpcServices.count,
                               helpers: r.helpers.count, loginItems: r.loginItems.count),
             signals: s.signals,
+            mainExecutableSHA256: r.hostnameEvidence?.mainExecutableSHA256,
             hostnameEvidence: r.hostnameEvidence,
             nearbyCodeHints: r.comparisonCallSites.compactMap { site in
                 let names = site.nearbyHostnames

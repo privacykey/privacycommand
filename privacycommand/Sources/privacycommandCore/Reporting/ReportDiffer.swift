@@ -12,7 +12,7 @@ public struct ReportDiff: Hashable, Sendable {
 
     public struct HostnameChange: Codable, Hashable, Sendable {
         public enum Kind: String, Codable, Sendable {
-            case newHostname, newInFile, knownInNewFile, removed, earlierOnly, laterOnly, possibleMove, regionChanged
+            case newHostname, newInFile, knownInNewFile, removed, earlierOnly, laterOnly, possibleMove, regionChanged, authorityChanged
         }
         public let host: String
         public let path: String
@@ -32,6 +32,7 @@ public struct ReportDiff: Hashable, Sendable {
         public let displayName: String
         public let version: String?
         public let artifactSHA256: String?
+        public let mainExecutableSHA256: String?
         public let analyzedAt: Date
         public let riskScore: RiskScore
     }
@@ -150,6 +151,7 @@ public struct ReportDiffer: Sendable {
             displayName: report.bundle.bundleName ?? report.bundle.bundleID ?? "?",
             version: report.bundle.bundleVersion,
             artifactSHA256: report.staticReport.hostnameEvidence?.artifactSHA256,
+            mainExecutableSHA256: report.staticReport.hostnameEvidence?.mainExecutableSHA256,
             analyzedAt: report.endedAt,
             riskScore: report.summary.riskScore
         )
@@ -253,7 +255,22 @@ public struct ReportDiffer: Sendable {
             if a.count == 1, b.count == 1 {
                 let previous = Dictionary(a[0].matches.map { ($0.host, $0) }, uniquingKeysWith: { first, _ in first })
                 for match in b[0].matches {
-                    guard let earlier = previous[match.host], let wasMetadata = earlier.metadataOnly,
+                    guard let earlier = previous[match.host] else { continue }
+                    if sameRules, let oldURL = earlier.inURL, let newURL = match.inURL {
+                        let wasAuthority = oldURL || earlier.associatedDomain == true
+                        let isAuthority = newURL || match.associatedDomain == true
+                        if wasAuthority != isAuthority {
+                            let row = "Found in file · \(match.host) · \(b[0].sourceLabel)"
+                            let from = wasAuthority ? "explicit authority recorded" : "bare candidate recorded"
+                            let to = isAuthority ? "explicit authority recorded" : "bare candidate recorded"
+                            let display = row + " · " + from + " → " + to + (comparable ? "" : " · coverage incomplete")
+                            let metadata = earlier.metadataOnly == true && match.metadataOnly == true
+                            groups[metadata]?.modified.append(.init(before: row + " · " + from, after: row + " · " + to, display: display))
+                            records.append(.init(host: match.host, path: path, kind: .authorityChanged, metadataOnly: metadata,
+                                                 explicitAuthority: isAuthority, display: display))
+                        }
+                    }
+                    guard sameRules, let wasMetadata = earlier.metadataOnly,
                           let isMetadata = match.metadataOnly, wasMetadata != isMetadata else { continue }
                     let row = "Found in file · \(match.host) · \(b[0].sourceLabel)"
                     let from = wasMetadata ? "only in recorded metadata" : "recorded outside metadata"
@@ -427,7 +444,7 @@ public struct ReportDiffer: Sendable {
             guard parts.count == 2, ["applinks", "webcredentials", "activitycontinuation", "appclips"].contains(parts[0]),
                   let authority = parts[1].split(separator: "?", maxSplits: 1).first else { return nil }
             let host = authority.hasPrefix("*.") ? authority.dropFirst(2) : authority[...]
-            guard DomainValidator.isLikelyDomain(String(host)) else { return nil }
+            guard DomainValidator.isRegisteredHostname(String(host)) else { return nil }
             return "\(parts[0]):\(authority.lowercased())"
         })
     }
@@ -467,9 +484,15 @@ public struct ReportDiffer: Sendable {
     }
 
     private func diffNetworkHosts(_ left: RunReport, _ right: RunReport) -> ReportDiff.DiffSection {
-        let leftSet  = Set(left.summary.topRemoteHosts.map(\.host))
-        let rightSet = Set(right.summary.topRemoteHosts.map(\.host))
-        return diffStringSet(leftSet, rightSet, title: "Top remote hosts")
+        func hosts(_ report: RunReport) -> Set<String> {
+            let events = report.events.compactMap { event -> NetworkEvent? in
+                if case .network(let value) = event { return value }
+                return nil
+            }
+            if events.isEmpty { return Set(report.summary.topRemoteHosts.map(\.host)) }
+            return Set(HostFrequency.summarize(events).prefix(20).map(\.host))
+        }
+        return diffStringSet(hosts(left), hosts(right), title: "Top remote hosts")
     }
 
     private func diffPathCategories(_ left: RunReport, _ right: RunReport) -> ReportDiff.DiffSection {

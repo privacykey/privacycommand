@@ -33,11 +33,11 @@ public enum BinaryStringScanner {
     ) -> Result {
         var budget = captureFullIdentity ? ExecutableIdentity.maxFileSize : 0
         return scan(executable: url, symbols: symbols, maxBytes: maxBytes,
-                    timeoutSeconds: timeoutSeconds, remainingIdentityBytes: &budget)
+                    timeoutSeconds: timeoutSeconds, remainingIdentityBytes: &budget, identifyWithoutHits: captureFullIdentity)
     }
 
     static func scan(executable url: URL, symbols: [String], maxBytes: Int,
-                     timeoutSeconds: TimeInterval, remainingIdentityBytes: inout Int) -> Result {
+                     timeoutSeconds: TimeInterval, remainingIdentityBytes: inout Int, identifyWithoutHits: Bool = false) -> Result {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return unreadable() }
         defer { try? handle.close() }
         do {
@@ -49,9 +49,9 @@ public enum BinaryStringScanner {
             var result = scan(data: data, symbols: symbols, truncatedEnd: data.count < fileSize,
                               expired: expiration(after: timeoutSeconds),
                               slices: MachOInspector.evidenceSlices(in: data, fileSize: fileSize))
-            result.sample.finish(data: data, fileSize: fileSize)
+            result.sample.finish(data: data, fileSize: fileSize, identifyWithoutHits: identifyWithoutHits)
             let tailLength = fileSize - data.count
-            if !result.sample.hits.isEmpty, let identity, identity.size == fileSize,
+            if result.sample.sha256 != nil, let identity, identity.size == fileSize,
                tailLength > 0, tailLength <= remainingIdentityBytes {
                 remainingIdentityBytes -= tailLength
                 if let full = try? identity.digest(on: handle, prefix: data), identity.stillNames(url) {

@@ -143,10 +143,16 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
 
     public static let currentVersion = 1
     /// Extraction and retention rules used to compare saved scans.
-    public internal(set) var scannerRevision: Int? = 4
+    public internal(set) var scannerRevision: Int? = 5
     public private(set) var resourceExtensions: [String]? = EmbeddedResourceScanner.supportedExtensions.sorted()
     public let version: Int
     public internal(set) var artifactSHA256: String? = nil
+    public internal(set) var artifactIdentityNote: String? = nil
+    public internal(set) var mainExecutablePath: String? = nil
+    public var mainExecutableSHA256: String? {
+        guard let mainExecutablePath else { return nil }
+        return files.first { $0.executable && $0.path == mainExecutablePath }?.verifiedDigest
+    }
     public private(set) var files: [File] = []
     public private(set) var limits: [String] = []
     public var complete: Bool { limits.isEmpty && files.allSatisfy { $0.limits.isEmpty } }
@@ -176,7 +182,7 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
 
     init(version: Int = HostnameEvidence.currentVersion) { self.version = version }
 
-    private enum CodingKeys: String, CodingKey { case version, scannerRevision, resourceExtensions, files, limits, artifactSHA256 }
+    private enum CodingKeys: String, CodingKey { case version, scannerRevision, resourceExtensions, files, limits, artifactSHA256, artifactIdentityNote, mainExecutablePath }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -187,6 +193,8 @@ public struct HostnameEvidence: Codable, Hashable, Sendable {
             limit("Unsupported hostname evidence version")
             return
         }
+        artifactIdentityNote = try container.decodeIfPresent(String.self, forKey: .artifactIdentityNote)
+        mainExecutablePath = try container.decodeIfPresent(String.self, forKey: .mainExecutablePath)
         artifactSHA256 = try container.decodeIfPresent(String.self, forKey: .artifactSHA256)
         limits = try container.decode([String].self, forKey: .limits)
         let decoded = try container.decode([File].self, forKey: .files)
@@ -363,14 +371,14 @@ struct HostnameSample: Hashable, Sendable {
 
     init(matchLimit: Int = 256) { self.matchLimit = matchLimit }
 
-    mutating func finish(data: Data, fileSize: Int) {
+    mutating func finish(data: Data, fileSize: Int, identifyWithoutHits: Bool = false) {
         size = fileSize
         bytesRead = data.count
         if coverage.isEmpty {
             coverage = [.init(mode: "Read", offset: 0, length: data.count)]
         }
         if data.count < fileSize { limits.insert("Byte limit") }
-        if !hits.isEmpty {
+        if identifyWithoutHits || !hits.isEmpty {
             sha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         }
     }
@@ -379,6 +387,8 @@ struct HostnameSample: Hashable, Sendable {
     // or path segment inside it must never become independent destination evidence.
     private static let pathOrEmailDelimiters: Set<unichar> = [47, 92, 64] // slash, backslash, at sign
     private static let urlTerminators = CharacterSet(charactersIn: ".,;!)]}")
+    private static let propertyListDTD = try! NSRegularExpression(
+        pattern: #"(?i)<!DOCTYPE\s+plist\s+PUBLIC\s+["'][^"'<>]*["']\s+["']https?://www\.apple\.com/DTDs/PropertyList-1\.0\.dtd["']\s*>"#)
     private static let tokens = try! NSRegularExpression(
         pattern: #"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>\\]+|(?:applinks|webcredentials|activitycontinuation|appclips):[^\s"'<>\\]+|[a-z0-9][a-z0-9_.-]*"#)
 
@@ -413,12 +423,7 @@ struct HostnameSample: Hashable, Sendable {
                 rawHost = token.lowercased()
             }
             let host = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
-            guard host.utf8.contains(46), DomainValidator.isLikelyDomain(host) else { return }
-            guard hits[host] != nil || hits.count < matchLimit else {
-                limits.insert("Occurrence limit")
-                stop.pointee = true
-                return
-            }
+            guard host.utf8.contains(46), (isURL || association) ? DomainValidator.isRegisteredHostname(host) : DomainValidator.isLikelyDomain(host) else { return }
             let location = offset.flatMap { base -> Int? in
                 if encoding == "Text" {
                     guard hits[host] == nil, let start = Range(match.range, in: text)?.lowerBound else { return nil }
@@ -448,7 +453,25 @@ struct HostnameSample: Hashable, Sendable {
             } else if let documentType, NSIntersectionRange(documentType, match.range) == match.range {
                 region = "XML document type"
             }
+            // Code-directory hashes, requirements and DER entitlement keys are binary data.
+            // Only explicitly typed authorities in signatures can identify an app domain.
+            let signature = region == "Code signature" || region == "Entitlements" || region == "CMS signature"
+            if signature && !isURL && !association { return }
+            if wholeBareLiteral, !isURL, !association {
+                let labels = host.split(separator: ".")
+                if labels.count == 2, labels[0].count == 1, labels[1].count == 2 { return }
+            }
+            if isURL, host == "www.apple.com", text.contains("<!DOCTYPE"),
+               let dtd = Self.propertyListDTD.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+               NSIntersectionRange(dtd.range, match.range) == match.range {
+                region = "XML document type"
+            }
             let metadata = region == "CMS signature" || region == "XML document type"
+            guard hits[host] != nil || hits.count < matchLimit else {
+                limits.insert("Occurrence limit")
+                stop.pointee = true
+                return
+            }
             if var existing = hits[host] {
                 existing.count += 1
                 if isURL { existing.inURL = true }

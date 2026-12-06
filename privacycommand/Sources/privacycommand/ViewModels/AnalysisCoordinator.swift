@@ -16,6 +16,7 @@ final class AnalysisCoordinator: ObservableObject {
     /// mount details so the user can eject the disk image when done
     /// inspecting. Cleared on `select(url:)` of a different bundle.
     @Published var mountedDMG: DMGMounter.Mount?
+    private var mountedArtifact: ArtifactSnapshot?
     @Published var events: [DynamicEvent] = []
     @Published var isMonitoring = false
     /// True while a Tier-2 connection trace (relaunch-under-interposer) runs.
@@ -188,8 +189,12 @@ final class AnalysisCoordinator: ObservableObject {
                     if let prev = self.mountedDMG {
                         try? await DMGMounter.detach(prev)
                         self.mountedDMG = nil
+                        self.mountedArtifact = nil
                     }
-                    let mount = try await DMGMounter.mount(dmg: url)
+                    // Sparse bundles are directories. File-backed images can be pinned to a private copy.
+                    let image: ArtifactSnapshot? = url.pathExtension.lowercased() == "sparsebundle" ? nil :
+                        try await Task.detached(priority: .userInitiated) { try ArtifactSnapshot(copying: url) }.value
+                    let mount = try await DMGMounter.mount(dmg: image?.url ?? url)
                     guard let app = DMGMounter.firstAppBundle(
                         in: mount.primaryMountPoint) else {
                         try? await DMGMounter.detach(mount)
@@ -198,10 +203,11 @@ final class AnalysisCoordinator: ObservableObject {
                         self.analyzingURL = nil
                         return
                     }
+                    self.mountedArtifact = image
                     self.mountedDMG = mount
                     self.isAnalyzing = false   // re-enter via .app branch
                     self.analyzingURL = nil
-                    self.select(url: app, sourceArtifact: url)
+                    self.select(url: app, sourceArtifact: image?.url)
                 } catch {
                     self.lastError = "Couldn't mount \(url.lastPathComponent): \(error.localizedDescription)"
                     self.isAnalyzing = false
@@ -466,6 +472,7 @@ final class AnalysisCoordinator: ObservableObject {
         guard let mount = mountedDMG else { return }
         try? await DMGMounter.detach(mount)
         self.mountedDMG = nil
+        self.mountedArtifact = nil
     }
 
     /// Disk-image extensions hdiutil knows how to mount. Conservative

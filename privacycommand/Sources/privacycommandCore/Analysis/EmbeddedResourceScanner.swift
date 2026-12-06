@@ -137,7 +137,11 @@ public enum EmbeddedResourceScanner {
                 if collect { sample.collect(k, encoding: "Binary plist", plistKey: path, bareHosts: bareHosts) }
                 let safeKey = k.count <= 80 && k.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
                 let child = [path, safeKey ? k : "[key]"].compactMap { $0 }.joined(separator: ".")
-                if let v = dict[k] { walkPlist(v, into: &r, sample: &sample, collect: collect, bareHosts: bareHosts, path: child) }
+                if let v = dict[k] {
+                    // Localisation identifiers such as "window.photos" can be syntactically valid DNS names.
+                    let stringKey = ["localization", "localizationkey", "localizedstringkey"].contains(k.lowercased())
+                    walkPlist(v, into: &r, sample: &sample, collect: collect, bareHosts: bareHosts && !stringKey, path: child)
+                }
             }
         default: break
         }

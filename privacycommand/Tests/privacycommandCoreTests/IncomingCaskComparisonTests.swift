@@ -161,7 +161,7 @@ extension IncomingCaskComparisonTests {
         XCTAssertFalse(result.complete)
         XCTAssertTrue(result.limits.contains("ASAR archives outside scan scope"))
         XCTAssertTrue(result.limits.contains("JavaScript resources outside scan scope"))
-        let bytes = Data("x!0b.cd$^array.prototype.map\0https://t.co/resource\0api.example.com\0".utf8)
+        let bytes = Data("x!0b.cd$^array.prototype.map\0k.by\0https://t.co/resource\0api.example.com\0".utf8)
         let hits = BinaryStringScanner.scan(data: bytes).sample.hits
         XCTAssertEqual(Set(hits.keys), ["t.co", "api.example.com"])
         XCTAssertEqual(hits["t.co"]?.inURL, true)
@@ -181,6 +181,8 @@ extension IncomingCaskComparisonTests {
         var sample = HostnameSample()
         sample.collect("See https://updates.example.com, then wss://socket.example.org/?next=private.example.io or custom://service.example.net/path?q=secret.example.net", encoding: "ASCII")
         XCTAssertEqual(Set(sample.hits.keys), ["updates.example.com", "socket.example.org"])
+        sample.collect("https://org.example.net/path", encoding: "Text")
+        XCTAssertTrue(sample.hits["org.example.net"]?.inURL == true)
     }
 
     func testKnownHostnameInNewHelperAndNewHostnameInSameBuild() throws {
@@ -206,6 +208,19 @@ extension IncomingCaskComparisonTests {
         }
         let legacy = try JSONDecoder().decode(StaticReport.self, from: JSONEncoder().encode(Fix.report()))
         XCTAssertNil(legacy.hostnameEvidence)
+    }
+
+    func testSameFileCanPromoteBareCandidateToAuthority() throws {
+        let old = evidence(["Config": "updates.example.com"])
+        let new = evidence(["Config": "https://updates.example.com/feed"])
+        let result = compare(old, new)
+        let change = try XCTUnwrap(result.hostnameChanges.first)
+        XCTAssertEqual(change.kind, .authorityChanged)
+        XCTAssertEqual(change.explicitAuthority, true)
+        XCTAssertEqual(change.path, "Config")
+        var legacy = old
+        legacy.scannerRevision = nil
+        XCTAssertFalse(compare(legacy, new).hostnameChanges.contains { $0.kind == .authorityChanged })
     }
 
     func testUniqueSigningIdentityFlagsPossibleMove() throws {

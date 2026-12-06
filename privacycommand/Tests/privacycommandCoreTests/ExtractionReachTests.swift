@@ -92,12 +92,16 @@ final class ExtractionReachTests: XCTestCase {
         try FileManager.default.createDirectory(at: res, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
 
-        let dict: [String: Any] = ["endpoint": "https://plist.example.org/x"]
+        let dict: [String: Any] = ["endpoint": "https://plist.example.org/x",
+                                    "nodes": [["localization": "window.photos"], ["localization": "https://docs.example.org/help"]],
+                                    "server": "updates.example.org"]
         let plistData = try PropertyListSerialization.data(
             fromPropertyList: dict, format: .binary, options: 0)
         try plistData.write(to: res.appendingPathComponent("Settings.plist"))
 
         let r = EmbeddedResourceScanner.scan(root: tmp)
+        let hosts = Set(r.evidence.files.flatMap(\.matches).map(\.host))
+        XCTAssertEqual(hosts, ["plist.example.org", "docs.example.org", "updates.example.org"])
         XCTAssertTrue(r.urls.contains("https://plist.example.org/x"),
                       "binary-plist string should be walked, got \(r.urls)")
     }

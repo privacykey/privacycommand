@@ -11,17 +11,17 @@ public struct StaticAnalyzer {
         self.privacyDB = privacyDB
     }
 
-    public func analyze(bundleAt url: URL, sourceArtifact: URL? = nil,
+    public func analyze(bundleAt url: URL, sourceArtifact: URL? = nil, artifactSHA256: String? = nil,
                         progress: ((String) -> Void)? = nil) throws -> StaticReport {
         let bundle = try AppBundle.resolve(bundleURL: url)
-        return analyze(bundle: bundle, sourceArtifact: sourceArtifact, progress: progress)
+        return analyze(bundle: bundle, sourceArtifact: sourceArtifact, artifactSHA256: artifactSHA256, progress: progress)
     }
 
     /// `progress`, when supplied, is called on the calling thread before each
     /// major pass with a short human-readable phase label (e.g. for a CLI
     /// spinner or a GUI progress line). Passing `nil` — the default — keeps the
     /// analyzer's behaviour identical for every existing caller.
-    public func analyze(bundle: AppBundle, sourceArtifact: URL? = nil,
+    public func analyze(bundle: AppBundle, sourceArtifact: URL? = nil, artifactSHA256: String? = nil,
                         progress: ((String) -> Void)? = nil) -> StaticReport {
         progress?("Reading Info.plist & entitlements")
         let plistResult = InfoPlistReader.read(for: bundle, db: privacyDB)
@@ -99,9 +99,14 @@ public struct StaticAnalyzer {
         // inference deliberately still keys on the main executable's symbols.
         progress?("Extracting endpoints from embedded binaries")
         var evidence = HostnameEvidence()
-        if let sourceArtifact { evidence.artifactSHA256 = try? ProvenanceReader.sha256(of: sourceArtifact) }
+        if let artifactSHA256 { evidence.artifactSHA256 = artifactSHA256 }
+        else if let sourceArtifact {
+            do { evidence.artifactSHA256 = try ProvenanceReader.sha256(of: sourceArtifact) }
+            catch { evidence.artifactIdentityNote = "Artifact SHA-256 could not be read." }
+        }
         if inventoryIncomplete { evidence.limit("Incomplete executable inventory") }
         evidence.record(mainExec, in: bundle.url, executable: true, sample: scan.sample)
+        evidence.mainExecutablePath = evidence.files.first?.path
         let embeddedScan = BinaryStringScanner.scan(executables: embeddedMachOs.sorted { $0.path < $1.path }) { url, result in
             evidence.record(url, in: bundle.url, executable: true, sample: result.sample)
         }

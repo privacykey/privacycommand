@@ -134,10 +134,10 @@ public enum CaskArtifactFetcher {
                                     progress: progress) { app, _ in try body(app) }
     }
 
-    /// The second URL is the private artifact snapshot used to acquire this app.
+    /// The digest names the private artifact used for extraction. A declared cask checksum is verified first.
     public static func withDownloadedApp<T>(
         token: String, preferredAppName: String? = nil, pkgPath: String? = nil,
-        progress: ((Phase) -> Void)? = nil, _ body: (URL, URL) throws -> T
+        expectedSHA256: String? = nil, progress: ((Phase) -> Void)? = nil, _ body: (URL, String) throws -> T
     ) async throws -> T {
         guard let brew = HomebrewCaskInventory.brewExecutable() else { throw FetchError.brewNotFound }
 
@@ -172,17 +172,16 @@ public enum CaskArtifactFetcher {
         //    cleanup. `defer` can't `await` (DMGMounter.detach is async), so the
         //    do/catch invokes cleanup explicitly on both paths.
         progress?(.unpacking)
-        let fm = FileManager.default
-        let directory = fm.temporaryDirectory.appendingPathComponent("privacycommand-artifact-" + UUID().uuidString)
-        try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: directory) }
-        let artifact = directory.appendingPathComponent("download").appendingPathExtension(cacheURL.pathExtension)
-        try fm.copyItem(at: cacheURL.resolvingSymlinksInPath(), to: artifact)
-        let attributes = try artifact.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard attributes.isRegularFile == true, attributes.isSymbolicLink != true else {
-            throw FetchError.fetchFailed("Expected a regular file in the Homebrew cache.")
+        let snapshot = try ArtifactSnapshot(copying: cacheURL)
+        // Keep the archive alive across asynchronous mount/teardown even after the URL is copied.
+        defer { withExtendedLifetime(snapshot) {} }
+        let artifact = snapshot.url
+        let digest = try ProvenanceReader.sha256(of: artifact)
+        if let expectedSHA256, !["no_check", ":no_check"].contains(expectedSHA256),
+           digest != expectedSHA256.lowercased() {
+            throw FetchError.fetchFailed("Downloaded artifact differs from the SHA-256 declared by Homebrew.")
         }
-        func analyze(_ app: URL) throws -> T { try body(app, artifact) }
+        func analyze(_ app: URL) throws -> T { try body(app, digest) }
         switch format {
         case .dmg:
             let mount = try await mount(artifact)

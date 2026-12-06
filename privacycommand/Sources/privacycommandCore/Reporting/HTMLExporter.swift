@@ -183,7 +183,7 @@ public enum HTMLExporter {
         if !summary.topRemoteHosts.isEmpty {
             s += "<h3>Reported remote hosts and addresses</h3><table><tr><th>Host</th><th>Conns</th><th>Bytes Tx</th><th>Bytes Rx</th></tr>"
             for h in summary.topRemoteHosts {
-                s += "<tr><td>\(escape(h.host))</td><td>\(h.connectionCount)</td><td>\(h.bytesSent)</td><td>\(h.bytesReceived)</td></tr>"
+                s += "<tr><td>\(escape(h.host + (h.reverseLookupName.map { " · Reverse DNS · " + $0 } ?? "")))</td><td>\(h.connectionCount)</td><td>\(h.bytesSent)</td><td>\(h.bytesReceived)</td></tr>"
             }
             s += "</table>"
         }

@@ -47,7 +47,8 @@ case "$1" in
 esac
 """)
     brew.chmod(0o700)
-    inventory = {"casks": [{"token": "fixture", "artifacts": [{"app": ["Example.app"], "target": str(old)}]}]}
+    declared = hashlib.sha256(archive.read_bytes()).hexdigest()
+    inventory = {"casks": [{"token": "fixture", "sha256": declared, "artifacts": [{"app": ["Example.app"], "target": str(old)}]}]}
     env = dict(os.environ, HOMEBREW_PREFIX=str(root), FIXTURE_ARCHIVE=str(archive),
                FIXTURE_CASK_INFO=json.dumps(inventory))
     def run(*args):
@@ -59,7 +60,8 @@ esac
     assert hints == {"arm64": ["arm.example.org"], "x86_64": ["intel.example.org"]}, hints
     fetched = json.loads(run("preview", "--fetch", "--json"))[0]["fetched"]
     assert fetched["status"] == "analyzed", fetched.get("reason")
-    assert fetched["incomingArtifactSHA256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
+    assert fetched["incomingArtifactSHA256"] == declared and fetched["matchesDeclaredSHA256"] is True
+    assert fetched["installedMainExecutableSHA256"] == hashlib.sha256((old / "Contents/MacOS/Example").read_bytes()).hexdigest()
     for evidence in (audit["hostnameEvidence"], fetched["incomingHostnameEvidence"]):
         source = next(f for f in evidence["files"] if f["path"] == "Contents/Resources/Settings.txt")
         assert {m["host"] for m in source["matches"]} == {"stable.example.net", "socket.example.org", "new-api.example.org"}
@@ -80,7 +82,12 @@ esac
     (new / "Contents/Resources/app.asar").write_bytes(b"archive fixture")
     archive.unlink()
     subprocess.run(["ditto", "-c", "-k", "--keepParent", new, archive], check=True)
+    mismatch = json.loads(run("preview", "--fetch", "--json"))[0]["fetched"]
+    assert mismatch["status"] == "failed" and "SHA-256" in mismatch["reason"], mismatch
+    inventory["casks"][0]["sha256"] = "no_check"
+    env["FIXTURE_CASK_INFO"] = json.dumps(inventory)
     human = run("preview", "--fetch", "--no-color")
+    assert "no declared checksum" in human
     assert human.count("Hostname sources:") == 12 and "file changes" in human, human
     assert "ASAR archives outside scan scope" in human and "menu.video" not in human
     verbose = run("audit", new, "--verbose")

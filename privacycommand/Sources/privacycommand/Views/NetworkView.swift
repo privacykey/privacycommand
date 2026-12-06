@@ -12,6 +12,7 @@ struct NetworkView: View {
 
     /// Binary whose static network call sites we're inspecting in a sheet.
     @State private var inspecting: InspectTarget?
+    @State private var lookup: NetworkEvent?
 
     /// A binary to open in the forensic disassembly summary. Identifiable so it
     /// can drive a `.sheet(item:)`.
@@ -59,12 +60,18 @@ struct NetworkView: View {
                     TableColumn("") { e in highlightButton(for: e) }
                         .width(28)
                     TableColumn("Hostname evidence") { e in
-                        Text(e.observedNameLabel ?? "No hostname recorded")
-                            .fontWeight(highlightedIDs.contains(e.id) ? .semibold : .regular)
-                            .help(e.observedEndpointLabel)
+                        if e.connectionHostname != nil, coordinator.staticReport?.hostnameEvidence != nil {
+                            Button(e.observedNameLabel ?? "Recorded TLS name") { lookup = e }
+                                .buttonStyle(.link).help("Find this server name in the selected static report")
+                        } else {
+                            Text(e.observedNameLabel ?? "No hostname recorded")
+                                .fontWeight(highlightedIDs.contains(e.id) ? .semibold : .regular)
+                                .help(e.observedEndpointLabel)
+                        }
                     }
                     TableColumn("Type") { e in
-                        DomainCategoryBadge(host: e.connectionHostname ?? e.remoteEndpoint.address)
+                        DomainCategoryBadge(host: e.connectionHostname ?? e.reverseLookupName ?? e.remoteEndpoint.address)
+                            .help(e.observedEndpointLabel)
                     }
                     .width(min: 100, ideal: 130)
                     TableColumn("IP") { e in ipMenu(for: e) }
@@ -79,6 +86,26 @@ struct NetworkView: View {
             }
         }
         .padding(20)
+        .sheet(item: $lookup) { event in
+            VStack(alignment: .leading, spacing: 10) {
+                Text(event.observedEndpointLabel).font(.headline)
+                Text("Observed during run · \(event.processName) [\(event.pid)]")
+                if let report = coordinator.staticReport {
+                    Text("Matching strings in \(report.bundle.bundleName ?? "selected app") \(report.bundle.bundleVersion ?? "")")
+                        .font(.subheadline.bold())
+                    Text("Matched by exact TLS server name. The monitored build and the originating file are unverified.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    let files = event.matchingFiles(in: report)
+                    if files.isEmpty { Text("No matching string recorded within this scan’s coverage.") }
+                    ScrollView {
+                        LazyVStack(alignment: .leading) {
+                            ForEach(files, id: \.path) { file in Text("Found in file · " + file.sourceLabel) }
+                        }
+                    }
+                }
+                Button("Close") { lookup = nil }
+            }.textSelection(.enabled).padding(20).frame(minWidth: 480, minHeight: 260)
+        }
         .sheet(item: $inspecting) { target in
             DisassemblySummaryView(
                 executableURL: target.url,

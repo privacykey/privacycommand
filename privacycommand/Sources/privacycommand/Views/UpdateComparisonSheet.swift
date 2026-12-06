@@ -194,6 +194,9 @@ struct UpdateComparisonSheet: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 headlineCard(diff)
+                if let digest = diff.left.mainExecutableSHA256 {
+                    Text("Installed main executable SHA-256 · " + digest).font(.caption.monospaced()).textSelection(.enabled)
+                }
                 if let digest = diff.right.artifactSHA256 {
                     Text("Incoming artifact SHA-256 · " + digest)
                         .font(.caption.monospaced()).textSelection(.enabled)

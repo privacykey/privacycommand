@@ -451,6 +451,7 @@ enum PreviewCommand {
             let installed: StaticReport?
             let appName: String
             let pkgPath: String?
+            let declaredSHA256: String?
         }
 
         var jobs: [Job] = []
@@ -458,7 +459,7 @@ enum PreviewCommand {
             let target = results[i].target
             guard let token = token(of: target) else { continue }
             jobs.append(Job(index: i, id: rowID(target), token: token, installed: results[i].installedReport,
-                            appName: target.bundleURL.lastPathComponent, pkgPath: target.incomingPkgPath))
+                            appName: target.bundleURL.lastPathComponent, pkgPath: target.incomingPkgPath, declaredSHA256: target.declaredSHA256))
         }
         guard !jobs.isEmpty else { return }
 
@@ -479,7 +480,7 @@ enum PreviewCommand {
                 if !board.enabled { board.log("  fetching \(job.token)…") }
                 board.update(job.id) { $0.state = .working; $0.status = "looking up the download" }
                 let outcome = await fetchOne(
-                    token: job.token, installed: job.installed, appName: job.appName, pkgPath: job.pkgPath,
+                    token: job.token, installed: job.installed, appName: job.appName, pkgPath: job.pkgPath, declaredSHA256: job.declaredSHA256,
                     progress: { phase in
                         switch phase {
                         case .downloading(let cacheFile):
@@ -519,16 +520,16 @@ enum PreviewCommand {
     }
 
     static func fetchOne(token: String, installed: StaticReport?,
-                         appName: String, pkgPath: String?,
+                         appName: String, pkgPath: String?, declaredSHA256: String? = nil,
                          progress: ((CaskArtifactFetcher.Phase) -> Void)? = nil,
                          analyzing: ((String) -> Void)? = nil) async -> FetchOutcome {
         guard let installed else { return .skipped("installed build couldn't be analyzed") }
         do {
             let incoming = try await CaskArtifactFetcher.withDownloadedApp(
-                token: token, preferredAppName: appName, pkgPath: pkgPath, progress: progress
-            ) { app, sourceArtifact in
+                token: token, preferredAppName: appName, pkgPath: pkgPath, expectedSHA256: declaredSHA256, progress: progress
+            ) { app, digest in
                 analyzing?("Reading the app")
-                return try StaticAnalyzer().analyze(bundleAt: app, sourceArtifact: sourceArtifact) { analyzing?($0) }
+                return try StaticAnalyzer().analyze(bundleAt: app, artifactSHA256: digest) { analyzing?($0) }
             }
             return .analyzed(IncomingCaskComparison.compare(installed: installed, incoming: incoming))
         } catch let e as CaskArtifactFetcher.FetchError {
@@ -682,7 +683,7 @@ enum PreviewCommand {
             } else if let err = r.error {
                 print("      " + ansi.paint("couldn't analyze: \(err)", .red))
             }
-            if let outcome = r.fetched { renderIncoming(outcome, ansi: ansi) }
+            if let outcome = r.fetched { renderIncoming(outcome, declaredSHA256: r.target.declaredSHA256, ansi: ansi) }
             print("")
         }
 
@@ -718,7 +719,7 @@ enum PreviewCommand {
                 if case .analyzed(let d) = $0.fetched { return d.diff.hasAnyChange } else { return false }
             }.count
             print("\(changed) of \(analyzedIncoming.count) fetched incoming build\(plural(analyzedIncoming.count)) " +
-                  "\(analyzedIncoming.count == 1 ? "has" : "have") privacy-relevant changes.")
+                  "\(analyzedIncoming.count == 1 ? "has" : "have") differences in the scan results.")
             print(ansi.paint("Incoming builds are analyzed before Gatekeeper clearance, so a 'notarization' " +
                              "difference can be an artifact of the fresh download rather than a real change.", .dim))
         } else if scan != nil {
@@ -796,7 +797,7 @@ enum PreviewCommand {
 
     /// The per-cask "incoming build" block shown under each result when --fetch
     /// is on.
-    private static func renderIncoming(_ outcome: FetchOutcome, ansi: Ansi) {
+    private static func renderIncoming(_ outcome: FetchOutcome, declaredSHA256: String?, ansi: Ansi) {
         switch outcome {
         case .analyzed(let d):
             let version = d.incomingVersion.map { " \($0)" } ?? ""
@@ -804,7 +805,11 @@ enum PreviewCommand {
             let deltaText = ansi.paint("(\(deltaLabel(delta)))", delta > 0 ? .yellow : delta < 0 ? .green : .dim)
             print("    incoming\(version): risk \(d.installedRiskScore) → \(d.incomingRiskScore) \(deltaText)")
             for note in d.diff.coverageNotes { print("      " + ansi.paint(note, .dim)) }
-            if let digest = d.diff.right.artifactSHA256 { print("      Incoming artifact SHA-256 · " + digest) }
+            if let digest = d.diff.left.mainExecutableSHA256 { print("      Installed main executable SHA-256 · " + digest) }
+            if let digest = d.diff.right.artifactSHA256 {
+                let checked = declaredSHA256?.lowercased() == digest
+                print("      Incoming artifact SHA-256 · " + digest + (checked ? " · matches Homebrew checksum" : " · no declared checksum"))
+            }
             let changed = d.diff.changedSections
             if changed.isEmpty {
                 print("      " + ansi.paint(d.diff.coverageNotes.isEmpty ? "no privacy-relevant changes" : "no differences recorded within available coverage", .green))
@@ -817,7 +822,7 @@ enum PreviewCommand {
                     }
                     if sec.title == "Hostname sources" {
                         let records = d.diff.hostnameChanges.filter { !$0.metadataOnly }
-                        let priority: [ReportDiff.HostnameChange.Kind] = [.newHostname, .newInFile, .regionChanged,
+                        let priority: [ReportDiff.HostnameChange.Kind] = [.newHostname, .newInFile, .authorityChanged, .regionChanged,
                             .knownInNewFile, .removed, .possibleMove, .laterOnly, .earlierOnly]
                         let ordered = records.sorted {
                             func rank(_ row: ReportDiff.HostnameChange) -> (Int, Int, Int, String, String) {
@@ -916,8 +921,10 @@ enum PreviewCommand {
         let riskScoreDelta: Int?
         let changedSections: [SectionJSON]?
         var coverageNotes: [String]? = nil
+        var installedMainExecutableSHA256: String? = nil
         var hostnameChanges: [ReportDiff.HostnameChange]? = nil
         var incomingArtifactSHA256: String? = nil
+        var matchesDeclaredSHA256: Bool? = nil
         var installedHostnameEvidence: HostnameEvidence? = nil
         var incomingHostnameEvidence: HostnameEvidence? = nil
     }
@@ -955,7 +962,7 @@ enum PreviewCommand {
                 summary: r.summary,
                 error: r.error,
                 skippedReason: nil,
-                fetched: fetched ? fetchJSON(r.fetched) : nil,
+                fetched: fetched ? fetchJSON(r.fetched, declaredSHA256: r.target.declaredSHA256) : nil,
                 gate: gateJSON(r.decision, threshold: threshold),
                 upgrade: r.upgradeStatus?.rawValue)
         }
@@ -981,7 +988,7 @@ enum PreviewCommand {
                         maxRisk: threshold.maxScore)
     }
 
-    private static func fetchJSON(_ outcome: FetchOutcome?) -> FetchJSON? {
+    private static func fetchJSON(_ outcome: FetchOutcome?, declaredSHA256: String?) -> FetchJSON? {
         switch outcome {
         case .none:
             return nil
@@ -1005,8 +1012,10 @@ enum PreviewCommand {
                              riskScoreDelta: d.riskScoreDelta,
                              changedSections: sections,
                              coverageNotes: d.diff.coverageNotes.isEmpty ? nil : d.diff.coverageNotes,
+                             installedMainExecutableSHA256: d.diff.left.mainExecutableSHA256,
                              hostnameChanges: d.diff.hostnameChanges,
                              incomingArtifactSHA256: d.diff.right.artifactSHA256,
+                             matchesDeclaredSHA256: declaredSHA256.flatMap { $0.count == 64 ? $0.lowercased() == d.diff.right.artifactSHA256 : nil },
                              installedHostnameEvidence: d.installedHostnameEvidence,
                              incomingHostnameEvidence: d.incomingHostnameEvidence)
         }

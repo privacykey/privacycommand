@@ -761,7 +761,8 @@ struct HostnameEvidenceView: View {
         let incomplete = evidence.files.filter { !$0.limits.isEmpty }
         return DisclosureGroup("Scan coverage · \(evidence.files.count) files\(evidence.complete ? "" : " · partial")") {
             VStack(alignment: .leading, spacing: 4) {
-                Text(evidence.artifactSHA256.map { "Artifact SHA-256 · \($0)" } ?? "Whole-build digest unavailable.")
+                Text(evidence.artifactSHA256.map { "Artifact SHA-256 · \($0)" } ?? evidence.artifactIdentityNote ?? "Original artifact digest unavailable.")
+                if let digest = evidence.mainExecutableSHA256 { Text("Main executable SHA-256 · " + digest) }
                 Text(evidence.scopeSummary)
                 ForEach(evidence.limits, id: \.self) { Text($0) }
                 ForEach(incomplete) { file in
