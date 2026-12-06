@@ -26,6 +26,34 @@ final class BinaryStringScannerTests: XCTestCase {
         }
     }
 
+    func testDecodedBlobEvidenceAtTruncatedEnd() {
+        let source = Data("https://encoded.example.org/path".utf8)
+        let base64 = source.base64EncodedString()
+        let hex = source.map { String(format: "%02x", $0) }.joined()
+        func scan(_ text: String) -> Bool {
+            BinaryStringScanner.scan(data: Data(text.utf8), truncatedEnd: true, expired: nil)
+                .sample.hits["encoded.example.org"] != nil
+        }
+        XCTAssertFalse(scan(base64))
+        XCTAssertTrue(scan(base64 + "!"))
+        XCTAssertFalse(scan(hex))
+        XCTAssertTrue(scan(hex + "f")) // The odd nibble lies outside the decoded match.
+        XCTAssertFalse(scan(String(repeating: "+", count: 25) + "!" + base64 + "!"))
+    }
+
+    func testEncodedBlobRangesMatchFoundationAtBoundaries() {
+        let base64 = String(repeating: "+", count: 24)
+        let hex = String(repeating: "aF", count: 20)
+        for text in [String(base64.dropLast()), base64, base64 + "===", base64 + "!=!" + hex,
+                     String(hex.dropLast()), hex, hex + "a", hex + "ab", hex + "=!" + hex,
+                     "é" + base64 + "==", base64 + "\u{301}", base64 + "==\u{301}",
+                     base64 + "\r\n" + hex, hex + "a" + "\u{301}"] {
+            let ranges = BinaryStringScanner.encodedBlobRanges(in: text)
+            XCTAssertEqual(ranges.base64, text.range(of: #"[A-Za-z0-9+/]{24,}={0,2}"#, options: .regularExpression))
+            XCTAssertEqual(ranges.hex, text.range(of: #"(?:[0-9a-fA-F]{2}){20,}"#, options: .regularExpression))
+        }
+    }
+
     func testFindsURLsAndDomainsInData() throws {
         let payload = """
         00 some preamble

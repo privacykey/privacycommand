@@ -96,9 +96,11 @@ public enum SecretsScanner {
         @inline(__always) func flush() {
             defer { current.removeAll(keepingCapacity: true) }
             guard (16...maxLength).contains(current.count) else { return }
-            if let s = String(bytes: current, encoding: .ascii) {
-                applyRules(to: s, offset: runStart, label: label, into: &findings, seen: &seen)
-            }
+            let candidates = candidateRules(in: current)
+            guard candidates != 0 else { return }
+            let text = String(decoding: current, as: UTF8.self)
+            applyRules(to: text, candidates: candidates, offset: runStart, label: label,
+                       into: &findings, seen: &seen)
         }
 
         for region in data.regions {
@@ -123,13 +125,40 @@ public enum SecretsScanner {
 
     // MARK: - Rules
 
-    private static func applyRules(to s: String, offset: Int, label: String?,
+    // Each credential pattern contains one of its listed ASCII pairs. A single
+    // byte pass selects rules to run; only the full pattern can produce a finding.
+    private static let pairMasks: [UInt16] = {
+        precondition(rules.count <= UInt16.bitWidth)
+        var masks = [UInt16](repeating: 0, count: 128 * 128)
+        for (index, rule) in rules.enumerated() {
+            for pair in rule.pairs {
+                let bytes = Array(pair.utf8)
+                precondition(bytes.count == 2 && bytes.allSatisfy { $0 < 128 })
+                masks[Int(bytes[0]) * 128 + Int(bytes[1])] |= 1 << index
+            }
+        }
+        return masks
+    }()
+
+    private static func candidateRules(in bytes: [UInt8]) -> UInt16 {
+        var result: UInt16 = 0
+        var previous = bytes[0]
+        for byte in bytes.dropFirst() {
+            result |= pairMasks[Int(previous) * 128 + Int(byte)]
+            previous = byte
+        }
+        return result
+    }
+
+    private static func applyRules(to s: String, candidates: UInt16, offset: Int, label: String?,
                                    into findings: inout [SecretFinding],
                                    seen: inout Set<String>) {
         let length = s.utf8.count // printable ASCII
-        for rule in rules {
-            guard length >= rule.minLength, length <= rule.maxLength,
-                  s.utf8.firstRange(of: rule.requiredBytes) != nil else { continue }
+        var remaining = candidates
+        while remaining != 0 {
+            let rule = rules[remaining.trailingZeroBitCount]
+            remaining &= remaining - 1
+            guard length >= rule.minLength, length <= rule.maxLength else { continue }
             guard let m = rule.matcher(s) else { continue }
             if rule.gated, !isPlausibleSecret(m) { continue }
             if seen.insert(m).inserted {
@@ -149,8 +178,7 @@ public enum SecretsScanner {
         let kbArticleID: String?
         let minLength: Int
         let maxLength: Int
-        // A literal shared by every alternative of the rule, including unanchored matches.
-        let requiredBytes: [UInt8]
+        let pairs: [String]
         /// When true (default), a match is dropped unless it passes the
         /// placeholder / low-entropy gate. Structural markers (PEM headers)
         /// set this false.
@@ -193,7 +221,7 @@ public enum SecretsScanner {
     private static let rules: [Rule] = [
         // AWS access key — AKIA / ASIA / AGPA / AROA / AIDA / ANPA / ANVA / ASCA prefix + 16 uppercase alphanumeric.
         Rule(kind: .awsAccessKey, vendor: "Amazon Web Services", confidence: .high,
-             kbArticleID: "secret-aws-key", minLength: 20, maxLength: 20, requiredBytes: Array("A".utf8)) { s in
+             kbArticleID: "secret-aws-key", minLength: 20, maxLength: 20, pairs: ["AK", "AS", "AG", "AR", "AI", "AN"]) { s in
             firstMatch(in: s, pattern: #"\b(?:AKIA|ASIA|AGPA|AROA|AIDA|ANPA|ANVA|ASCA)[0-9A-Z]{16}\b"#)
         },
         // AWS secret access key — 40 base64 chars right after `aws_secret_access_key=` is too noisy;
@@ -201,49 +229,49 @@ public enum SecretsScanner {
 
         // GitHub PAT — ghp_/gho_/ghu_/ghs_/ghr_ + 36+ alphanumerics.
         Rule(kind: .githubToken, vendor: "GitHub", confidence: .high,
-             kbArticleID: "secret-github-token", minLength: 36, maxLength: 255, requiredBytes: Array("gh".utf8)) { s in
+             kbArticleID: "secret-github-token", minLength: 36, maxLength: 255, pairs: ["gh"]) { s in
             firstMatch(in: s, pattern: #"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b"#)
         },
 
         // Stripe live secret key.
         Rule(kind: .stripeKey, vendor: "Stripe", confidence: .high,
-             kbArticleID: "secret-stripe-key", minLength: 20, maxLength: 255, requiredBytes: Array("sk_live_".utf8)) { s in
+             kbArticleID: "secret-stripe-key", minLength: 20, maxLength: 255, pairs: ["sk"]) { s in
             firstMatch(in: s, pattern: #"\bsk_live_[0-9a-zA-Z]{16,}\b"#)
         },
 
         // Stripe restricted key.
         Rule(kind: .stripeKey, vendor: "Stripe (restricted)", confidence: .high,
-             kbArticleID: "secret-stripe-key", minLength: 20, maxLength: 255, requiredBytes: Array("rk_live_".utf8)) { s in
+             kbArticleID: "secret-stripe-key", minLength: 20, maxLength: 255, pairs: ["rk"]) { s in
             firstMatch(in: s, pattern: #"\brk_live_[0-9a-zA-Z]{16,}\b"#)
         },
 
         // Slack token.
         Rule(kind: .slackToken, vendor: "Slack", confidence: .high,
-             kbArticleID: "secret-slack-token", minLength: 20, maxLength: 255, requiredBytes: Array("xox".utf8)) { s in
+             kbArticleID: "secret-slack-token", minLength: 20, maxLength: 255, pairs: ["xo"]) { s in
             firstMatch(in: s, pattern: #"\bxox[abprs]-[A-Za-z0-9-]{10,}\b"#)
         },
 
         // Slack incoming webhook URL.
         Rule(kind: .slackWebhook, vendor: "Slack", confidence: .high,
-             kbArticleID: "secret-slack-webhook", minLength: 60, maxLength: 255, requiredBytes: Array("hooks.slack.com".utf8)) { s in
+             kbArticleID: "secret-slack-webhook", minLength: 60, maxLength: 255, pairs: ["//"]) { s in
             firstMatch(in: s, pattern: #"https://hooks\.slack\.com/services/[A-Z0-9]+/[A-Z0-9]+/[A-Za-z0-9]{20,}"#)
         },
 
         // Discord webhook URL.
         Rule(kind: .discordWebhook, vendor: "Discord", confidence: .high,
-             kbArticleID: "secret-discord-webhook", minLength: 60, maxLength: 255, requiredBytes: Array("discord".utf8)) { s in
+             kbArticleID: "secret-discord-webhook", minLength: 60, maxLength: 255, pairs: ["//"]) { s in
             firstMatch(in: s, pattern: #"https://discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_\-]{40,}"#)
         },
 
         // Google API key — AIza + 35 alphanumerics. Frequent in Firebase apps.
         Rule(kind: .googleAPIKey, vendor: "Google", confidence: .high,
-             kbArticleID: "secret-google-api-key", minLength: 39, maxLength: 39, requiredBytes: Array("AIza".utf8)) { s in
+             kbArticleID: "secret-google-api-key", minLength: 39, maxLength: 39, pairs: ["AI"]) { s in
             firstMatch(in: s, pattern: #"\bAIza[0-9A-Za-z\-_]{35}\b"#)
         },
 
         // SendGrid API key.
         Rule(kind: .sendgridKey, vendor: "SendGrid", confidence: .high,
-             kbArticleID: "secret-sendgrid-key", minLength: 60, maxLength: 100, requiredBytes: Array("SG.".utf8)) { s in
+             kbArticleID: "secret-sendgrid-key", minLength: 60, maxLength: 100, pairs: ["SG"]) { s in
             firstMatch(in: s, pattern: #"\bSG\.[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{20,}\b"#)
         },
 
@@ -254,13 +282,13 @@ public enum SecretsScanner {
 
         // Mailchimp API key — 32 hex + `-us` + 1-2 digits.
         Rule(kind: .mailchimpKey, vendor: "Mailchimp", confidence: .high,
-             kbArticleID: "secret-mailchimp", minLength: 36, maxLength: 38, requiredBytes: Array("-us".utf8)) { s in
+             kbArticleID: "secret-mailchimp", minLength: 36, maxLength: 38, pairs: ["-u"]) { s in
             firstMatch(in: s, pattern: #"\b[0-9a-f]{32}-us[0-9]{1,2}\b"#)
         },
 
         // PEM private key markers — even just the header is enough.
         Rule(kind: .pemPrivateKey, vendor: "PEM private key", confidence: .high,
-             kbArticleID: "secret-private-key", minLength: 25, maxLength: 60, requiredBytes: Array("-----BEGIN ".utf8), gated: false) { s in
+             kbArticleID: "secret-private-key", minLength: 25, maxLength: 60, pairs: ["--"], gated: false) { s in
             firstMatch(in: s, pattern: #"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED |PGP )?PRIVATE KEY-----"#)
         },
 
@@ -268,7 +296,7 @@ public enum SecretsScanner {
         // header to start with `{"alg":` (after base64-decoding) to keep
         // false-positives down.
         Rule(kind: .jwt, vendor: "JSON Web Token", confidence: .medium,
-             kbArticleID: "secret-jwt", minLength: 30, maxLength: 8192, requiredBytes: Array("eyJ".utf8)) { s in
+             kbArticleID: "secret-jwt", minLength: 30, maxLength: 8192, pairs: ["ey"]) { s in
             // First-pass cheap regex.
             guard let candidate = firstMatch(in: s,
                                              pattern: #"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\b"#) else {

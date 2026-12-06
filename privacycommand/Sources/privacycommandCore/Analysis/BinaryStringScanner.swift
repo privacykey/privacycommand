@@ -493,18 +493,64 @@ public enum BinaryStringScanner {
         if depth == 0 { decodeBlobs(in: s, symbols: symbols, into: &r, truncatedEnd: truncatedEnd) }
     }
 
+    // ICU returns the first qualifying run even if decoding it later fails.
+    // Hex consumes pairs and base64 accepts at most two trailing padding bytes.
+    static func encodedBlobRanges(in text: String) -> (base64: Range<String.Index>?, hex: Range<String.Index>?) {
+        if let ranges = text.utf8.withContiguousStorageIfAvailable({ bytes -> (Range<Int>?, Range<Int>?)? in
+            guard bytes.allSatisfy({ $0 < 128 }) else { return nil }
+            var base64: Range<Int>?, hex: Range<Int>?
+            var base64Length = 0, hexLength = 0
+            // A sentinel ends a qualifying run at EOF just like a delimiter.
+            for index in 0...bytes.count {
+                let byte = index < bytes.count ? bytes[index] : 0
+                let digit = (48...57).contains(byte)
+                if base64 == nil {
+                    if digit || (65...90).contains(byte) || (97...122).contains(byte) || byte == 43 || byte == 47 {
+                        base64Length += 1
+                    } else {
+                        if base64Length >= 24 {
+                            var end = index
+                            while end < bytes.count, end - index < 2, bytes[end] == 61 { end += 1 }
+                            base64 = (index - base64Length)..<end
+                        }
+                        base64Length = 0
+                    }
+                }
+                if hex == nil {
+                    if digit || (65...70).contains(byte) || (97...102).contains(byte) {
+                        hexLength += 1
+                    } else {
+                        if hexLength >= 40 { hex = (index - hexLength)..<(index - hexLength % 2) }
+                        hexLength = 0
+                    }
+                }
+                if base64 != nil && hex != nil { break }
+            }
+            return (base64, hex)
+        }) ?? nil {
+            func indices(_ range: Range<Int>) -> Range<String.Index> {
+                text.utf8.index(text.startIndex, offsetBy: range.lowerBound)..<text.utf8.index(text.startIndex, offsetBy: range.upperBound)
+            }
+            return (ranges.0.map(indices), ranges.1.map(indices))
+        }
+        // Foundation adjusts regex ranges that cut a Unicode grapheme cluster.
+        return (text.range(of: #"[A-Za-z0-9+/]{24,}={0,2}"#, options: .regularExpression),
+                text.range(of: #"(?:[0-9a-fA-F]{2}){20,}"#, options: .regularExpression))
+    }
+
     /// Decode a base64 or hex run embedded in `s`; if it decodes to
     /// overwhelmingly printable ASCII, re-ingest it (depth 1 -- recursion-
     /// guarded so a decoded blob can't trigger another decode pass).
     private static func decodeBlobs(in s: String, symbols: SymbolMatcher, into r: inout Result, truncatedEnd: Bool) {
         guard s.utf8.count >= 24 else { return }
-        if let m = s.range(of: #"[A-Za-z0-9+/]{24,}={0,2}"#, options: .regularExpression),
+        let ranges = encodedBlobRanges(in: s)
+        if let m = ranges.base64,
            let data = Data(base64Encoded: String(s[m])),
            let decoded = printableASCII(data) {
             ingest(decoded, symbols: symbols, into: &r, depth: 1, encoding: "Decoded base64",
                    collectEvidence: !truncatedEnd || m.upperBound < s.endIndex)
         }
-        if let m = s.range(of: #"(?:[0-9a-fA-F]{2}){20,}"#, options: .regularExpression),
+        if let m = ranges.hex,
            let data = hexDecode(String(s[m])),
            let decoded = printableASCII(data) {
             ingest(decoded, symbols: symbols, into: &r, depth: 1, encoding: "Decoded hex",
