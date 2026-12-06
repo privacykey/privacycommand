@@ -718,7 +718,7 @@ public enum BinaryStringScanner {
     ]
 }
 
-/// Private cache for the upgrade CLI's deterministic, whole-executable string scan.
+/// Private cache for the upgrade CLI's deterministic string scan of digest-verified executables.
 /// Signing, policy, resources, component names, provenance and file identities stay live.
 /// One slot per first digest byte bounds retained entries to 256 and their total to 128 MiB.
 public final class UpgradeScanCache {
@@ -726,6 +726,7 @@ public final class UpgradeScanCache {
     private static let maxEntry = 512 * 1024
     private let directoryHandle: FileHandle
     private let revision: String
+    private let allowRead: Bool
     fileprivate let onHit: ((URL) -> Void)?
 
     fileprivate struct Run: Codable, Hashable, Sendable {
@@ -743,7 +744,7 @@ public final class UpgradeScanCache {
         let runs: [Run]
     }
 
-    public static func forCLI(onHit: ((URL) -> Void)? = nil) -> UpgradeScanCache? {
+    public static func forCLI(allowRead: Bool, onHit: ((URL) -> Void)? = nil) -> UpgradeScanCache? {
         let directory: URL
         if let override = ProcessInfo.processInfo.environment["PRIVACYCOMMAND_UPGRADE_CACHE_DIR"] {
             guard override.hasPrefix("/") else { return nil }
@@ -753,7 +754,7 @@ public final class UpgradeScanCache {
             directory = base.appendingPathComponent("privacycommand/upgrade-audit", isDirectory: true)
         }
         guard let build = analyzerBuild else { return nil }
-        return UpgradeScanCache(directory: directory, revision: build, onHit: onHit)
+        return UpgradeScanCache(directory: directory, revision: build, allowRead: allowRead, onHit: onHit)
     }
 
     // The CLI statically links Core. Its loaded Mach-O UUID changes with the build,
@@ -772,7 +773,7 @@ public final class UpgradeScanCache {
         return nil
     }()
 
-    init?(directory: URL, revision: String, onHit: ((URL) -> Void)? = nil) {
+    init?(directory: URL, revision: String, allowRead: Bool = true, onHit: ((URL) -> Void)? = nil) {
         let fm = FileManager.default
         do {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -785,6 +786,7 @@ public final class UpgradeScanCache {
               info.st_mode & S_IFMT == S_IFDIR, info.st_mode & 0o777 == 0o700 else { return nil }
         self.directoryHandle = handle
         self.revision = revision
+        self.allowRead = allowRead
         self.onHit = onHit
     }
 
@@ -802,6 +804,7 @@ public final class UpgradeScanCache {
     }
 
     fileprivate func load(_ key: String) -> Facts? {
+        guard allowRead else { return nil }
         let fd = openat(directoryHandle.fileDescriptor, slot(key), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)

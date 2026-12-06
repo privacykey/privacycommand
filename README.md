@@ -83,7 +83,7 @@ For a batch, the CLI can download and verify the next cask while it inspects
 the current one. When a previously inspected binary becomes the installed
 baseline, the CLI can reuse its string scan after verifying the binary’s full
 SHA-256. It checks helpers independently and refreshes signing, permissions
-and bundle resources for each audit. Cache settings are described in
+and bundle resources for each audit. The incoming build gets a fresh risk assessment. Cache settings are described in
 [the privacy guide](docs/PRIVACY.md#local-upgrade-cache).
 
 ### Investigate a hostname change

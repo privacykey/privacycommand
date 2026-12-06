@@ -45,7 +45,7 @@ def check_upgrade_baseline_reuse(binary, root, env):
         subprocess.run(["ditto", "-c", "-k", "--keepParent", app, path], check=True)
         return path
 
-    def upgrade(installed, incoming, version, cache):
+    def run_gate(installed, incoming, version, cache, *, fetch=True):
         declared = hashlib.sha256(incoming.read_bytes()).hexdigest()
         info = {"token": "fixture", "sha256": declared,
                 "artifacts": [{"app": ["Example.app"], "target": str(installed)}]}
@@ -53,31 +53,45 @@ def check_upgrade_baseline_reuse(binary, root, env):
         settings = dict(env, FIXTURE_ARCHIVE=str(incoming), FIXTURE_CASK_INFO=json.dumps({"casks": [info]}),
                         FIXTURE_OUTDATED=json.dumps({"casks": [outdated]}), PRIVACYCOMMAND_UPGRADE_TRACE="1",
                         PRIVACYCOMMAND_UPGRADE_CACHE_DIR=str(cache))
-        result = subprocess.run([binary, "upgrade", "--dry-run", "--max-risk", "medium", "--json"],
-                                env=settings, capture_output=True, text=True)
+        command = ["upgrade", "--dry-run", "--max-risk", "medium"] if fetch else ["preview", "--max-risk", "9"]
+        result = subprocess.run([binary, *command, "--json"], env=settings, capture_output=True, text=True)
         assert result.returncode in (0, 3), result.stderr
         report = json.loads(result.stdout)
         row, = report
-        assert row["path"] == str(installed) and row["fetched"]["status"] == "analyzed", row
+        assert row["path"] == str(installed), row
         assert (row["installedVersion"], row["availableVersion"]) == (str(version), str(version + 1))
-        assert row["fetched"]["incomingArtifactSHA256"] == declared and row["fetched"]["matchesDeclaredSHA256"]
+        if fetch:
+            assert row["gate"]["basis"] == "incoming" and row["fetched"]["status"] == "analyzed", row
+            assert row["fetched"]["incomingArtifactSHA256"] == declared and row["fetched"]["matchesDeclaredSHA256"]
+        else:
+            assert "fetched" not in row and row["gate"]["basis"] == "installed" and row["gate"]["maxRisk"] == 9
+            assert row["gate"]["score"] == row["summary"]["riskScore"]
         events = [json.loads(line.removeprefix("upgrade-trace ")) for line in result.stderr.splitlines()
                   if line.startswith("upgrade-trace ")]
         return report, events, result.returncode
 
     cache = work / "isolated-cache"
-    first, _, _ = upgrade(v1, archive(v2, 2), 1, cache)
+    first, _, _ = run_gate(v1, archive(v2, 2), 1, cache)
     installed = work / "installed-v2" / "Example.app"
     shutil.copytree(v2, installed)
     (installed / resource).write_text("https://localchange.example.org/")
     shutil.copyfile(root / "x86_64", installed / helper)
     incoming = archive(v3, 3)
-    warm, events, status = upgrade(installed, incoming, 2, cache)
-    uncached, disabled_events, disabled_status = upgrade(installed, incoming, 2, "")
-    assert (warm, status) == (uncached, disabled_status), "cache changed the v2-to-v3 upgrade report"
-    assert any(e["event"] == "cache-hit" and e["token"] == "fixture" and e["side"] == "installed"
-               for e in events), events
+    warm, events, status = run_gate(installed, incoming, 2, cache)
+    repeat, repeat_events, repeat_status = run_gate(installed, incoming, 2, cache)
+    uncached, disabled_events, disabled_status = run_gate(installed, incoming, 2, "")
+    assert (warm, status) == (repeat, repeat_status) == (uncached, disabled_status), "cache changed the v2-to-v3 report"
+    for traced in (events, repeat_events):
+        hits = [(e["token"], e["side"]) for e in traced if e["event"] == "cache-hit"]
+        assert set(hits) == {("fixture", "installed")}, traced
+        assert [e["event"] for e in traced if e["event"] in ("scan-start", "scan-end")] == ["scan-start", "scan-end"]
     assert all(e["event"] != "cache-hit" for e in disabled_events), disabled_events
+
+    # Without --fetch the numeric gate judges the installed build itself.
+    preview, preview_events, preview_status = run_gate(installed, incoming, 2, cache, fetch=False)
+    assert preview[0]["summary"] == uncached[0]["summary"]
+    assert preview_status == (3 if preview[0]["summary"]["riskScore"] > 9 else 0)
+    assert all(e["event"] not in ("cache-hit", "scan-start", "scan-end") for e in preview_events), preview_events
 
     def file(index, relative):
         return next(item for item in index["files"] if item["path"] == str(relative))

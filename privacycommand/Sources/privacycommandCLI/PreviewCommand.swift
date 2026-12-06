@@ -392,7 +392,7 @@ enum PreviewCommand {
             board.update(id) { $0.state = .working; $0.status = "reading the app" }
             let result: Result
             do {
-                let analyzer = token(of: target).map { UpgradeAudit.analyzer(token: $0, side: "installed") }
+                let analyzer = token(of: target).map { UpgradeAudit.analyzer(token: $0, side: "installed", reuseBaseline: keepReports) }
                     ?? StaticAnalyzer()
                 let report = try analyzer.analyze(bundleAt: target.bundleURL) { phase in
                     board.update(id) { $0.status = StatusBoard.phaseText(phase) }
@@ -549,7 +549,7 @@ enum PreviewCommand {
                 analyzing("Reading the app")
                 UpgradeTrace.emit("scan-start", token: token)
                 defer { UpgradeTrace.emit("scan-end", token: token) }
-                return try UpgradeAudit.analyzer(token: token, side: "incoming").analyze(bundleAt: app, artifactSHA256: digest) { analyzing($0) }
+                return try UpgradeAudit.analyzer(token: token, side: "incoming", reuseBaseline: false).analyze(bundleAt: app, artifactSHA256: digest) { analyzing($0) }
             }
             return .analyzed(IncomingCaskComparison.compare(installed: installed, incoming: incoming))
         } catch let e as CaskArtifactFetcher.FetchError {
@@ -1081,8 +1081,8 @@ enum UpgradeTrace {
 }
 
 enum UpgradeAudit {
-    static func analyzer(token: String, side: String) -> StaticAnalyzer {
-        StaticAnalyzer(upgradeCache: UpgradeScanCache.forCLI { _ in
+    static func analyzer(token: String, side: String, reuseBaseline: Bool) -> StaticAnalyzer {
+        StaticAnalyzer(upgradeCache: UpgradeScanCache.forCLI(allowRead: reuseBaseline) { _ in
             UpgradeTrace.emit("cache-hit", token: token, side: side)
         })
     }
