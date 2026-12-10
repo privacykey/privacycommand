@@ -12,18 +12,25 @@ import Foundation
 final class FsUsageRunner {
     typealias EventHandler = (FileEventWire) -> Void
     typealias LogHandler = (String) -> Void
+    typealias ExitHandler = () -> Void
 
     private let pid: Int32
     private let onEvent: EventHandler
     private let onLog: LogHandler
+    private let onExit: ExitHandler?
 
     private var process: Process?
+    private var outHandle: FileHandle?
     private var lineBuffer = HelperLineBuffer()
 
-    init(pid: Int32, onEvent: @escaping EventHandler, onLog: @escaping LogHandler) {
+    init(pid: Int32,
+         onEvent: @escaping EventHandler,
+         onLog: @escaping LogHandler,
+         onExit: ExitHandler? = nil) {
         self.pid = pid
         self.onEvent = onEvent
         self.onLog = onLog
+        self.onExit = onExit
     }
 
     func start() throws {
@@ -32,79 +39,63 @@ final class FsUsageRunner {
         process.arguments = ["-w", "-f", "filesys", String(pid)]
         let outPipe = Pipe()
         process.standardOutput = outPipe
-        process.standardError = Pipe()
+        process.standardError = FileHandle.nullDevice
 
-        outPipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
-            guard let self else { return }
+        let handle = outPipe.fileHandleForReading
+        handle.readabilityHandler = { [weak self] fh in
             let data = fh.availableData
-            if data.isEmpty { return }
+            if data.isEmpty {
+                fh.readabilityHandler = nil
+                return
+            }
+            guard let self else {
+                fh.readabilityHandler = nil
+                return
+            }
             for line in self.lineBuffer.append(data) {
                 self.parseAndEmit(line: line)
             }
         }
+        process.terminationHandler = { [weak self] _ in
+            handle.readabilityHandler = nil
+            self?.onExit?()
+        }
 
         try process.run()
+        self.outHandle = handle
         self.process = process
         onLog("fs_usage started for pid \(pid)")
     }
 
     func stop() {
-        process?.terminate()
-        process = nil
+        outHandle?.readabilityHandler = nil
+        outHandle = nil
+        if let proc = process {
+            if proc.isRunning {
+                proc.terminate()
+            }
+            process = nil
+        }
         onLog("fs_usage stopped")
     }
 
-    // MARK: - Parsing
+    // MARK: - Parsing (delegated to HelperSecurityLogic)
 
-    /// `fs_usage -w -f filesys` lines look like:
-    ///   23:14:27.123456  open  F=8 (R___)  /Users/alice/Documents/foo.txt   0.000123  Slack.123
-    /// We extract op, path, and a guess at process name. PID is fixed (we
-    /// filtered fs_usage to it).
     private func parseAndEmit(line: String) {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty,
-              trimmed.first.map({ $0.isNumber }) == true else { return }
-
-        let tokens = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
-        guard tokens.count >= 3 else { return }
-
-        let op = mapOp(tokens[1])
-        let pathToken = tokens.last(where: { $0.hasPrefix("/") })
-        guard let path = pathToken else { return }
-        let processName = tokens.last.map { String($0.split(separator: ".").first ?? Substring($0)) } ?? "?"
-
+        guard let parsed = HelperSecurityLogic.parseFsUsageLine(line) else { return }
         let event = FileEventWire(
             id: UUID(),
             timestamp: Date(),
             pid: pid,
-            processName: processName,
-            op: op,
-            path: path,
+            processName: parsed.processName,
+            op: parsed.op,
+            path: parsed.path,
             secondaryPath: nil,
             category: "unknown",
             risk: "expected",
             ruleID: nil
         )
         onEvent(event)
-    }
-
-    private func mapOp(_ raw: String) -> String {
-        switch raw {
-        case "open", "open_nocancel", "open_dprotected_np", "openat", "openat_nocancel": return "open"
-        case "creat":                       return "create"
-        case "mkdir":                       return "mkdir"
-        case "rmdir":                       return "rmdir"
-        case "rename", "renameat", "renameatx_np": return "rename"
-        case "unlink", "unlinkat":          return "unlink"
-        case "symlink", "symlinkat":        return "symlink"
-        case "link", "linkat":              return "link"
-        case "chmod", "fchmod", "fchmodat": return "chmod"
-        case "chown", "fchown", "fchownat": return "chown"
-        case "truncate", "ftruncate":       return "truncate"
-        case "write", "writev", "pwrite":   return "write"
-        case "read", "readv", "pread":      return "read"
-        default:                            return "other"
-        }
     }
 }
 
@@ -122,25 +113,4 @@ struct FileEventWire: Codable {
     let category: String
     let risk: String
     let ruleID: String?
-}
-
-/// Newline-delimited line accumulator. Local to the helper so the helper
-/// target needs no dependency on the app's `ProcessRunner`.
-final class HelperLineBuffer {
-    private var pending = Data()
-    private let lock = NSLock()
-
-    func append(_ data: Data) -> [String] {
-        lock.lock(); defer { lock.unlock() }
-        pending.append(data)
-        var lines: [String] = []
-        while let nl = pending.firstIndex(of: 0x0A) {
-            let lineData = pending.prefix(upTo: nl)
-            pending.removeSubrange(...nl)
-            if let s = String(data: lineData, encoding: .utf8) {
-                lines.append(s)
-            }
-        }
-        return lines
-    }
 }
