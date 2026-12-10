@@ -857,7 +857,7 @@ public enum BinaryStringScanner {
 
 /// Private cache for the upgrade CLI's deterministic string scan of digest-verified executables.
 /// Signing, policy, resources, component names, provenance and file identities stay live.
-/// One slot per first digest byte bounds retained entries to 256 and their total to 128 MiB.
+/// One slot per leading 3 hex characters (4,096 slots, max 512 KiB each) bounds retained entries and avoids self-eviction across multi-binary apps.
 public final class UpgradeScanCache: @unchecked Sendable {
     fileprivate static let maxRuns = 8192
     private static let maxEntry = 512 * 1024

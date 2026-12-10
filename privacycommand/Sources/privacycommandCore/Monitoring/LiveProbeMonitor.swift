@@ -29,6 +29,8 @@ public actor LiveProbeMonitor {
     public nonisolated let pollInterval: TimeInterval
 
     private var pollTask: Task<Void, Never>?
+    private var logTask: Task<Void, Never>?
+    private var logStreamCont: AsyncStream<Data>.Continuation?
     private var logHandle: FileHandle?
     private var logProcess: Process?
 
@@ -92,6 +94,10 @@ public actor LiveProbeMonitor {
         pollTask = nil
         logHandle?.readabilityHandler = nil
         logHandle = nil
+        logStreamCont?.finish()
+        logStreamCont = nil
+        logTask?.cancel()
+        logTask = nil
         logProcess?.terminate()
         logProcess = nil
         continuation?.finish()
@@ -215,26 +221,38 @@ public actor LiveProbeMonitor {
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
         let handle = pipe.fileHandleForReading
-        let lineBuffer = LineBuffer()
-        handle.readabilityHandler = { [weak self] fh in
-            let chunk = fh.availableData
-            if chunk.isEmpty {
-                fh.readabilityHandler = nil
-                return
-            }
-            let lines = lineBuffer.append(chunk)
-            guard !lines.isEmpty, let self else { return }
-            Task {
-                for line in lines {
+        let (chunkStream, chunkCont) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(512))
+        logStreamCont = chunkCont
+        logTask?.cancel()
+        logTask = Task { [weak self] in
+            let lineBuffer = LineBuffer()
+            for await chunk in chunkStream {
+                if Task.isCancelled { break }
+                guard let self else { break }
+                for line in lineBuffer.append(chunk) {
                     await self.handleLogLine(line)
                 }
             }
         }
+        handle.readabilityHandler = { fh in
+            let chunk = fh.availableData
+            if chunk.isEmpty {
+                fh.readabilityHandler = nil
+                chunkCont.finish()
+                return
+            }
+            chunkCont.yield(chunk)
+        }
         proc.terminationHandler = { _ in
             handle.readabilityHandler = nil
+            chunkCont.finish()
         }
         do { try proc.run() } catch {
             handle.readabilityHandler = nil
+            chunkCont.finish()
+            logTask?.cancel()
+            logTask = nil
+            logStreamCont = nil
             // log-stream not available is non-fatal — pasteboard polling
             // still works.
             return

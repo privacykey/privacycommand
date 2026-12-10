@@ -12,12 +12,14 @@ import Foundation
 final class FsUsageRunner {
     typealias EventHandler = (FileEventWire) -> Void
     typealias LogHandler = (String) -> Void
-    typealias ExitHandler = () -> Void
+    typealias ExitHandler = (FsUsageRunner) -> Void
 
     private let pid: Int32
     private let onEvent: EventHandler
     private let onLog: LogHandler
-    private let onExit: ExitHandler?
+    private let lock = NSLock()
+    private var onExit: ExitHandler?
+    private var stopped = false
 
     private var process: Process?
     private var outHandle: FileHandle?
@@ -58,23 +60,36 @@ final class FsUsageRunner {
         }
         process.terminationHandler = { [weak self] _ in
             handle.readabilityHandler = nil
-            self?.onExit?()
+            guard let self else { return }
+            let exitHandler: ExitHandler? = self.lock.withLock {
+                guard !self.stopped else { return nil }
+                let handler = self.onExit
+                self.onExit = nil
+                return handler
+            }
+            exitHandler?(self)
         }
 
         try process.run()
-        self.outHandle = handle
-        self.process = process
+        lock.withLock {
+            self.outHandle = handle
+            self.process = process
+        }
         onLog("fs_usage started for pid \(pid)")
     }
 
     func stop() {
-        outHandle?.readabilityHandler = nil
-        outHandle = nil
-        if let proc = process {
-            if proc.isRunning {
-                proc.terminate()
-            }
+        let proc: Process? = lock.withLock {
+            stopped = true
+            onExit = nil
+            outHandle?.readabilityHandler = nil
+            outHandle = nil
+            let p = process
             process = nil
+            return p
+        }
+        if let proc, proc.isRunning {
+            proc.terminate()
         }
         onLog("fs_usage stopped")
     }

@@ -68,13 +68,16 @@ final class HelperToolService: NSObject, HelperToolProtocol {
             return
         }
         // Only allow monitoring processes owned by the connecting client's user.
+        // Fail closed when the target process cannot be verified.
         var info = proc_bsdinfo()
         let infoSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
-        if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, infoSize) == infoSize {
-            if info.pbi_uid != connection.effectiveUserIdentifier {
-                reply(false, "Cannot monitor a process owned by another user")
-                return
-            }
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, infoSize) == infoSize else {
+            reply(false, "Target process \(pid) could not be verified.")
+            return
+        }
+        if info.pbi_uid != connection.effectiveUserIdentifier {
+            reply(false, "Cannot monitor a process owned by another user")
+            return
         }
 
         let alreadyRunning = stateLock.withLock { fsUsageRunner != nil }
@@ -95,16 +98,22 @@ final class HelperToolService: NSObject, HelperToolProtocol {
             }
         }, onLog: { [weak self] msg in
             self?.remoteReceiver?.helperDidEmitLog(msg)
-        }, onExit: { [weak self] in
+        }, onExit: { [weak self] exitedRunner in
             guard let self else { return }
-            self.stateLock.withLock { self.fsUsageRunner = nil }
+            self.stateLock.withLock {
+                if self.fsUsageRunner === exitedRunner {
+                    self.fsUsageRunner = nil
+                }
+            }
         })
         stateLock.withLock { fsUsageRunner = runner }
         do {
             try runner.start()
             reply(true, nil)
         } catch {
-            stateLock.withLock { fsUsageRunner = nil }
+            stateLock.withLock {
+                if fsUsageRunner === runner { fsUsageRunner = nil }
+            }
             reply(false, error.localizedDescription)
         }
     }

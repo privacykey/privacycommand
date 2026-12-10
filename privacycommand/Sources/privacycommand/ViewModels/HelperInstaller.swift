@@ -337,10 +337,13 @@ final class HelperInstaller: ObservableObject {
 
     // MARK: - Bridge: receive events from helper, forward into a stream
 
-    /// Fresh AsyncStream of `FileEvent`s pushed by the helper for the current run.
-    /// Creating a stream per run ensures cancelling a previous run's consumer never
-    /// terminates future runs' file-event delivery.
-    var fileEventStream: AsyncStream<FileEvent> { receiver.makeStream() }
+    /// Create a fresh `AsyncStream` of `FileEvent`s pushed by the helper for
+    /// the current run. Call *before* `startFileMonitor(forPID:)` so early
+    /// events emitted while the XPC reply is in flight are buffered instead of
+    /// dropped.
+    func makeFileEventStream() -> AsyncStream<FileEvent> { receiver.makeStream() }
+
+    func finishFileEventStream() { receiver.finishStream() }
 }
 
 /// XPC-exported object that the helper calls back on.
@@ -362,6 +365,15 @@ final class HelperEventReceiver: NSObject, HelperToolEventReceiver {
         }
         previous?.finish()
         return stream
+    }
+
+    func finishStream() {
+        let previous = lock.withLock { () -> AsyncStream<FileEvent>.Continuation? in
+            let old = continuation
+            continuation = nil
+            return old
+        }
+        previous?.finish()
     }
 
     func helperDidEmitFileEvent(_ data: Data) {

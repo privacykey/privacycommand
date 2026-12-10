@@ -263,11 +263,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let coordinator else { return .terminateNow }
         // Fetch live PIDs asynchronously on MainActor so we never deadlock the
-        // main thread waiting on a semaphore for MainActor work.
+        // main thread waiting on a semaphore for MainActor work, with a one-shot
+        // 2-second fallback so quit never hangs if a monitor actor is blocked.
+        final class ReplyOnce: @unchecked Sendable {
+            private let lock = NSLock()
+            private var replied = false
+            func fire(_ body: () -> Void) {
+                let shouldRun = lock.withLock { () -> Bool in
+                    guard !replied else { return false }
+                    replied = true
+                    return true
+                }
+                if shouldRun { body() }
+            }
+        }
+        let once = ReplyOnce()
+        let fallback = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            once.fire { sender.reply(toApplicationShouldTerminate: true) }
+        }
         Task { @MainActor in
             let pids = await coordinator.currentlyTrackedPIDsForExit()
             AnalysisCoordinator.terminateTargetTree(pids)
-            sender.reply(toApplicationShouldTerminate: true)
+            fallback.cancel()
+            once.fire { sender.reply(toApplicationShouldTerminate: true) }
         }
         return .terminateLater
     }

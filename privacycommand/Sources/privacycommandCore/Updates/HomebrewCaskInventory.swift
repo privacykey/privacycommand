@@ -500,13 +500,7 @@ public struct HomebrewCaskInventory: Sendable {
         let exited = DispatchSemaphore(value: 0)
         proc.terminationHandler = { _ in exited.signal() }
         try proc.run()
-        var outData = Data()
-        let reads = DispatchGroup()
-        reads.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            outData = (try? stdout.fileHandleForReading.readToEnd()) ?? Data()
-            reads.leave()
-        }
+        let outReader = ProcessRunner.PipeReader(stdout, label: "privacycommand.brew.stdout")
         if exited.wait(timeout: .now() + timeout) == .timedOut, proc.isRunning {
             proc.terminate()
             if exited.wait(timeout: .now() + .milliseconds(200)) == .timedOut, proc.isRunning {
@@ -514,20 +508,38 @@ public struct HomebrewCaskInventory: Sendable {
             }
             proc.waitUntilExit()
         }
-        _ = reads.wait(timeout: .now() + 2)
-        return outData
+        return outReader.finish(timeout: 2).data
+    }
+
+    /// Lightweight thread-safe cancellation flag shared with long-running
+    /// synchronous download subprocesses (`brew fetch`).
+    public final class CancelFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        public init() {}
+
+        public var isCancelled: Bool {
+            lock.withLock { cancelled }
+        }
+
+        public func cancel() {
+            lock.withLock { cancelled = true }
+        }
     }
 
     public enum RunError: LocalizedError {
         case launchFailed(String)
         case nonzeroExit(code: Int32, stderr: String)
         case timedOut(seconds: TimeInterval)
+        case cancelled
 
         public var errorDescription: String? {
             switch self {
             case .launchFailed(let m):     return "Couldn't run brew: \(m)"
             case .nonzeroExit(_, let e):   return e.isEmpty ? "brew exited with an error." : e
             case .timedOut(let s):         return "brew timed out after \(Int(s))s."
+            case .cancelled:               return "brew command cancelled."
             }
         }
     }
@@ -550,13 +562,10 @@ public struct HomebrewCaskInventory: Sendable {
         proc.terminationHandler = { _ in exited.signal() }
         do { try proc.run() } catch { throw RunError.launchFailed(error.localizedDescription) }
 
-        // Drain both pipes to EOF on a background queue, concurrently with the
-        // running process, so neither buffer can fill and wedge the child.
-        let queue = DispatchQueue(label: "brew.pipe.drain", attributes: .concurrent)
-        let reads = DispatchGroup()
-        var outData = Data(), errData = Data()
-        reads.enter(); queue.async { outData = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data(); reads.leave() }
-        reads.enter(); queue.async { errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data(); reads.leave() }
+        // Drain both pipes concurrently on dedicated private serial queues so
+        // neither buffer can fill and wedge the child.
+        let outReader = ProcessRunner.PipeReader(outPipe, label: "privacycommand.brew.checked.stdout")
+        let errReader = ProcessRunner.PipeReader(errPipe, label: "privacycommand.brew.checked.stderr")
 
         // Wall-clock watchdog: terminate a wedged brew so the CLI can't hang.
         if exited.wait(timeout: .now() + timeout) == .timedOut {
@@ -564,12 +573,14 @@ public struct HomebrewCaskInventory: Sendable {
             if exited.wait(timeout: .now() + .milliseconds(200)) == .timedOut, proc.isRunning {
                 kill(proc.processIdentifier, SIGKILL)
             }
-            try? outPipe.fileHandleForReading.close()
-            try? errPipe.fileHandleForReading.close()
+            proc.waitUntilExit()
+            outReader.cancel()
+            errReader.cancel()
             throw RunError.timedOut(seconds: timeout)
         }
 
-        _ = reads.wait(timeout: .now() + 2)
+        let outData = outReader.finish(timeout: 2).data
+        let errData = errReader.finish(timeout: 2).data
         guard proc.terminationStatus == 0 else {
             let msg = String(decoding: errData, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -589,8 +600,12 @@ public struct HomebrewCaskInventory: Sendable {
         stallTimeout: TimeInterval = 180,
         maxWallTimeout: TimeInterval = 3600,
         pollInterval: TimeInterval = 2,
+        cancelFlag: CancelFlag? = nil,
         progressProbe: @escaping @Sendable () -> Int64
     ) throws -> Data {
+        if cancelFlag?.isCancelled == true {
+            throw RunError.cancelled
+        }
         let proc = Process()
         proc.executableURL = executable
         proc.arguments = args
@@ -602,39 +617,31 @@ public struct HomebrewCaskInventory: Sendable {
         proc.terminationHandler = { _ in exited.signal() }
         do { try proc.run() } catch { throw RunError.launchFailed(error.localizedDescription) }
 
-        final class PipeStore: @unchecked Sendable {
-            let lock = NSLock()
-            var outData = Data()
-            var errData = Data()
-        }
-        let store = PipeStore()
-        let queue = DispatchQueue(label: "brew.pipe.drain.stall", attributes: .concurrent)
-        let reads = DispatchGroup()
-        reads.enter()
-        queue.async {
-            let d = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
-            store.lock.withLock { store.outData = d }
-            reads.leave()
-        }
-        reads.enter()
-        queue.async {
-            let d = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
-            store.lock.withLock { store.errData = d }
-            reads.leave()
-        }
+        let outReader = ProcessRunner.PipeReader(outPipe, label: "privacycommand.brew.stall.stdout")
+        let errReader = ProcessRunner.PipeReader(errPipe, label: "privacycommand.brew.stall.stderr")
 
         let startedAt = Date()
         var lastProgressAt = startedAt
+        var lastProbeAt = startedAt
         var lastProbe = progressProbe()
-        let step = max(0.05, pollInterval)
+        let probeStep = max(0.05, pollInterval)
+        let waitStep = min(probeStep, 0.2)
         var timedOutSeconds: TimeInterval?
+        var wasCancelled = false
 
-        while exited.wait(timeout: .now() + step) == .timedOut {
+        while exited.wait(timeout: .now() + waitStep) == .timedOut {
+            if cancelFlag?.isCancelled == true {
+                wasCancelled = true
+                break
+            }
             let now = Date()
-            let current = progressProbe()
-            if current != lastProbe {
-                lastProbe = current
-                lastProgressAt = now
+            if now.timeIntervalSince(lastProbeAt) >= probeStep {
+                lastProbeAt = now
+                let current = progressProbe()
+                if current != lastProbe {
+                    lastProbe = current
+                    lastProgressAt = now
+                }
             }
             if now.timeIntervalSince(lastProgressAt) >= stallTimeout {
                 timedOutSeconds = stallTimeout
@@ -646,18 +653,20 @@ public struct HomebrewCaskInventory: Sendable {
             }
         }
 
-        if let timedOutSeconds {
+        if wasCancelled || timedOutSeconds != nil {
             proc.terminate()
             if exited.wait(timeout: .now() + .milliseconds(200)) == .timedOut, proc.isRunning {
                 kill(proc.processIdentifier, SIGKILL)
             }
-            try? outPipe.fileHandleForReading.close()
-            try? errPipe.fileHandleForReading.close()
-            throw RunError.timedOut(seconds: timedOutSeconds)
+            proc.waitUntilExit()
+            outReader.cancel()
+            errReader.cancel()
+            if wasCancelled { throw RunError.cancelled }
+            throw RunError.timedOut(seconds: timedOutSeconds ?? stallTimeout)
         }
 
-        _ = reads.wait(timeout: .now() + 2)
-        let (outData, errData) = store.lock.withLock { (store.outData, store.errData) }
+        let outData = outReader.finish(timeout: 2).data
+        let errData = errReader.finish(timeout: 2).data
         guard proc.terminationStatus == 0 else {
             let msg = String(decoding: errData, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)

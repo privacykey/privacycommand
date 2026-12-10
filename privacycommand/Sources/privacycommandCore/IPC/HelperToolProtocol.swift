@@ -181,16 +181,18 @@ public enum HelperSecurityLogic {
         let loadAnchorLine = "load anchor \"\(anchorName)\" from \"\(anchorFile)\""
         let legacyCombinedLine = "anchor \"\(anchorName)\" load anchor \"\(anchorName)\" from \"\(anchorFile)\""
 
-        let lines = existing.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        let cleanedLines = lines.filter { $0 != legacyCombinedLine }
-        let hasAnchor = cleanedLines.contains(anchorLine)
-        let hasLoad = cleanedLines.contains(loadAnchorLine)
+        let lines = existing.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        let cleanedLines = lines.filter { $0.trimmingCharacters(in: .whitespacesAndNewlines) != legacyCombinedLine }
+        let hasAnchor = cleanedLines.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == anchorLine }
+        let hasLoad = cleanedLines.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == loadAnchorLine }
         if hasAnchor && hasLoad && cleanedLines.count == lines.count {
             return (existing, false)
         }
 
         var updated = cleanedLines
-        while updated.last == "" { updated.removeLast() }
+        while let last = updated.last, last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            updated.removeLast()
+        }
         if !hasAnchor { updated.append(anchorLine) }
         if !hasLoad { updated.append(loadAnchorLine) }
         return (updated.joined(separator: "\n") + "\n", true)
@@ -206,9 +208,10 @@ public enum HelperSecurityLogic {
         let loadAnchorLine = "load anchor \"\(anchorName)\" from \"\(anchorFile)\""
         let legacyCombinedLine = "anchor \"\(anchorName)\" load anchor \"\(anchorName)\" from \"\(anchorFile)\""
 
-        let lines = existing.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        let filtered = lines.filter {
-            $0 != anchorLine && $0 != loadAnchorLine && $0 != legacyCombinedLine
+        let lines = existing.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        let filtered = lines.filter { line in
+            let norm = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            return norm != anchorLine && norm != loadAnchorLine && norm != legacyCombinedLine
         }
         guard filtered.count != lines.count else { return (existing, false) }
         let text = filtered.joined(separator: "\n")

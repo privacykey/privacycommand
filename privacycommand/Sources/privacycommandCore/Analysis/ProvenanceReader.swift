@@ -163,8 +163,9 @@ public enum ProvenanceReader {
 }
 
 /// Private, stable input shared by archive extraction and the reported digest.
-/// Streams bytes into a `0600` file inside a `0700` directory while computing
-/// SHA-256 in a single pass, avoiding a second full-archive read.
+/// Clones the source into a `0700` private directory (zero-copy on APFS while
+/// preserving extended attributes such as quarantine) and hashes the private
+/// copy with a chunked SHA-256 read.
 public final class ArtifactSnapshot: Sendable {
     public let url: URL
     public let sha256: String
@@ -181,27 +182,10 @@ public final class ArtifactSnapshot: Sendable {
             guard try resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
                 throw CocoaError(.fileReadUnsupportedScheme)
             }
-            let inHandle = try FileHandle(forReadingFrom: resolved)
-            defer { try? inHandle.close() }
-            let outFD = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            guard outFD >= 0 else { throw CocoaError(.fileWriteUnknown) }
-            let outHandle = FileHandle(fileDescriptor: outFD, closeOnDealloc: true)
-            defer { try? outHandle.close() }
-
-            var hasher = SHA256()
-            while true {
-                let done = try autoreleasepool {
-                    guard let chunk = try inHandle.read(upToCount: 1024 * 1024), !chunk.isEmpty else { return true }
-                    hasher.update(data: chunk)
-                    try outHandle.write(contentsOf: chunk)
-                    return false
-                }
-                if done { break }
-            }
-            try outHandle.close()
+            try fm.copyItem(at: resolved, to: url)
             let type = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             guard type.isRegularFile == true, type.isSymbolicLink != true else { throw CocoaError(.fileReadUnknown) }
-            self.sha256 = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            self.sha256 = try ProvenanceReader.sha256(of: url)
         } catch {
             FetchCleanupRegistry.shared.unregisterTempDirectory(directory)
             try? fm.removeItem(at: directory)

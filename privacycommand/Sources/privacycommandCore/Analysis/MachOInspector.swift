@@ -60,10 +60,12 @@ public enum MachOInspector {
 
         let magic = head.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
         func loadThinSlice(at sliceOffset: UInt64) -> (offset: UInt64, is64: Bool, headerData: Data)? {
-            guard sliceOffset + 28 <= fileSize else { return nil }
+            guard fileSize >= 28, sliceOffset <= fileSize - 28 else { return nil }
             let probe: Data
-            if sliceOffset + 32 <= UInt64(head.count) {
-                probe = head.subdata(in: Int(sliceOffset)..<Int(min(UInt64(head.count), sliceOffset + 64 * 1024)))
+            let headSize = UInt64(head.count)
+            if headSize >= 32, sliceOffset <= headSize - 32 {
+                let probeLen = min(headSize - sliceOffset, 64 * 1024)
+                probe = head.subdata(in: Int(sliceOffset)..<Int(sliceOffset + probeLen))
             } else {
                 guard let read = readRange(handle, offset: sliceOffset, count: Int(min(fileSize - sliceOffset, 64 * 1024))),
                       read.count >= 28 else { return nil }
@@ -155,52 +157,6 @@ public enum MachOInspector {
             hasEncryptedSegment: encrypted, isStripped: strippedAll,
             minOSVersion: minOS, sdkVersion: sdk, buildPlatform: platform,
             sliceCount: parsed)
-    }
-
-    /// Enumerate the (offset, is64) of every Mach-O slice -- one entry for a
-    /// thin file, every fat arch for a universal binary.
-    private static func enumerateSlices(in data: Data) -> [(Int, Bool)] {
-        let magic = data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
-        if magic == mh_magic || magic == mh_cigam     { return [(0, false)] }
-        if magic == mh_magic_64 || magic == mh_cigam_64 { return [(0, true)] }
-        let isFat = magic == fatMagic || magic == fatMagicSwapped
-            || magic == fat64Magic || magic == fat64MagicSwapped
-        guard isFat, data.count >= 8 else { return [] }
-        let swapped = magic == fatMagicSwapped || magic == fat64MagicSwapped
-        let is64 = magic == fat64Magic || magic == fat64MagicSwapped
-        var nfat = data.withUnsafeBytes {
-            $0.baseAddress!.advanced(by: 4).loadUnaligned(as: UInt32.self)
-        }
-        if swapped { nfat = nfat.byteSwapped }
-        guard nfat >= 1, nfat <= 32 else { return [] }   // sanity bound
-        let archSize = is64 ? 32 : 20
-        var out: [(Int, Bool)] = []
-        for i in 0..<Int(nfat) {
-            let archStart = 8 + i * archSize
-            guard data.count >= archStart + archSize else { break }
-            let offset: UInt64
-            if is64 {
-                var raw: UInt64 = 0
-                data.withUnsafeBytes {
-                    raw = $0.baseAddress!.advanced(by: archStart + 8).loadUnaligned(as: UInt64.self)
-                }
-                offset = swapped ? raw.byteSwapped : raw
-            } else {
-                var raw: UInt32 = 0
-                data.withUnsafeBytes {
-                    raw = $0.baseAddress!.advanced(by: archStart + 8).loadUnaligned(as: UInt32.self)
-                }
-                offset = UInt64(swapped ? raw.byteSwapped : raw)
-            }
-            guard offset <= UInt64(data.count - 4) else { continue }
-            let sliceMagic = data.withUnsafeBytes {
-                $0.baseAddress!.advanced(by: Int(offset)).loadUnaligned(as: UInt32.self)
-            }
-            let sliceIs64 = sliceMagic == mh_magic_64 || sliceMagic == mh_cigam_64
-            let isMachO = sliceMagic == mh_magic || sliceMagic == mh_cigam || sliceIs64
-            if isMachO { out.append((Int(offset), sliceIs64)) }
-        }
-        return out
     }
 
     /// Go's 64-bit string headers pair an unslid virtual address with a byte count.
@@ -651,9 +607,11 @@ public enum MachOInspector {
         guard found, nsyms > 0, strsize > 0 else { return [] }
 
         let nlistSize = is64 ? 16 : 12
+        guard sliceOffset < fileSize,
+              UInt64(symoff) < fileSize - sliceOffset,
+              UInt64(stroff) < fileSize - sliceOffset else { return [] }
         let symBase = sliceOffset + UInt64(symoff)
         let strBase = sliceOffset + UInt64(stroff)
-        guard symBase < fileSize, strBase < fileSize else { return [] }
 
         let maxSymBytes = min(UInt64(nsyms) * UInt64(nlistSize), fileSize - symBase, 32 * 1024 * 1024)
         let maxStrBytes = min(UInt64(strsize), fileSize - strBase, 64 * 1024 * 1024)

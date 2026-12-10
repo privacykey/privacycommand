@@ -112,6 +112,7 @@ public actor VMGuestSession {
     /// `.decompileFailed` / a disconnect.
     private var decompileCont: CheckedContinuation<DecompilationIndex, Error>?
     private var decompileClasses: [DecompiledClass] = []
+    private var decompileHostCapped = false
     private var decompileScope: DecompileScope?
     private var decompileBinaryPath: String?
 
@@ -195,6 +196,7 @@ public actor VMGuestSession {
                           handshakeTimeout: TimeInterval = 5) async throws -> DecompilationIndex {
         _ = try await connectAndHandshake(timeout: handshakeTimeout)
         decompileClasses = []
+        decompileHostCapped = false
         decompileScope = scope
         decompileBinaryPath = guestBundlePath
         return try await withTaskCancellationHandler {
@@ -411,13 +413,17 @@ public actor VMGuestSession {
 
         case .decompiledClass(let json):
             // Cap retained classes so a misbehaving peer cannot exhaust host memory.
-            guard decompileClasses.count < 20_000 else { return }
+            guard decompileClasses.count < 20_000 else {
+                decompileHostCapped = true
+                return
+            }
             if let data = json.data(using: .utf8),
                let cls = try? decoder.decode(DecompiledClass.self, from: data) {
                 decompileClasses.append(cls)
             }
 
         case .decompileComplete(let truncated, let functionCount):
+            let effectiveTruncated = truncated || decompileHostCapped
             let index = DecompilationIndex(
                 source: .ghidra,
                 binaryPath: decompileBinaryPath ?? "",
@@ -426,10 +432,11 @@ public actor VMGuestSession {
                     $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
                 },
                 functionCount: functionCount,
-                truncated: truncated,
-                note: truncated ? "Capped — some functions were not decompiled." : nil)
+                truncated: effectiveTruncated,
+                note: effectiveTruncated ? "Capped — some functions were not decompiled." : nil)
             decompileCont?.resume(returning: index)
             decompileCont = nil
+            decompileHostCapped = false
 
         case .decompileFailed(let message):
             failDecompileIfPending(SessionError.decompileFailed(message))

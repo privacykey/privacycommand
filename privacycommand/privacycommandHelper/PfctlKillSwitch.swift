@@ -66,6 +66,11 @@ final class PfctlKillSwitch {
             //    own reference on remove without disturbing other firewall rules.
             if enableToken == nil {
                 let enable = run(Self.pfctlPath, ["-E"])
+                guard enable.status == 0 else {
+                    _ = run(Self.pfctlPath, ["-a", Self.anchorName, "-F", "all"])
+                    try? rollbackPfConfHook()
+                    throw KillSwitchError.pfctlFailed("pfctl -E", enable.stderr)
+                }
                 enableToken = Self.parseEnableToken(enable.stderr + "\n" + enable.stdout)
             }
 
@@ -76,6 +81,12 @@ final class PfctlKillSwitch {
                                            "-t", Self.tableName, "-T", "add", "--"]
                           + cleaned)
             guard add.status == 0 else {
+                _ = run(Self.pfctlPath, ["-a", Self.anchorName, "-F", "all"])
+                if let token = enableToken {
+                    _ = run(Self.pfctlPath, ["-X", token])
+                    enableToken = nil
+                }
+                try? rollbackPfConfHook()
                 throw KillSwitchError.pfctlFailed("pfctl -T add", add.stderr)
             }
         }
@@ -153,18 +164,22 @@ final class PfctlKillSwitch {
             return .init(status: -1, stdout: "", stderr: "\(error)")
         }
 
-        let drainQueue = DispatchQueue(label: "privacycommand.pfctl.drain", attributes: .concurrent)
+        let outQueue = DispatchQueue(label: "privacycommand.pfctl.drain.stdout")
+        let errQueue = DispatchQueue(label: "privacycommand.pfctl.drain.stderr")
         let group = DispatchGroup()
+        let dataLock = NSLock()
         var outData = Data()
         var errData = Data()
         group.enter()
-        drainQueue.async {
-            outData = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+        outQueue.async {
+            let d = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+            dataLock.withLock { outData = d }
             group.leave()
         }
         group.enter()
-        drainQueue.async {
-            errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+        errQueue.async {
+            let d = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+            dataLock.withLock { errData = d }
             group.leave()
         }
 
@@ -176,10 +191,11 @@ final class PfctlKillSwitch {
             task.waitUntilExit()
         }
         _ = group.wait(timeout: .now() + 2)
+        let (finalOut, finalErr) = dataLock.withLock { (outData, errData) }
         return .init(
             status: task.terminationStatus,
-            stdout: String(decoding: outData, as: UTF8.self),
-            stderr: String(decoding: errData, as: UTF8.self)
+            stdout: String(decoding: finalOut, as: UTF8.self),
+            stderr: String(decoding: finalErr, as: UTF8.self)
         )
     }
 }

@@ -196,15 +196,18 @@ public enum CaskArtifactFetcher {
 
     public static func prepareDownload(token: String, expectedSHA256: String?,
                                        knownCacheURL: URL? = nil,
+                                       cancelFlag: HomebrewCaskInventory.CancelFlag? = nil,
                                        progress: ((Phase) -> Void)? = nil) throws -> PreparedDownload {
         guard let brew = HomebrewCaskInventory.brewExecutable() else { throw FetchError.brewNotFound }
         return try prepareDownload(brew: brew, token: token, expectedSHA256: expectedSHA256,
-                                   knownCacheURL: knownCacheURL, progress: progress)
+                                   knownCacheURL: knownCacheURL, cancelFlag: cancelFlag, progress: progress)
     }
 
     static func prepareDownload(brew: URL, token: String, expectedSHA256: String?,
                                 knownCacheURL: URL? = nil,
+                                cancelFlag: HomebrewCaskInventory.CancelFlag? = nil,
                                 progress: ((Phase) -> Void)? = nil) throws -> PreparedDownload {
+        if cancelFlag?.isCancelled == true { throw FetchError.fetchFailed("cancelled") }
         // 1. Resolve the cache path (no download) and decide if we can open it.
         let cacheURL: URL
         if let knownCacheURL {
@@ -223,6 +226,7 @@ public enum CaskArtifactFetcher {
         }
         let format = detectFormat(cacheExtension: cacheURL.pathExtension)
         guard format.isSupported else { throw FetchError.unsupportedFormat(format) }
+        if cancelFlag?.isCancelled == true { throw FetchError.fetchFailed("cancelled") }
 
         // Only a complete SHA-256 pin can authenticate the cached bytes without brew.
         // A failed copy, read or verification falls through to the usual single fetch.
@@ -243,7 +247,8 @@ public enum CaskArtifactFetcher {
                 brew, ["fetch", "--cask", token],
                 stallTimeout: 180,
                 maxWallTimeout: 3600,
-                pollInterval: 2
+                pollInterval: 2,
+                cancelFlag: cancelFlag
             ) {
                 let fm = FileManager.default
                 let pSize = (try? fm.attributesOfItem(atPath: partial.path))?[.size] as? Int64 ?? 0
@@ -253,6 +258,7 @@ public enum CaskArtifactFetcher {
         } catch {
             throw FetchError.fetchFailed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
         }
+        if cancelFlag?.isCancelled == true { throw FetchError.fetchFailed("cancelled") }
         guard FileManager.default.fileExists(atPath: cacheURL.path) else {
             throw FetchError.fetchFailed("brew fetch reported success but left nothing in the cache.")
         }

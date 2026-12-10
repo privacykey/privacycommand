@@ -110,14 +110,14 @@ public enum BundleSigningAuditor {
         }
         // Fat (universal) Mach-O. 0xCAFEBABE is shared with Java `.class` files,
         // whose bytes 4..7 hold classfile minor/major version (major >= 45).
-        // Real fat Mach-Os carry `nfat_arch` in 1...32.
+        // Real fat Mach-Os carry `nfat_arch` in 1...44.
         if magic == 0xCAFEBABE || magic == 0xBEBAFECA
             || magic == 0xCAFEBABF || magic == 0xBFBAFECA {
             guard n >= 8 else { return false }
             let rawCount = buf.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) }
             let swapped = magic == 0xBEBAFECA || magic == 0xBFBAFECA
             let nfat = swapped ? rawCount.byteSwapped : rawCount
-            return (1...32).contains(nfat)
+            return (1...44).contains(nfat)
         }
         return false
     }

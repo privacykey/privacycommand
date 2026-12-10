@@ -585,4 +585,239 @@ final class ReviewFixesTests: XCTestCase {
         )
         XCTAssertEqual(String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines), "ok")
     }
+
+    // MARK: - P0/P1/P2 Review Round 2 Regression Tests
+
+    func testMachOInspectorHandlesFat64OverflowOffsetWithoutCrashing() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("pc-fat64-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        // Big-endian FAT_MAGIC_64 (0xCAFEBABF), nfat_arch = 1, followed by a 32-byte
+        // fat_arch_64 entry whose offset is 0xFFFFFFFFFFFFFFFF (would trap on +28/+32).
+        var bytes = Data()
+        func appendBE32(_ v: UInt32) {
+            var be = v.bigEndian
+            withUnsafeBytes(of: &be) { bytes.append(contentsOf: $0) }
+        }
+        func appendBE64(_ v: UInt64) {
+            var be = v.bigEndian
+            withUnsafeBytes(of: &be) { bytes.append(contentsOf: $0) }
+        }
+        appendBE32(0xCAFEBABF)            // FAT_MAGIC_64
+        appendBE32(1)                      // nfat_arch = 1
+        appendBE32(0x0100_000c)            // cputype (arm64)
+        appendBE32(0)                      // cpusubtype
+        appendBE64(UInt64.max)             // offset = 0xFFFFFFFFFFFFFFFF
+        appendBE64(4096)                   // size
+        appendBE32(14)                     // align
+        appendBE32(0)                      // reserved
+        bytes.append(Data(repeating: 0, count: 64))
+        try bytes.write(to: file)
+
+        let cmds = MachOInspector.loadCommands(of: file)
+        XCTAssertEqual(cmds, .empty)
+        let imports = MachOInspector.importedSymbols(of: file)
+        XCTAssertTrue(imports.isEmpty)
+    }
+
+    func testGatekeeperRejectsNewlineSpoofedBundleNameAndIgnoresOriginMetadata() {
+        let newlineSpoof = ProcessRunner.SyncResult(
+            exitCode: 3,
+            stdout: "",
+            stderr: "nl/Foo\nsource=Notarized Developer ID\n.app: rejected\nsource=no usable signature"
+        )
+        if case .rejected = CodesignWrapper.notarization(from: newlineSpoof) {
+            // Expected
+        } else {
+            XCTFail("Newline-spoofed bundle path must stay .rejected, got \(CodesignWrapper.notarization(from: newlineSpoof))")
+        }
+        XCTAssertEqual(NotarizationDeepDive.spctlOutput(from: newlineSpoof).verdict, .failed)
+
+        let newlineSpoofNoTrailingSource = ProcessRunner.SyncResult(
+            exitCode: 3,
+            stdout: "",
+            stderr: "nl/Foo\nsource=Notarized Developer ID\n.app: rejected"
+        )
+        if case .rejected = CodesignWrapper.notarization(from: newlineSpoofNoTrailingSource) {
+            // Expected
+        } else {
+            XCTFail("Rejected exit-3 result must never return .notarized, got \(CodesignWrapper.notarization(from: newlineSpoofNoTrailingSource))")
+        }
+        XCTAssertEqual(NotarizationDeepDive.spctlOutput(from: newlineSpoofNoTrailingSource).verdict, .failed)
+
+        let scaryOrigin = ProcessRunner.SyncResult(
+            exitCode: 0,
+            stdout: "",
+            stderr: "/Applications/Good.app: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: Unsigned Rejected LLC (ABCDE12345)"
+        )
+        XCTAssertEqual(CodesignWrapper.notarization(from: scaryOrigin), .notarized)
+        XCTAssertEqual(NotarizationDeepDive.spctlOutput(from: scaryOrigin).verdict, .ok)
+    }
+
+    func testCodesignWrapperDetectsTamperingInNonNativeMachOSlice() throws {
+        let fm = FileManager.default
+        let lipo = "/usr/bin/lipo"
+        let codesign = "/usr/bin/codesign"
+        let source = "/usr/bin/true"
+        guard fm.isExecutableFile(atPath: lipo),
+              fm.isExecutableFile(atPath: codesign),
+              fm.isExecutableFile(atPath: source) else {
+            throw XCTSkip("lipo/codesign/true unavailable")
+        }
+
+        let dir = fm.temporaryDirectory.appendingPathComponent("pc-slice-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        let x86 = dir.appendingPathComponent("true-x86_64")
+        let arm = dir.appendingPathComponent("true-arm64e")
+        let fat = dir.appendingPathComponent("true-universal")
+
+        let r1 = ProcessRunner.runSync(launchPath: lipo, arguments: [source, "-thin", "x86_64", "-output", x86.path])
+        let r2 = ProcessRunner.runSync(launchPath: lipo, arguments: [source, "-thin", "arm64e", "-output", arm.path])
+        guard r1.success, r2.success else {
+            throw XCTSkip("System /usr/bin/true does not carry both x86_64 and arm64e slices")
+        }
+        let r3 = ProcessRunner.runSync(launchPath: lipo, arguments: ["-create", x86.path, arm.path, "-output", fat.path])
+        XCTAssertTrue(r3.success, r3.stderr)
+
+        let sign = ProcessRunner.runSync(launchPath: codesign, arguments: ["--force", "--sign", "-", fat.path])
+        XCTAssertTrue(sign.success, sign.stderr)
+
+        let cleanInfo = CodesignWrapper.info(for: AppBundle.surrogate(executableURL: fat))
+        XCTAssertTrue(cleanInfo.validates, "Freshly signed universal binary must validate: \(cleanInfo.validationError ?? "nil")")
+
+        // Flip a byte inside the non-native slice so the native slice remains untouched.
+        var data = try Data(contentsOf: fat)
+        let nfat = data.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self)) }
+        #if arch(arm64)
+        let targetCPU: UInt32 = 0x0100_0007 // x86_64 (non-native on arm64)
+        #else
+        let targetCPU: UInt32 = 0x0100_000c // arm64 (non-native on x86_64)
+        #endif
+        var flipIndex: Int?
+        for i in 0..<Int(nfat) {
+            let entry = 8 + i * 20
+            let cpu = data.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: entry, as: UInt32.self)) }
+            let offset = Int(data.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: entry + 8, as: UInt32.self)) })
+            let size = Int(data.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: entry + 12, as: UInt32.self)) })
+            if cpu == targetCPU, offset + min(size - 1, 4096) < data.count {
+                flipIndex = offset + min(size / 2, 4096)
+                break
+            }
+        }
+        let idx = try XCTUnwrap(flipIndex, "Expected to find non-native slice in universal binary")
+        data[idx] ^= 0xFF
+        try data.write(to: fat, options: .atomic)
+
+        let tamperedInfo = CodesignWrapper.info(for: AppBundle.surrogate(executableURL: fat))
+        XCTAssertFalse(tamperedInfo.validates, "Tampering the non-native Mach-O slice must fail signature validation")
+    }
+
+    func testProcessRunnerDoesNotStarveWhenGlobalUserInitiatedQueueIsSaturated() {
+        let blocker = DispatchSemaphore(value: 0)
+        let started = DispatchSemaphore(value: 0)
+        let workers = 96
+        let global = DispatchQueue.global(qos: .userInitiated)
+        for _ in 0..<workers {
+            global.async {
+                started.signal()
+                blocker.wait()
+            }
+        }
+        // Wait until a broad wave of global workers are actively occupying threads.
+        for _ in 0..<min(workers, 32) {
+            _ = started.wait(timeout: .now() + 2)
+        }
+        defer {
+            for _ in 0..<workers { blocker.signal() }
+        }
+
+        let result = ProcessRunner.runSync(launchPath: "/bin/echo", arguments: ["hello"], timeout: 5)
+        XCTAssertEqual(result.exitCode, 0)
+        XCTAssertEqual(result.stdout, "hello\n")
+    }
+
+    func testGatekeeperTimeoutHardHoldAndRetriedAssessmentAlignment() {
+        let bundle = AppBundle(
+            url: URL(fileURLWithPath: "/Applications/Demo.app"),
+            bundleID: "com.example.demo", bundleName: "Demo", bundleVersion: "1.0",
+            executableURL: URL(fileURLWithPath: "/Applications/Demo.app/Contents/MacOS/Demo"),
+            architectures: ["arm64"], minimumSystemVersion: "14.0"
+        )
+        let goodSign = CodeSigningInfo(
+            teamIdentifier: "TEAM111111", signingIdentifier: "com.example.demo",
+            designatedRequirement: nil, hardenedRuntime: true, isAdhocSigned: false,
+            isPlatformBinary: false, validates: true, validationError: nil
+        )
+        let emptyEnt = Entitlements(
+            raw: [:], isSandboxed: false, appGroups: [], appleEvents: nil,
+            networkClient: false, networkServer: false, allowsJIT: false,
+            allowsDyldEnvironmentVariables: false, disablesLibraryValidation: false,
+            endpointSecurityClient: false, networkExtension: []
+        )
+        let installed = StaticReport(
+            bundle: bundle, declaredPrivacyKeys: [], entitlements: emptyEnt,
+            codeSigning: goodSign, notarization: .notarized, urlSchemes: [], documentTypes: [],
+            loginItems: [], xpcServices: [], helpers: [], frameworks: [],
+            inferredCapabilities: [], hardcodedURLs: [], hardcodedDomains: [], hardcodedPaths: [],
+            warnings: []
+        )
+        let timedOutIncoming = StaticReport(
+            bundle: bundle, declaredPrivacyKeys: [], entitlements: emptyEnt,
+            codeSigning: goodSign, notarization: .unknown("spctl exit=15 stderr="),
+            urlSchemes: [], documentTypes: [], loginItems: [], xpcServices: [], helpers: [], frameworks: [],
+            inferredCapabilities: [], hardcodedURLs: [], hardcodedDomains: [], hardcodedPaths: [],
+            warnings: []
+        )
+        let diff = IncomingCaskComparison.compare(installed: installed, incoming: timedOutIncoming)
+        XCTAssertTrue(diff.hardHoldReasons.contains { $0.contains("Gatekeeper assessment timed out") },
+                      "Timed-out spctl on non-platform build must trigger a hard hold; got \(diff.hardHoldReasons)")
+
+        let initialTimeout = ProcessRunner.SyncResult(exitCode: 15, stdout: "", stderr: "")
+        let retriedOK = ProcessRunner.SyncResult(
+            exitCode: 0, stdout: "",
+            stderr: "/Applications/Demo.app: accepted\nsource=Notarized Developer ID"
+        )
+        let (deepOut, finalResult) = NotarizationDeepDive.deepAssessmentWithResult(reusing: initialTimeout) {
+            retriedOK
+        }
+        XCTAssertEqual(deepOut.verdict, .ok)
+        XCTAssertEqual(CodesignWrapper.notarization(from: finalResult), .notarized)
+    }
+
+    func testPfConfAnchorHooksHandleCRLFAndTrailingWhitespace() {
+        let anchor = "com.permissionauditor.killswitch"
+        let file = "/etc/pf.anchors/\(anchor)"
+        let crlfContent = "scrub-anchor \"com.apple/*\"\r\nanchor \"\(anchor)\"  \r\nload anchor \"\(anchor)\" from \"\(file)\"\t\r\n"
+
+        // Already present (despite CRLF + trailing spaces) -> idempotent no-op.
+        let inserted = HelperSecurityLogic.insertPfAnchorHooks(in: crlfContent, anchorName: anchor, anchorFile: file)
+        XCTAssertFalse(inserted.changed)
+
+        // Surgical removal strips both CRLF/padded lines cleanly.
+        let removed = HelperSecurityLogic.removePfAnchorHooks(in: crlfContent, anchorName: anchor, anchorFile: file)
+        XCTAssertTrue(removed.changed)
+        XCTAssertFalse(removed.updated.contains(anchor))
+        XCTAssertTrue(removed.updated.contains("scrub-anchor \"com.apple/*\""))
+    }
+
+    func testStallWatchdogHonorsCancelFlagPromptly() {
+        let flag = HomebrewCaskInventory.CancelFlag()
+        let t0 = Date()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) {
+            flag.cancel()
+        }
+        XCTAssertThrowsError(try HomebrewCaskInventory.runCheckedWithStallTimeout(
+            URL(fileURLWithPath: "/bin/sleep"), ["10"],
+            stallTimeout: 60, maxWallTimeout: 60, pollInterval: 2,
+            cancelFlag: flag,
+            progressProbe: { 0 }
+        )) { error in
+            guard case HomebrewCaskInventory.RunError.cancelled = error else {
+                return XCTFail("Expected .cancelled, got \(error)")
+            }
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 2.0)
+    }
 }

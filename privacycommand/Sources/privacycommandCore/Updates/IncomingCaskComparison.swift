@@ -17,8 +17,10 @@ public enum IncomingCaskComparison {
         public let installedHostnameEvidence: HostnameEvidence?
         public let incomingHostnameEvidence: HostnameEvidence?
         /// Mandatory security holds independent of numeric risk score
-        /// (e.g. invalid/unsigned build, Gatekeeper rejection, Team ID change,
-        /// inner signature failure, or hard-coded credentials).
+        /// (invalid code signature, unsigned build, Gatekeeper rejection or
+        /// assessment failure/timeout, Team ID change, or inner signature
+        /// validation failure). Hard-coded credentials contribute to the
+        /// numeric risk score rather than triggering an unconditional hold.
         public let hardHoldReasons: [String]
 
         public init(incomingSummary: NoteworthySummary, diff: ReportDiff,
@@ -63,6 +65,12 @@ public enum IncomingCaskComparison {
             reasons.append("incoming build is unsigned")
         case .rejected:
             reasons.append("incoming build was rejected by Gatekeeper")
+        case .unknown(let detail) where !cs.isPlatformBinary && detail.contains("spctl exit="):
+            let exitTag = detail
+                .split(whereSeparator: \.isWhitespace)
+                .prefix(2)
+                .joined(separator: " ")
+            reasons.append("Gatekeeper assessment timed out or failed (\(exitTag))")
         default:
             break
         }

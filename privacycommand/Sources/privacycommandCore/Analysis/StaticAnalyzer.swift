@@ -246,8 +246,7 @@ public struct StaticAnalyzer {
         group.wait()
 
         let signing = lanes.signing ?? CodesignWrapper.info(for: bundle)
-        let assessment = lanes.assessment ?? CodesignWrapper.assessGatekeeper(bundleURL: bundle.url)
-        let notarization = CodesignWrapper.notarization(from: assessment)
+        let initialAssessment = lanes.assessment ?? CodesignWrapper.assessGatekeeper(bundleURL: bundle.url)
         let framework = lanes.framework ?? (frameworks: [], loginItems: [], xpcServices: [], helpers: [])
         let scan = lanes.scan ?? BinaryStringScanner.Result()
         let mainDigest = lanes.mainDigest
@@ -259,8 +258,9 @@ public struct StaticAnalyzer {
         let rpathAudit = lanes.rpathAudit ?? .empty
         let embeddedAssets = lanes.embeddedAssets ?? .empty
         let privacyManifest = lanes.privacyManifest
-        let notarizationDeep = NotarizationDeepDive.analyse(
-            bundle: bundle, assessment: assessment, scannedDigest: mainDigest, stapler: lanes.stapler)
+        let (notarizationDeep, finalAssessment) = NotarizationDeepDive.analyseWithAssessment(
+            bundle: bundle, assessment: initialAssessment, scannedDigest: mainDigest, stapler: lanes.stapler)
+        let notarization = CodesignWrapper.notarization(from: finalAssessment)
         let flagFindings = lanes.flagFindings
         let embeddedScan = lanes.embeddedScan ?? BinaryStringScanner.Result()
         let resourceScan = lanes.resourceScan ?? EmbeddedResourceScanner.Result()

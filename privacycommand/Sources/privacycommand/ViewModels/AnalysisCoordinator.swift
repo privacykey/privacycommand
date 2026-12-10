@@ -641,17 +641,19 @@ final class AnalysisCoordinator: ObservableObject {
             // its events through `monitor.ingest(file:)` so they get
             // classified and surfaced to the UI.
             if helperReady, let installer = helperInstaller {
+                let fileStream = installer.makeFileEventStream()
                 do {
                     try await installer.startFileMonitor(forPID: pid)
                     helperEventTask = Task { [weak self] in
                         guard let self else { return }
-                        for await fileEvent in installer.fileEventStream {
+                        for await fileEvent in fileStream {
                             // Skip events that arrive after we've stopped.
                             if Task.isCancelled { break }
                             await self.monitor?.ingest(file: fileEvent)
                         }
                     }
                 } catch {
+                    installer.finishFileEventStream()
                     // Helper failure is non-fatal — the run continues without
                     // file monitoring. Surface the error so the user knows.
                     self.lastError = "File monitoring unavailable: \(error.localizedDescription)"

@@ -289,18 +289,22 @@ enum PreviewCommand {
         // filter), start downloading the first incoming archive immediately so
         // network I/O overlaps with the installed-app scans.
         typealias PreparedResult = Swift.Result<CaskArtifactFetcher.PreparedDownload, Error>
-        var prestartedFirst: (token: String, task: Task<PreparedResult?, Never>)?
+        var prestartedFirst: (token: String, task: Task<PreparedResult?, Never>, cancel: HomebrewCaskInventory.CancelFlag)?
         if fetch && minTier == nil && !onlyNoteworthy,
            let first = targets.first, let firstToken = token(of: first) {
             let expectedSHA = first.declaredSHA256
             let cachedPath = batchedCachePaths[firstToken]
+            let cancelFlag = HomebrewCaskInventory.CancelFlag()
             let task = Task.detached { () -> PreparedResult? in
                 PreparedResult {
                     try CaskArtifactFetcher.prepareDownload(
-                        token: firstToken, expectedSHA256: expectedSHA, knownCacheURL: cachedPath)
+                        token: firstToken,
+                        expectedSHA256: expectedSHA,
+                        knownCacheURL: cachedPath,
+                        cancelFlag: cancelFlag)
                 }
             }
-            prestartedFirst = (firstToken, task)
+            prestartedFirst = (firstToken, task, cancelFlag)
         }
 
         // 2. Analyze the installed builds (parallel — I/O-bound on codesign/spctl).
@@ -510,7 +514,7 @@ enum PreviewCommand {
         shouldShow: (Result) -> Bool,
         board: StatusBoard,
         knownCachePaths: [String: URL] = [:],
-        prestartedFirst: (token: String, task: Task<Swift.Result<CaskArtifactFetcher.PreparedDownload, Error>?, Never>)? = nil
+        prestartedFirst: (token: String, task: Task<Swift.Result<CaskArtifactFetcher.PreparedDownload, Error>?, Never>, cancel: HomebrewCaskInventory.CancelFlag)? = nil
     ) {
         struct Job: Sendable {
             let index: Int
@@ -543,6 +547,7 @@ enum PreviewCommand {
         }
         guard !jobs.isEmpty else {
             if let prestartedFirst {
+                prestartedFirst.cancel.cancel()
                 let done = DispatchSemaphore(value: 0)
                 Task { _ = await prestartedFirst.task.value; done.signal() }
                 done.wait()
@@ -564,8 +569,10 @@ enum PreviewCommand {
         let reusedFirst: Task<Swift.Result<CaskArtifactFetcher.PreparedDownload, Error>?, Never>?
         if let pre = prestartedFirst, let first = jobsCopy.first, first.token == pre.token, first.hasInstalled {
             reusedFirst = pre.task
+            if !board.enabled { board.log("  fetching \(first.token)…") }
         } else {
             reusedFirst = nil
+            prestartedFirst?.cancel.cancel()
         }
         let unusedPrestart = reusedFirst == nil ? prestartedFirst?.task : nil
         Task {
