@@ -44,4 +44,24 @@ final class DownloadLookaheadTests: XCTestCase {
             return value
         }, consume: { _, _ in XCTFail("unexpected inspection") })
     }
+
+    func testReusesFirstPendingTaskWithoutCallingPrepareForIndexZero() async {
+        final class Counter: @unchecked Sendable {
+            let lock = NSLock()
+            var prepared: [Int] = []
+            func record(_ i: Int) { lock.withLock { prepared.append(i) } }
+        }
+        let counter = Counter()
+        let prestarted = Task.detached { "prestarted-0" }
+        var consumed: [(Int, String)] = []
+        await DownloadLookahead.run([0, 1, 2], firstPending: prestarted, prepare: { index in
+            counter.record(index)
+            return "prepared-\(index)"
+        }, consume: { index, value in
+            consumed.append((index, value))
+        })
+        XCTAssertEqual(counter.prepared, [1, 2], "index 0 must reuse firstPending instead of re-preparing")
+        XCTAssertEqual(consumed.map(\.0), [0, 1, 2])
+        XCTAssertEqual(consumed.map(\.1), ["prestarted-0", "prepared-1", "prepared-2"])
+    }
 }
