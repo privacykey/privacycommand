@@ -69,7 +69,7 @@ public actor ProcessTracker {
 
     private func poll() async {
         guard !stopped else { return }
-        let allPIDs = libProcAllPIDs()
+        guard let allPIDs = libProcAllPIDs() else { return }
         var alive = Set<Int32>()
         var byPID: [Int32: (ppid: Int32, path: String)] = [:]
         for pid in allPIDs {
@@ -135,16 +135,28 @@ public actor ProcessTracker {
 
     // MARK: - libproc shims
 
-    private func libProcAllPIDs() -> [Int32] {
-        // `proc_listallpids(NULL, 0)` returns the total byte size needed.
-        let needed = proc_listallpids(nil, 0)
-        guard needed > 0 else { return [] }
-        let count = Int(needed) / MemoryLayout<pid_t>.stride + 32  // small slack
-        var buf = [pid_t](repeating: 0, count: count)
-        let bytesWritten = proc_listallpids(&buf, Int32(MemoryLayout<pid_t>.stride * buf.count))
-        guard bytesWritten > 0 else { return [] }
-        let actual = Int(bytesWritten) / MemoryLayout<pid_t>.stride
-        return Array(buf.prefix(actual)).filter { $0 > 0 }
+    private func libProcAllPIDs() -> [Int32]? {
+        Self.allRunningPIDs()
+    }
+
+    /// Snapshot every running PID via `proc_listallpids`, retrying with a larger
+    /// buffer if the returned count hits capacity so live processes are never
+    /// truncated and falsely reported as exited.
+    static func allRunningPIDs() -> [Int32]? {
+        let initialCount = proc_listallpids(nil, 0)
+        guard initialCount > 0 else { return nil }
+        var capacity = max(Int(initialCount) + 128, 256)
+        for _ in 0..<4 {
+            var buf = [pid_t](repeating: 0, count: capacity)
+            let byteSize = Int32(clamping: capacity * MemoryLayout<pid_t>.stride)
+            let count = Int(proc_listallpids(&buf, byteSize))
+            guard count > 0 else { return nil }
+            if count < capacity {
+                return Array(buf.prefix(count)).filter { $0 > 0 }
+            }
+            capacity *= 2
+        }
+        return nil
     }
 
     private func libProcInfo(pid: Int32) -> (ppid: Int32, path: String)? {

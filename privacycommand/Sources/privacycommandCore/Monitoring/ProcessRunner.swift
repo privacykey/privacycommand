@@ -30,7 +30,9 @@ public enum ProcessRunner {
 
         let output = PipeReader(outPipe)
         let errors = PipeReader(errPipe)
+        var timedOut = false
         if exited.wait(timeout: .now() + timeout) == .timedOut, process.isRunning {
+            timedOut = true
             process.terminate()
             if exited.wait(timeout: .now() + .milliseconds(200)) == .timedOut, process.isRunning {
                 kill(process.processIdentifier, SIGKILL)
@@ -38,27 +40,40 @@ public enum ProcessRunner {
             process.waitUntilExit()
         }
 
+        // Bound pipe draining so a detached grandchild holding stdout/stderr open
+        // cannot hang runSync past its timeout.
+        let drainTimeout: TimeInterval = timedOut ? 0.25 : 2.0
         return SyncResult(
             exitCode: process.terminationStatus,
-            stdout: output.string(),
-            stderr: errors.string()
+            stdout: output.string(timeout: drainTimeout),
+            stderr: errors.string(timeout: drainTimeout)
         )
     }
 
     // Drain each pipe while the child runs. A full stderr must not block a
     // child while the caller is waiting for stdout or process termination.
-    private final class PipeReader {
-        private let queue = DispatchQueue(label: "privacycommand.process-output")
+    private final class PipeReader: @unchecked Sendable {
+        private let handle: FileHandle
+        private let done = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
         private var data = Data()
 
         init(_ pipe: Pipe) {
-            queue.async {
-                self.data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
+            self.handle = pipe.fileHandleForReading
+            DispatchQueue.global(qos: .userInitiated).async {
+                let bytes = (try? self.handle.readToEnd()) ?? Data()
+                self.lock.withLock { self.data = bytes }
+                self.done.signal()
             }
         }
 
-        func string() -> String {
-            queue.sync { String(data: data, encoding: .utf8) ?? "" }
+        func string(timeout: TimeInterval) -> String {
+            if done.wait(timeout: .now() + timeout) == .timedOut {
+                try? handle.close()
+                _ = done.wait(timeout: .now() + .milliseconds(100))
+            }
+            let bytes = lock.withLock { data }
+            return String(decoding: bytes, as: UTF8.self)
         }
     }
 
@@ -74,7 +89,7 @@ public enum ProcessRunner {
         process.arguments = arguments
         let outPipe = Pipe()
         process.standardOutput = outPipe
-        process.standardError = Pipe()    // discard
+        process.standardError = FileHandle.nullDevice
 
         let stream = AsyncStream<String>(bufferingPolicy: .bufferingNewest(4096)) { continuation in
             let handle = outPipe.fileHandleForReading
@@ -83,6 +98,7 @@ public enum ProcessRunner {
             handle.readabilityHandler = { fh in
                 let data = fh.availableData
                 if data.isEmpty {
+                    fh.readabilityHandler = nil
                     continuation.finish()
                     return
                 }
@@ -95,6 +111,7 @@ public enum ProcessRunner {
             do {
                 try process.run()
             } catch {
+                handle.readabilityHandler = nil
                 continuation.finish()
                 return
             }
@@ -116,7 +133,7 @@ public enum ProcessRunner {
 }
 
 /// Helper that buffers raw `Data` chunks into newline-delimited strings.
-final class LineBuffer {
+final class LineBuffer: @unchecked Sendable {
     private var pending = Data()
     private let queue = DispatchQueue(label: "privacycommand.LineBuffer")
 
@@ -125,12 +142,13 @@ final class LineBuffer {
         queue.sync {
             pending.append(data)
             var out: [String] = []
-            while let nl = pending.firstIndex(of: 0x0A) {
-                let lineData = pending.prefix(upTo: nl)
-                pending.removeSubrange(...nl)
-                if let s = String(data: lineData, encoding: .utf8) {
-                    out.append(s)
-                }
+            var cursor = pending.startIndex
+            while let nl = pending[cursor...].firstIndex(of: 0x0A) {
+                out.append(String(decoding: pending[cursor..<nl], as: UTF8.self))
+                cursor = pending.index(after: nl)
+            }
+            if cursor > pending.startIndex {
+                pending.removeSubrange(pending.startIndex..<cursor)
             }
             return out
         }

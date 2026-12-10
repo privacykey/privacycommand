@@ -208,14 +208,27 @@ final class HelperInstaller: ObservableObject {
         }
     }
 
-    /// Tells the helper to stop streaming. Best-effort — never throws.
+    /// Tells the helper to stop streaming. Best-effort — never throws and never hangs
+    /// if the XPC connection drops mid-teardown.
     func stopFileMonitor() async {
-        guard let conn = connection,
-              let proxy = conn.remoteObjectProxyWithErrorHandler({ _ in }) as? HelperToolProtocol else {
-            return
-        }
+        guard let conn = connection else { return }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            proxy.stopFileMonitor { cont.resume() }
+            let lock = NSLock()
+            var resumed = false
+            func finish() {
+                let shouldResume = lock.withLock { () -> Bool in
+                    if resumed { return false }
+                    resumed = true
+                    return true
+                }
+                if shouldResume { cont.resume() }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { finish() }
+            guard let proxy = conn.remoteObjectProxyWithErrorHandler({ _ in finish() }) as? HelperToolProtocol else {
+                finish()
+                return
+            }
+            proxy.stopFileMonitor { finish() }
         }
     }
 
@@ -324,25 +337,31 @@ final class HelperInstaller: ObservableObject {
 
     // MARK: - Bridge: receive events from helper, forward into a stream
 
-    /// AsyncStream of `FileEvent`s pushed by the helper. Subscribe from the
-    /// dynamic monitor when a run is active.
-    var fileEventStream: AsyncStream<FileEvent> { receiver.stream }
+    /// Fresh AsyncStream of `FileEvent`s pushed by the helper for the current run.
+    /// Creating a stream per run ensures cancelling a previous run's consumer never
+    /// terminates future runs' file-event delivery.
+    var fileEventStream: AsyncStream<FileEvent> { receiver.makeStream() }
 }
 
 /// XPC-exported object that the helper calls back on.
 final class HelperEventReceiver: NSObject, HelperToolEventReceiver {
-    let stream: AsyncStream<FileEvent>
-    private let continuation: AsyncStream<FileEvent>.Continuation
+    private let lock = NSLock()
+    private var continuation: AsyncStream<FileEvent>.Continuation?
 
     override init() {
-        // Bounded buffer so events between runs (when nobody's iterating)
-        // don't accumulate. Drops oldest under sustained pressure.
-        // makeStream() avoids the IUO trick — see LiveProbeMonitor.init.
-        let (stream, continuation) = AsyncStream<FileEvent>.makeStream(
-            bufferingPolicy: .bufferingNewest(2048))
-        self.stream = stream
-        self.continuation = continuation
         super.init()
+    }
+
+    func makeStream() -> AsyncStream<FileEvent> {
+        let (stream, cont) = AsyncStream<FileEvent>.makeStream(
+            bufferingPolicy: .bufferingNewest(2048))
+        let previous = lock.withLock { () -> AsyncStream<FileEvent>.Continuation? in
+            let old = continuation
+            continuation = cont
+            return old
+        }
+        previous?.finish()
+        return stream
     }
 
     func helperDidEmitFileEvent(_ data: Data) {
@@ -350,7 +369,8 @@ final class HelperEventReceiver: NSObject, HelperToolEventReceiver {
         decoder.dateDecodingStrategy = .iso8601
         // The helper's wire format mirrors FileEvent's Codable shape.
         if let event = try? decoder.decode(FileEvent.self, from: data) {
-            continuation.yield(event)
+            let cont = lock.withLock { continuation }
+            cont?.yield(event)
         }
     }
 
