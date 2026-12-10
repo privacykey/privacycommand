@@ -43,6 +43,12 @@ public enum SDKFingerprintDatabase {
         + feedback
         + extendedCoverage
 
+    /// All distinct symbol patterns declared across the SDK catalog so
+    /// `BinaryStringScanner` can match statically linked SDKs in one pass.
+    public static let allSymbolPatterns: [String] = Array(
+        Set(all.flatMap(\.symbolPatterns).filter { !$0.isEmpty })
+    ).sorted()
+
     // MARK: - Extended coverage (audit Wave 8) ---------------------------
     //
     // Additional widely-used SDKs the database was missing. Matching is anchored

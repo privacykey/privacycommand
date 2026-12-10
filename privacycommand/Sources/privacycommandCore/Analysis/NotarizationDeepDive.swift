@@ -22,20 +22,21 @@ public enum NotarizationDeepDive {
     }
 
     static func analyse(bundle: AppBundle, assessment: ProcessRunner.SyncResult?,
-                        scannedDigest: (ExecutableIdentity, String)?) -> NotarizationDeepDiveReport {
-        let stapler = staplerValidate(bundleURL: bundle.url)
+                        scannedDigest: (ExecutableIdentity, String)?,
+                        stapler: NotarizationDeepDiveReport.ToolOutput? = nil) -> NotarizationDeepDiveReport {
+        let staplerResult = stapler ?? staplerValidate(bundleURL: bundle.url)
         let spctl = deepAssessment(reusing: assessment) {
             CodesignWrapper.assessGatekeeper(bundleURL: bundle.url)
         }
         let sha = executableSHA256(at: bundle.executableURL, scannedDigest: scannedDigest)
         return NotarizationDeepDiveReport(
-            staplerOutput: stapler,
+            staplerOutput: staplerResult,
             spctlOutput: spctl,
             executableSHA256: sha,
             executableURL: bundle.executableURL)
     }
 
-    private static func staplerValidate(bundleURL: URL) -> NotarizationDeepDiveReport.ToolOutput {
+    static func staplerValidate(bundleURL: URL) -> NotarizationDeepDiveReport.ToolOutput {
         let path = "/usr/bin/xcrun"
         guard FileManager.default.isExecutableFile(atPath: path) else {
             return .init(rawText: "(xcrun unavailable)", verdict: .unknown)
@@ -74,11 +75,25 @@ public enum NotarizationDeepDive {
     }
 
     static func spctlOutput(from result: ProcessRunner.SyncResult) -> NotarizationDeepDiveReport.ToolOutput {
-        let combined = (result.stdout + "\n" + result.stderr).lowercased()
+        let lines = (result.stdout + "\n" + result.stderr)
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        // Inspect status text after any `<path>: ` prefix so a bundle path
+        // containing "accepted" or "rejected" cannot spoof the verdict.
+        let statuses = lines.map { line -> String in
+            if let colon = line.range(of: ": ", options: .backwards) {
+                return String(line[colon.upperBound...])
+            }
+            return line
+        }
         let verdict: NotarizationDeepDiveReport.Verdict
-        if combined.contains("accepted") { verdict = .ok }
-        else if combined.contains("rejected") || combined.contains("unsigned") { verdict = .failed }
-        else { verdict = .unknown }
+        if statuses.contains(where: { $0.hasPrefix("rejected") || $0.contains("rejected") || $0.contains("unsigned") || $0.contains("not signed") }) {
+            verdict = .failed
+        } else if statuses.contains(where: { $0.hasPrefix("accepted") || $0 == "accepted" }) {
+            verdict = .ok
+        } else {
+            verdict = .unknown
+        }
         let raw = (result.stdout + "\n" + result.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
         return .init(rawText: raw.isEmpty ? "(no output)" : raw, verdict: verdict)
     }

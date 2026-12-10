@@ -56,12 +56,25 @@ public enum RPathAuditor {
 
     private static func isUserWritable(at url: URL) -> Bool {
         let path = url.path
-        // FileManager.isWritableFile checks current process's effective UID;
-        // for our purposes, "writable by the current user" is what we want
-        // to flag — that's exactly the threat model.
-        return FileManager.default.isWritableFile(atPath: path)
-            && !path.hasPrefix("/System/")
-            && !path.hasPrefix("/usr/lib/")
+        guard !path.hasPrefix("/System/"), !path.hasPrefix("/usr/lib/") else { return false }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: path) {
+            return fm.isWritableFile(atPath: path)
+        }
+        // A non-existent rpath directory whose nearest existing ancestor is
+        // user-writable can still be created by an attacker to hijack loading.
+        var ancestor = url.deletingLastPathComponent()
+        while ancestor.path != "/" {
+            if fm.fileExists(atPath: ancestor.path) {
+                guard !ancestor.path.hasPrefix("/System/"),
+                      !ancestor.path.hasPrefix("/usr/lib/") else { return false }
+                return fm.isWritableFile(atPath: ancestor.path)
+            }
+            let next = ancestor.deletingLastPathComponent()
+            if next.path == ancestor.path { break }
+            ancestor = next
+        }
+        return false
     }
 
     static func classify(raw: String, resolved: URL?, writable: Bool, bundleRoot: URL?) -> RPathAudit.Entry.Kind {
@@ -73,7 +86,13 @@ public enum RPathAuditor {
            resolved.path == bundleRoot.path || resolved.path.hasPrefix(bundleRoot.path + "/") {
             return .relative
         }
-        if raw.hasPrefix("@executable_path/") || raw.hasPrefix("@loader_path/") { return .relative }
+        // Only treat @executable_path/@loader_path as safe `.relative` when we
+        // have no bundleRoot to prove escape (e.g. a standalone binary). When a
+        // bundleRoot is known and `resolved` escaped it (e.g. `@executable_path/../../..`),
+        // fall through so writable external locations are flagged as hijackable.
+        if bundleRoot == nil, (raw.hasPrefix("@executable_path/") || raw.hasPrefix("@loader_path/")) {
+            return .relative
+        }
         if raw.hasPrefix("/usr/lib") || raw.hasPrefix("/System/") { return .system }
         // A genuinely user-writable EXTERNAL path is a real dylib-hijack vector —
         // including writable package-manager prefixes (Homebrew on Apple Silicon

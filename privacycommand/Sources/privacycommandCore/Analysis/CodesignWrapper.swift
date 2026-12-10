@@ -45,7 +45,17 @@ public enum CodesignWrapper {
         // 0x00000002 kSecCodeSignatureAdhoc
         let hardened = (flags & 0x00010000) != 0
         let adhoc    = (flags & 0x00000002) != 0
-        let platform = (dict[kSecCodeInfoPlatformIdentifier as String] != nil)
+        // Require Apple anchor validation before treating a binary as an Apple
+        // platform binary — kSecCodeInfoPlatformIdentifier mirrors the
+        // CodeDirectory platform byte, which must not be trusted unverified.
+        let hasPlatformByte = (dict[kSecCodeInfoPlatformIdentifier as String] != nil)
+        let platform: Bool = {
+            guard hasPlatformByte else { return false }
+            var appleReq: SecRequirement?
+            guard SecRequirementCreateWithString("anchor apple" as CFString, [], &appleReq) == errSecSuccess,
+                  let appleReq else { return false }
+            return SecStaticCodeCheckValidity(code, [], appleReq) == errSecSuccess
+        }()
 
         var requirement: SecRequirement?
         var requirementText: String?
@@ -136,20 +146,36 @@ public enum CodesignWrapper {
     }
 
     static func notarization(from result: ProcessRunner.SyncResult) -> NotarizationStatus {
-        let combined = (result.stdout + "\n" + result.stderr).lowercased()
-        if combined.contains("source=notarized developer id") {
+        let lines = (result.stdout + "\n" + result.stderr)
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        // Parse line-anchored `source=` directives so an attacker-controlled bundle
+        // or volume path containing "source=notarized developer id" cannot spoof
+        // the Gatekeeper verdict.
+        let sources = lines.compactMap { line -> String? in
+            guard line.hasPrefix("source=") else { return nil }
+            return String(line.dropFirst("source=".count))
+        }
+        if sources.contains(where: { $0.hasPrefix("notarized developer id") }) {
             return .notarized
         }
-        if combined.contains("source=developer id") {
+        if sources.contains(where: { $0.hasPrefix("developer id") }) {
             return .developerIDOnly
         }
-        if combined.contains("source=apple system") || combined.contains("source=apple") {
+        if sources.contains(where: { $0 == "apple system" || $0 == "apple" || $0.hasPrefix("apple ") }) {
             return .notarized
         }
-        if combined.contains("rejected") {
+        // Status lines have the form `<path>: rejected ...` or bare `rejected` / `unsigned`.
+        let statuses = lines.map { line -> String in
+            if let colon = line.range(of: ": ", options: .backwards) {
+                return String(line[colon.upperBound...])
+            }
+            return line
+        }
+        if statuses.contains(where: { $0.hasPrefix("rejected") || $0.contains("rejected") }) {
             return .rejected(result.stderr.isEmpty ? result.stdout : result.stderr)
         }
-        if combined.contains("unsigned") || combined.contains("not signed") {
+        if statuses.contains(where: { $0.contains("unsigned") || $0.contains("not signed") }) {
             return .unsigned
         }
         if !result.success {
