@@ -2,6 +2,8 @@
 
 ## 0.3.0
 
+- Static audits run independent signing, Gatekeeper, stapler, resource, secrets, and binary-string passes concurrently with bounded Mach-O header reads and per-file autorelease pools, cutting single-app audit time by 2–12× while keeping JSON output deterministic.
+- Hardened the privileged helper's XPC code-signing check, `pfctl` kill-switch address validation and `/etc/pf.conf` rollback, VM wire framing, Gatekeeper/bundle-signing verification, risk scoring, and `--max-risk` hard holds. Added `SIGINT`/`SIGTERM` cleanup for mounted DMGs, batched `brew --cache` lookups, and a stall-based download watchdog.
 - Audits resume as soon as macOS signing tools finish. This reduces the wait for apps with many embedded frameworks or helpers.
 - Upgrade audits scan binary strings faster and limit simultaneous installed-app scans to two to reduce peak memory. A cached download whose private copy matches Homebrew’s declared SHA-256 can be analyzed immediately. The next download can run during analysis. The CLI reuses verified binary scan evidence across upgrades when the installed executable or helper matches a previous build.
 

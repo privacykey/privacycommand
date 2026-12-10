@@ -260,6 +260,49 @@ enum PreviewCommand {
                               version: versionColumn(t), status: "queued")
         })
 
+        // Install SIGINT/SIGTERM cleanup handlers when fetching archives so
+        // Ctrl-C detaches mounted DMGs and removes private temp dirs cleanly.
+        var signalSources: [DispatchSourceSignal] = []
+        if fetch {
+            let signalQueue = DispatchQueue(label: "privacycommand.cli.signal")
+            for sig in [SIGINT, SIGTERM] {
+                signal(sig, SIG_IGN)
+                let src = DispatchSource.makeSignalSource(signal: sig, queue: signalQueue)
+                src.setEventHandler {
+                    board.stop()
+                    FetchCleanupRegistry.shared.cleanupAllSynchronously()
+                    _exit(128 + sig)
+                }
+                src.resume()
+                signalSources.append(src)
+            }
+        }
+        defer { signalSources.forEach { $0.cancel() } }
+
+        // Resolve all cask cache paths in a single batched `brew --cache` call
+        // (saving one Ruby/Homebrew startup per cask).
+        let batchedCachePaths: [String: URL] = fetch
+            ? CaskArtifactFetcher.resolveCachePaths(tokens: targets.compactMap { token(of: $0) })
+            : [:]
+
+        // When every target will be fetched (no post-scan tier/noteworthy
+        // filter), start downloading the first incoming archive immediately so
+        // network I/O overlaps with the installed-app scans.
+        typealias PreparedResult = Swift.Result<CaskArtifactFetcher.PreparedDownload, Error>
+        var prestartedFirst: (token: String, task: Task<PreparedResult?, Never>)?
+        if fetch && minTier == nil && !onlyNoteworthy,
+           let first = targets.first, let firstToken = token(of: first) {
+            let expectedSHA = first.declaredSHA256
+            let cachedPath = batchedCachePaths[firstToken]
+            let task = Task.detached { () -> PreparedResult? in
+                PreparedResult {
+                    try CaskArtifactFetcher.prepareDownload(
+                        token: firstToken, expectedSHA256: expectedSHA, knownCacheURL: cachedPath)
+                }
+            }
+            prestartedFirst = (firstToken, task)
+        }
+
         // 2. Analyze the installed builds (parallel — I/O-bound on codesign/spctl).
         var results = analyze(targets, keepReports: fetch, board: board)
 
@@ -276,15 +319,25 @@ enum PreviewCommand {
         //    --min-tier bound how much gets downloaded. (With --max-risk those
         //    filters are rejected above, so every cask is fetched and judged.)
         if fetch {
-            runFetchPass(&results, shouldShow: shouldShow, board: board)
+            runFetchPass(&results, shouldShow: shouldShow, board: board,
+                         knownCachePaths: batchedCachePaths, prestartedFirst: prestartedFirst)
+            for idx in results.indices { results[idx].installedReport = nil }
         }
         board.stop()
 
         // 4. Gate: decide cleared / held per cask.
         if let threshold {
             for idx in results.indices {
+                let holds: [String]
+                if fetch, case .analyzed(let diff)? = results[idx].fetched {
+                    holds = diff.hardHoldReasons
+                } else {
+                    holds = []
+                }
                 results[idx].decision = UpgradeGate.decide(
-                    evidence(for: results[idx], fetched: fetch), threshold: threshold)
+                    evidence(for: results[idx], fetched: fetch),
+                    threshold: threshold,
+                    hardHoldReasons: holds)
             }
         }
 
@@ -370,8 +423,9 @@ enum PreviewCommand {
     struct Result {
         let target: HomebrewCaskInventory.PreviewTarget
         let installedVersion: String?
+        let installedBundleURL: URL?
         let summary: NoteworthySummary?
-        let installedReport: StaticReport?
+        var installedReport: StaticReport?
         let error: String?
         var fetched: FetchOutcome?
         /// Set only with --max-risk.
@@ -386,7 +440,8 @@ enum PreviewCommand {
         var slots = [Result?](repeating: nil, count: total)
         var done = 0
         let lock = NSLock()
-        BoundedScanWorkers.perform(count: total, limit: 2) { idx in
+        let workerLimit = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
+        BoundedScanWorkers.perform(count: total, limit: workerLimit) { idx in
             let target = targets[idx]
             let id = rowID(target)
             board.update(id) { $0.state = .working; $0.status = "reading the app" }
@@ -400,6 +455,7 @@ enum PreviewCommand {
                 let summary = NoteworthySummary.summarize(report)
                 result = Result(target: target,
                                 installedVersion: report.bundle.bundleVersion,
+                                installedBundleURL: report.bundle.url,
                                 summary: summary,
                                 installedReport: keepReports ? report : nil,
                                 error: nil)
@@ -409,6 +465,7 @@ enum PreviewCommand {
                 }
             } catch {
                 result = Result(target: target, installedVersion: nil,
+                                installedBundleURL: nil,
                                 summary: nil, installedReport: nil,
                                 error: error.localizedDescription)
                 board.update(id) { $0.state = .failed; $0.status = "couldn't analyze — " + error.localizedDescription }
@@ -448,25 +505,50 @@ enum PreviewCommand {
     /// it, and diff against the installed build. Only the next private archive
     /// is prepared ahead of time; mounts and scans are serial. Bridges the CLI
     /// with a Task + semaphore so the process never exits before teardown.
-    static func runFetchPass(_ results: inout [Result], shouldShow: (Result) -> Bool, board: StatusBoard) {
+    static func runFetchPass(
+        _ results: inout [Result],
+        shouldShow: (Result) -> Bool,
+        board: StatusBoard,
+        knownCachePaths: [String: URL] = [:],
+        prestartedFirst: (token: String, task: Task<Swift.Result<CaskArtifactFetcher.PreparedDownload, Error>?, Never>)? = nil
+    ) {
         struct Job: Sendable {
             let index: Int
             let id: String
             let token: String
-            let installed: StaticReport?
+            let hasInstalled: Bool
             let appName: String
             let pkgPath: String?
             let declaredSHA256: String?
+            let knownCacheURL: URL?
         }
+
+        final class ReportStore: @unchecked Sendable {
+            var reports: [Int: StaticReport] = [:]
+            func take(_ index: Int) -> StaticReport? { reports.removeValue(forKey: index) }
+        }
+        let reportStore = ReportStore()
 
         var jobs: [Job] = []
         for i in results.indices where shouldShow(results[i]) {
             let target = results[i].target
             guard let token = token(of: target) else { continue }
-            jobs.append(Job(index: i, id: rowID(target), token: token, installed: results[i].installedReport,
-                            appName: target.bundleURL.lastPathComponent, pkgPath: target.incomingPkgPath, declaredSHA256: target.declaredSHA256))
+            if let report = results[i].installedReport {
+                reportStore.reports[i] = report
+                results[i].installedReport = nil
+            }
+            jobs.append(Job(index: i, id: rowID(target), token: token, hasInstalled: reportStore.reports[i] != nil,
+                            appName: target.bundleURL.lastPathComponent, pkgPath: target.incomingPkgPath,
+                            declaredSHA256: target.declaredSHA256, knownCacheURL: knownCachePaths[token]))
         }
-        guard !jobs.isEmpty else { return }
+        guard !jobs.isEmpty else {
+            if let prestartedFirst {
+                let done = DispatchSemaphore(value: 0)
+                Task { _ = await prestartedFirst.task.value; done.signal() }
+                done.wait()
+            }
+            return
+        }
 
         // On a terminal the board shows each step; elsewhere (logs, CI) one
         // plain line per cask is enough.
@@ -479,16 +561,27 @@ enum PreviewCommand {
         let box = Box()
         let semaphore = DispatchSemaphore(value: 0)
         let jobsCopy = jobs
+        let reusedFirst: Task<Swift.Result<CaskArtifactFetcher.PreparedDownload, Error>?, Never>?
+        if let pre = prestartedFirst, let first = jobsCopy.first, first.token == pre.token, first.hasInstalled {
+            reusedFirst = pre.task
+        } else {
+            reusedFirst = nil
+        }
+        let unusedPrestart = reusedFirst == nil ? prestartedFirst?.task : nil
         Task {
             typealias Preparation = Swift.Result<CaskArtifactFetcher.PreparedDownload, Error>
             var completed = 0
             board.setFooter("Fetching incoming builds — 1 of \(jobsCopy.count)")
-            await DownloadLookahead.run(jobsCopy, prepare: { job -> Preparation? in
+            await DownloadLookahead.run(jobsCopy, firstPending: reusedFirst, prepare: { job -> Preparation? in
                 if !board.enabled { board.log("  fetching \(job.token)…") }
-                guard job.installed != nil else { return nil }
+                guard job.hasInstalled else { return nil }
                 board.update(job.id) { $0.state = .working; $0.status = "looking up the download" }
                 let prepared = Preparation {
-                    try CaskArtifactFetcher.prepareDownload(token: job.token, expectedSHA256: job.declaredSHA256) { phase in
+                    try CaskArtifactFetcher.prepareDownload(
+                        token: job.token,
+                        expectedSHA256: job.declaredSHA256,
+                        knownCacheURL: job.knownCacheURL
+                    ) { phase in
                         switch phase {
                         case .downloading(let cacheFile):
                             board.update(job.id, live: { downloadStatus(cacheFile) }) {
@@ -507,7 +600,7 @@ enum PreviewCommand {
                 completed += 1
                 board.setFooter("Inspecting incoming builds — \(completed) of \(jobsCopy.count)")
                 let outcome: FetchOutcome
-                if let installed = job.installed, let prepared {
+                if let installed = reportStore.take(job.index), let prepared {
                     board.update(job.id) { $0.state = .working; $0.status = "opening the download" }
                     outcome = await inspectDownload(prepared, token: job.token, installed: installed, appName: job.appName, pkgPath: job.pkgPath) { step in
                         board.update(job.id) {
@@ -521,6 +614,7 @@ enum PreviewCommand {
                 let (state, status) = boardOutcome(outcome)
                 board.update(job.id) { $0.state = state; $0.status = status }
             })
+            if let unusedPrestart { _ = await unusedPrestart.value }
             semaphore.signal()
         }
         semaphore.wait()   // teardown is complete before we proceed to render/exit.
@@ -849,7 +943,7 @@ enum PreviewCommand {
                             }
                         }
                         if !showedInspectExample, let token = token(of: result.target),
-                           let example = InspectCommand.example(for: rows, in: d, token: token, installedApp: result.installedReport?.bundle.url) {
+                           let example = InspectCommand.example(for: rows, in: d, token: token, installedApp: result.installedBundleURL) {
                             print("      Inspect with the preview --fetch --json output saved as review.json")
                             print("        " + example)
                             showedInspectExample = true

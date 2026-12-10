@@ -98,6 +98,36 @@ public enum CaskArtifactFetcher {
         return URL(fileURLWithPath: firstLine)
     }
 
+    /// Parse batched `brew --cache --cask <t1> <t2> ...` stdout into a token -> URL
+    /// map. Only accepts the batch when line count matches token count exactly so a
+    /// warning line or partial failure cleanly falls back to per-cask lookup.
+    public static func parseCachePaths(_ stdout: Data, for tokens: [String]) -> [String: URL] {
+        guard !tokens.isEmpty, let raw = String(data: stdout, encoding: .utf8) else { return [:] }
+        let lines = raw
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard lines.count == tokens.count else { return [:] }
+        var out: [String: URL] = [:]
+        out.reserveCapacity(tokens.count)
+        for (token, line) in zip(tokens, lines) {
+            guard line.hasPrefix("/") else { return [:] }
+            out[token] = URL(fileURLWithPath: line)
+        }
+        return out
+    }
+
+    /// Resolve Homebrew cache paths for multiple casks in a single `brew --cache`
+    /// invocation. Returns an empty dictionary on any error (callers fall back to
+    /// per-cask resolution).
+    public static func resolveCachePaths(tokens: [String]) -> [String: URL] {
+        guard tokens.count > 1, let brew = HomebrewCaskInventory.brewExecutable() else { return [:] }
+        guard let stdout = try? HomebrewCaskInventory.runChecked(
+            brew, ["--cache", "--cask"] + tokens, timeout: 30
+        ) else { return [:] }
+        return parseCachePaths(stdout, for: tokens)
+    }
+
     // MARK: - Scoped download + acquire + guaranteed cleanup
 
     /// What `withDownloadedApp` is doing, for progress display.
@@ -165,23 +195,32 @@ public enum CaskArtifactFetcher {
     }
 
     public static func prepareDownload(token: String, expectedSHA256: String?,
+                                       knownCacheURL: URL? = nil,
                                        progress: ((Phase) -> Void)? = nil) throws -> PreparedDownload {
         guard let brew = HomebrewCaskInventory.brewExecutable() else { throw FetchError.brewNotFound }
-        return try prepareDownload(brew: brew, token: token, expectedSHA256: expectedSHA256, progress: progress)
+        return try prepareDownload(brew: brew, token: token, expectedSHA256: expectedSHA256,
+                                   knownCacheURL: knownCacheURL, progress: progress)
     }
 
     static func prepareDownload(brew: URL, token: String, expectedSHA256: String?,
+                                knownCacheURL: URL? = nil,
                                 progress: ((Phase) -> Void)? = nil) throws -> PreparedDownload {
         // 1. Resolve the cache path (no download) and decide if we can open it.
-        let cacheData: Data
-        do {
-            cacheData = try HomebrewCaskInventory.runChecked(brew, ["--cache", "--cask", token], timeout: 30)
-        } catch HomebrewCaskInventory.RunError.launchFailed {
-            throw FetchError.brewNotFound      // brew vanished/became non-executable mid-run
-        } catch {
-            throw FetchError.cacheLookupFailed
+        let cacheURL: URL
+        if let knownCacheURL {
+            cacheURL = knownCacheURL
+        } else {
+            let cacheData: Data
+            do {
+                cacheData = try HomebrewCaskInventory.runChecked(brew, ["--cache", "--cask", token], timeout: 30)
+            } catch HomebrewCaskInventory.RunError.launchFailed {
+                throw FetchError.brewNotFound      // brew vanished/became non-executable mid-run
+            } catch {
+                throw FetchError.cacheLookupFailed
+            }
+            guard let parsed = parseCachePath(cacheData) else { throw FetchError.cacheLookupFailed }
+            cacheURL = parsed
         }
-        guard let cacheURL = parseCachePath(cacheData) else { throw FetchError.cacheLookupFailed }
         let format = detectFormat(cacheExtension: cacheURL.pathExtension)
         guard format.isSupported else { throw FetchError.unsupportedFormat(format) }
 
@@ -195,13 +234,22 @@ public enum CaskArtifactFetcher {
             return PreparedDownload(archive: cached, format: format)
         }
 
-        // 2. Download. Idempotent + validates the checksum; runChecked throws on
-        //    any non-zero exit carrying brew's stderr, so a failed/corrupt
-        //    download is reported as .fetchFailed and never analyzed. A
-        //    generous wall-clock cap keeps a wedged download from hanging forever.
+        // 2. Download. Idempotent + validates the checksum; stall-based watchdog
+        //    allows large casks over slow links while terminating wedged transfers.
         progress?(.downloading(cacheFile: cacheURL))
+        let partial = partialFile(for: cacheURL)
         do {
-            _ = try HomebrewCaskInventory.runChecked(brew, ["fetch", "--cask", token], timeout: 600)
+            _ = try HomebrewCaskInventory.runCheckedWithStallTimeout(
+                brew, ["fetch", "--cask", token],
+                stallTimeout: 180,
+                maxWallTimeout: 3600,
+                pollInterval: 2
+            ) {
+                let fm = FileManager.default
+                let pSize = (try? fm.attributesOfItem(atPath: partial.path))?[.size] as? Int64 ?? 0
+                let cSize = (try? fm.attributesOfItem(atPath: cacheURL.path))?[.size] as? Int64 ?? 0
+                return pSize &+ cSize
+            }
         } catch {
             throw FetchError.fetchFailed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
         }
@@ -232,11 +280,10 @@ public enum CaskArtifactFetcher {
 
     fileprivate struct HashedArchive: Sendable {
         let snapshot: ArtifactSnapshot
-        let digest: String
+        var digest: String { snapshot.sha256 }
 
         init(at url: URL) throws {
             snapshot = try ArtifactSnapshot(copying: url)
-            digest = try ProvenanceReader.sha256(of: snapshot.url)
         }
     }
 
@@ -249,7 +296,11 @@ public enum CaskArtifactFetcher {
         switch format {
         case .dmg:
             let mount = try await mount(artifact)
-            return try await withCleanup({ try? await DMGMounter.detach(mount) }) {
+            for point in mount.allMountPoints { FetchCleanupRegistry.shared.registerMountPoint(point) }
+            return try await withCleanup({
+                try? await DMGMounter.detach(mount)
+                for point in mount.allMountPoints { FetchCleanupRegistry.shared.unregisterMountPoint(point) }
+            }) {
                 try withApp(in: mount.allMountPoints, preferredAppName: preferredAppName,
                             pkgPath: pkgPath, analyze)
             }
@@ -259,8 +310,17 @@ public enum CaskArtifactFetcher {
             }
             let dir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("privacycommand-fetch-\(UUID().uuidString)", isDirectory: true)
-            try extractZip(artifact, into: dir)
-            return try await withCleanup({ try? FileManager.default.removeItem(at: dir) }) {
+            FetchCleanupRegistry.shared.registerTempDirectory(dir)
+            do {
+                try extractZip(artifact, into: dir)
+            } catch {
+                FetchCleanupRegistry.shared.unregisterTempDirectory(dir)
+                throw error
+            }
+            return try await withCleanup({
+                FetchCleanupRegistry.shared.unregisterTempDirectory(dir)
+                try? FileManager.default.removeItem(at: dir)
+            }) {
                 try withApp(in: [dir], preferredAppName: preferredAppName, pkgPath: pkgPath, analyze)
             }
         case .pkg:
@@ -344,7 +404,11 @@ public enum CaskArtifactFetcher {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory
             .appendingPathComponent("auditctl-pkg-\(UUID().uuidString)", isDirectory: true)
-        defer { try? fm.removeItem(at: dir) }
+        FetchCleanupRegistry.shared.registerTempDirectory(dir)
+        defer {
+            FetchCleanupRegistry.shared.unregisterTempDirectory(dir)
+            try? fm.removeItem(at: dir)
+        }
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         } catch {
@@ -421,6 +485,58 @@ public enum CaskArtifactFetcher {
             let msg = String(data: errData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             throw failure(msg.isEmpty ? "\((path as NSString).lastPathComponent) exited \(proc.terminationStatus)" : msg)
+        }
+    }
+}
+
+/// Tracks active mounted DMGs and temporary extraction directories created
+/// during `preview --fetch` / `upgrade`, so `SIGINT` / `SIGTERM` handlers can
+/// detach volumes and remove temp files before exiting.
+public final class FetchCleanupRegistry: @unchecked Sendable {
+    public static let shared = FetchCleanupRegistry()
+
+    private let lock = NSLock()
+    private var mountPoints: Set<URL> = []
+    private var tempDirectories: Set<URL> = []
+
+    public init() {}
+
+    public func registerMountPoint(_ url: URL) {
+        lock.withLock { _ = mountPoints.insert(url) }
+    }
+
+    public func unregisterMountPoint(_ url: URL) {
+        lock.withLock { _ = mountPoints.remove(url) }
+    }
+
+    public func registerTempDirectory(_ url: URL) {
+        lock.withLock { _ = tempDirectories.insert(url) }
+    }
+
+    public func unregisterTempDirectory(_ url: URL) {
+        lock.withLock { _ = tempDirectories.remove(url) }
+    }
+
+    /// Synchronously detach every tracked mount point and delete every tracked
+    /// temporary directory. Safe to call from a `DispatchSourceSignal` handler.
+    public func cleanupAllSynchronously() {
+        let (mounts, dirs) = lock.withLock { () -> ([URL], [URL]) in
+            let m = Array(mountPoints)
+            let d = Array(tempDirectories)
+            mountPoints.removeAll()
+            tempDirectories.removeAll()
+            return (m, d)
+        }
+        for point in mounts {
+            _ = ProcessRunner.runSync(
+                launchPath: "/usr/bin/hdiutil",
+                arguments: ["detach", "-force", point.path],
+                timeout: 5
+            )
+        }
+        let fm = FileManager.default
+        for dir in dirs {
+            try? fm.removeItem(at: dir)
         }
     }
 }

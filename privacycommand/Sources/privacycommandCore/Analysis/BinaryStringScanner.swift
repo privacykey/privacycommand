@@ -57,7 +57,16 @@ public enum BinaryStringScanner {
             let eligible = upgradeCache != nil && timeoutSeconds == nil && tailLength >= 0 &&
                 tailLength <= remainingIdentityBytes && identity?.size == fileSize &&
                 identity == ExecutableIdentity(handle) && identity?.stillNames(url.resolvingSymlinksInPath()) == true
-            let prefixDigest = eligible ? UpgradeScanCache.digest(data) : nil
+            var prefixHasher: SHA256?
+            let prefixDigest: String?
+            if eligible {
+                var h = SHA256()
+                h.update(data: data)
+                prefixHasher = h
+                prefixDigest = h.finalize().map { String(format: "%02x", $0) }.joined()
+            } else {
+                prefixDigest = nil
+            }
             // Prefix and file length select a candidate. Only the whole-file digest authorizes replay.
             let key = prefixDigest.flatMap { upgradeCache?.key(digest: $0, size: fileSize, limit: maxBytes, symbols: symbols) }
             let candidate = key.flatMap { upgradeCache?.load($0) }
@@ -68,7 +77,7 @@ public enum BinaryStringScanner {
                       let identity, identity.size == fileSize else { return }
                 tailAttempted = true
                 remainingIdentityBytes -= tailLength
-                if let digest = try? identity.digest(on: handle, prefix: data), identity.stillNames(url) {
+                if let digest = try? identity.digest(on: handle, prefix: data, prefixHasher: prefixHasher), identity.stillNames(url) {
                     fullDigest = digest
                 }
             }
@@ -274,7 +283,7 @@ public enum BinaryStringScanner {
                         ingest(ascii, symbols: symbolMatcher, into: &result, encoding: "UTF-16LE", offset: begin,
                                collectEvidence: begin >= wideEnd, boundedURL: boundedString(begin, position, stride: 2))
                     }
-                    wide.removeAll(keepingCapacity: true)
+                    if !wide.isEmpty { wide.removeAll(keepingCapacity: true) }
                     position += 1
                 }
             }
@@ -428,22 +437,103 @@ public enum BinaryStringScanner {
                             upgradeCache: UpgradeScanCache? = nil,
                             onFile: ((URL, Result) -> Void)? = nil) -> Result {
         var merged = Result()
-        var remainingIdentityBytes = onFile == nil ? 0 : embeddedIdentityTailBudget
+        let limited = Array(urls.prefix(max(0, maxFiles)))
+        let identityEnabled = onFile != nil
+
+        // Pre-compute each file's byte budget and tail size from stat() so we
+        // can scan embedded Mach-Os in parallel without changing byte-budget
+        // allocation or file ordering.
+        var plans: [(url: URL, budget: Int, tailBytes: Int)] = []
+        plans.reserveCapacity(limited.count)
         var remainingScanBytes = max(0, maxTotalBytes)
-        for url in urls.prefix(max(0, maxFiles)) {
+        var totalTailBytes = 0
+        var statFailed = false
+        for url in limited {
             let fileBudget = min(max(0, maxBytesPerFile), remainingScanBytes)
-            var r = scan(executable: url, symbols: symbols, maxBytes: fileBudget,
-                         timeoutSeconds: timeoutSecondsPerFile, remainingIdentityBytes: &remainingIdentityBytes,
-                         upgradeCache: upgradeCache)
-            if fileBudget < maxBytesPerFile, r.sample.bytesRead < (r.sample.size ?? 0) {
-                r.sample.limits.insert("Embedded executable byte budget")
+            var info = stat()
+            if stat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG {
+                let fileSize = Int(clamping: info.st_size)
+                let expectedRead = min(fileSize, fileBudget)
+                remainingScanBytes -= expectedRead
+                let tail = max(0, fileSize - expectedRead)
+                totalTailBytes += tail
+                plans.append((url, fileBudget, tail))
+            } else {
+                statFailed = true
+                plans.append((url, fileBudget, 0))
             }
-            remainingScanBytes -= r.sample.bytesRead
-            onFile?(url, r)
-            merged.foundFrameworkSymbols.formUnion(r.foundFrameworkSymbols)
-            merged.urls.formUnion(r.urls)
-            merged.domains.formUnion(r.domains)
-            merged.paths.formUnion(r.paths)
+        }
+
+        // Parallelize when there are multiple embedded Mach-Os and either tail
+        // identity is disabled or total tails fit cleanly inside the 512 MiB
+        // budget (guaranteeing identical tail-digest decisions to serial order).
+        let canParallelize = plans.count > 1
+            && !statFailed
+            && remainingScanBytes > 0
+            && (!identityEnabled || totalTailBytes <= embeddedIdentityTailBudget)
+
+        if canParallelize {
+            final class Slots: @unchecked Sendable {
+                var results: [Result?]
+                let lock = NSLock()
+                var nextIndex = 0
+                init(count: Int) { results = Array(repeating: nil, count: count) }
+            }
+            let slots = Slots(count: plans.count)
+            let workerCount = min(4, plans.count)
+            DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+                while true {
+                    let idx: Int? = slots.lock.withLock {
+                        guard slots.nextIndex < plans.count else { return nil }
+                        let i = slots.nextIndex
+                        slots.nextIndex += 1
+                        return i
+                    }
+                    guard let idx else { break }
+                    let plan = plans[idx]
+                    let r: Result = autoreleasepool {
+                        var localIdentity = identityEnabled ? plan.tailBytes : 0
+                        var scanned = scan(executable: plan.url, symbols: symbols, maxBytes: plan.budget,
+                                           timeoutSeconds: timeoutSecondsPerFile,
+                                           remainingIdentityBytes: &localIdentity,
+                                           upgradeCache: upgradeCache)
+                        if plan.budget < maxBytesPerFile, scanned.sample.bytesRead < (scanned.sample.size ?? 0) {
+                            scanned.sample.limits.insert("Embedded executable byte budget")
+                        }
+                        return scanned
+                    }
+                    slots.lock.withLock { slots.results[idx] = r }
+                }
+            }
+            for idx in 0..<plans.count {
+                guard let r = slots.results[idx] else { continue }
+                onFile?(plans[idx].url, r)
+                merged.foundFrameworkSymbols.formUnion(r.foundFrameworkSymbols)
+                merged.urls.formUnion(r.urls)
+                merged.domains.formUnion(r.domains)
+                merged.paths.formUnion(r.paths)
+            }
+        } else {
+            var remainingIdentityBytes = identityEnabled ? embeddedIdentityTailBudget : 0
+            var remainingBytes = max(0, maxTotalBytes)
+            for url in limited {
+                let fileBudget = min(max(0, maxBytesPerFile), remainingBytes)
+                let r: Result = autoreleasepool {
+                    var scanned = scan(executable: url, symbols: symbols, maxBytes: fileBudget,
+                                       timeoutSeconds: timeoutSecondsPerFile, remainingIdentityBytes: &remainingIdentityBytes,
+                                       upgradeCache: upgradeCache)
+                    if fileBudget < maxBytesPerFile, scanned.sample.bytesRead < (scanned.sample.size ?? 0) {
+                        scanned.sample.limits.insert("Embedded executable byte budget")
+                    }
+                    return scanned
+                }
+                remainingBytes -= r.sample.bytesRead
+                onFile?(url, r)
+                merged.foundFrameworkSymbols.formUnion(r.foundFrameworkSymbols)
+                merged.urls.formUnion(r.urls)
+                merged.domains.formUnion(r.domains)
+                merged.paths.formUnion(r.paths)
+            }
         }
         if urls.count > maxFiles { merged.sample.limits.insert("Executable count limit") }
         return merged
@@ -510,6 +600,17 @@ public enum BinaryStringScanner {
         }
     }
 
+    private static let legacyHTTPURLRegex = try! NSRegularExpression(
+        pattern: #"https?://[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+"#)
+
+    @inline(__always)
+    private static func containsASCIIHTTP(_ s: String) -> Bool {
+        s.utf8.withContiguousStorageIfAvailable { buf -> Bool in
+            guard buf.count >= 7, let base = buf.baseAddress else { return false }
+            return memmem(base, buf.count, "http", 4) != nil
+        } ?? s.contains("http")
+    }
+
     private static func ingest(_ s: String, symbols: SymbolMatcher, into r: inout Result, depth: Int = 0,
                                encoding: String, offset: Int? = nil, truncatedEnd: Bool = false,
                                collectEvidence: Bool = true, boundedURL: Bool = false) {
@@ -520,30 +621,66 @@ public enum BinaryStringScanner {
         let before = r.replayRuns != nil && depth == 0 ? r.legacyCount : nil
         // Symbol hits.
         symbols.collect(in: s, into: &r.foundFrameworkSymbols)
-        // URLs (very simple: starts with http(s):// or file:// up to whitespace)
-        if s.contains("http"), let m = s.range(of: #"https?://[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+"#, options: .regularExpression) {
-            r.urls.insert(String(s[m]))
+        // Single fast byte pass for legacy URL / domain / path pre-gates (avoids
+        // Foundation's Unicode-canonical StringProtocol.contains on every ASCII run).
+        var hasDot = false
+        var hasSlash = false
+        var hasSpace = false
+        var hasColon = false
+        var firstByte: UInt8 = 0
+        var secondByte: UInt8 = 0
+        let utf8Count = s.utf8.count
+        _ = s.utf8.withContiguousStorageIfAvailable { bytes -> Bool in
+            if !bytes.isEmpty { firstByte = bytes[0] }
+            if bytes.count >= 2 { secondByte = bytes[1] }
+            for b in bytes {
+                if b == 46 { hasDot = true }
+                else if b == 47 { hasSlash = true }
+                else if b == 32 { hasSpace = true }
+                else if b == 58 { hasColon = true }
+            }
+            return true
+        } ?? {
+            var idx = 0
+            for b in s.utf8 {
+                if idx == 0 { firstByte = b }
+                else if idx == 1 { secondByte = b }
+                if b == 46 { hasDot = true }
+                else if b == 47 { hasSlash = true }
+                else if b == 32 { hasSpace = true }
+                else if b == 58 { hasColon = true }
+                idx += 1
+            }
+            return true
+        }()
+        // URLs (starts with http(s):// up to whitespace)
+        if hasColon && hasSlash && containsASCIIHTTP(s) {
+            let range = NSRange(location: 0, length: s.utf16.count)
+            if let m = legacyHTTPURLRegex.firstMatch(in: s, range: range),
+               let swiftRange = Range(m.range, in: s) {
+                r.urls.insert(String(s[swiftRange]))
+            }
         }
         // Bare domains. `DomainValidator` rejects the look-alikes that used to
         // leak in here — reverse-DNS bundle IDs, cert fields, file names — by
         // requiring a real IANA TLD and a non-reverse-DNS first label.
-        if s.utf8.contains(46), !s.contains("/") && !s.contains(" "), DomainValidator.isLikelyDomain(s) {
+        if hasDot && !hasSlash && !hasSpace && DomainValidator.isLikelyDomain(s) {
             r.domains.insert(s.lowercased())
         }
         // Hard-coded paths
-        if s.hasPrefix("/") || s.hasPrefix("~/") {
+        if firstByte == 47 || (firstByte == 126 && secondByte == 47) {
             if isInterestingPath(s) {
                 r.paths.insert(s)
             }
         }
         // Lightly-obfuscated endpoints: decode an embedded base64/hex blob one
         // level deep and re-ingest if it's mostly-printable ASCII.
-        if depth == 0 { decodeBlobs(in: s, symbols: symbols, into: &r, truncatedEnd: truncatedEnd) }
+        if depth == 0 && utf8Count >= 24 { decodeBlobs(in: s, symbols: symbols, into: &r, truncatedEnd: truncatedEnd) }
         // Record the source run for any new legacy value, including a decoded blob.
         // Replaying those runs recreates URLs, paths and symbols without storing their text.
         if let before, before != r.legacyCount, let offset {
             if (r.replayRuns?.count ?? 0) < UpgradeScanCache.maxRuns {
-                r.replayRuns?.append(.init(offset: offset, length: s.utf8.count, wide: encoding == "UTF-16LE"))
+                r.replayRuns?.append(.init(offset: offset, length: utf8Count, wide: encoding == "UTF-16LE"))
             } else {
                 r.replayRuns = nil
             }
@@ -721,7 +858,7 @@ public enum BinaryStringScanner {
 /// Private cache for the upgrade CLI's deterministic string scan of digest-verified executables.
 /// Signing, policy, resources, component names, provenance and file identities stay live.
 /// One slot per first digest byte bounds retained entries to 256 and their total to 128 MiB.
-public final class UpgradeScanCache {
+public final class UpgradeScanCache: @unchecked Sendable {
     fileprivate static let maxRuns = 8192
     private static let maxEntry = 512 * 1024
     private let directoryHandle: FileHandle
@@ -805,7 +942,9 @@ public final class UpgradeScanCache {
     }
 
     private func slot(_ key: String) -> String {
-        "privacycommand-upgrade-" + key.prefix(2) + ".scan"
+        // 4,096 slots (3 hex chars) prevent severe birthday-paradox self-eviction
+        // across multi-binary apps while keeping cache file count bounded.
+        "privacycommand-upgrade-" + key.prefix(3) + ".scan"
     }
 
     fileprivate func load(_ key: String) -> Facts? {

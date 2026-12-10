@@ -597,12 +597,17 @@ struct ExecutableIdentity: Equatable {
             && self == Self(info)
     }
 
-    func digest(on handle: FileHandle, prefix: Data, copyingTo output: FileHandle? = nil) throws -> String? {
+    func digest(on handle: FileHandle, prefix: Data, prefixHasher: SHA256? = nil, copyingTo output: FileHandle? = nil) throws -> String? {
         guard try handle.offset() == prefix.count, prefix.count <= size else { return nil }
         var remaining = size - prefix.count
-        var hasher = SHA256()
-        try output?.write(contentsOf: prefix)
-        hasher.update(data: prefix)
+        var hasher: SHA256
+        if let prefixHasher, output == nil {
+            hasher = prefixHasher
+        } else {
+            hasher = SHA256()
+            try output?.write(contentsOf: prefix)
+            hasher.update(data: prefix)
+        }
         while remaining > 0 {
             let read = try autoreleasepool {
                 guard let chunk = try handle.read(upToCount: min(remaining, 1024 * 1024)) else { return 0 }
@@ -1051,16 +1056,45 @@ struct HostnameSample: Hashable, Sendable {
                                         documentType: NSRange? = nil, nonHostFields: [NSRange] = [],
                                         jsonString: Bool = false, sourceBytes: [Int]? = nil,
                                         boundedURL: Bool = false, embeddedMarkup: Bool = true, textMarkup: Bool = false) {
+        // Single byte pass for pre-filtering before bridging to NSString / ICU regex.
+        var hasDot = false
+        var hasPercent = false
+        var hasLt = false
+        var hasAmp = false
+        var hasColon = false
+        var hasSlash = false
+        let scannedContiguous = text.utf8.withContiguousStorageIfAvailable { bytes -> Bool in
+            for b in bytes {
+                if b == 46 { hasDot = true }
+                else if b == 37 { hasPercent = true }
+                else if b == 60 { hasLt = true }
+                else if b == 38 { hasAmp = true }
+                else if b == 58 { hasColon = true }
+                else if b == 47 { hasSlash = true }
+            }
+            return true
+        } ?? false
+        if !scannedContiguous {
+            for b in text.utf8 {
+                if b == 46 { hasDot = true }
+                else if b == 37 { hasPercent = true }
+                else if b == 60 { hasLt = true }
+                else if b == 38 { hasAmp = true }
+                else if b == 58 { hasColon = true }
+                else if b == 47 { hasSlash = true }
+            }
+        }
         // A percent-encoded hostname can lack a literal dot in the entire input.
-        guard text.utf8.contains(46) || (text.utf8.contains(37) && text.range(of: "2e", options: .caseInsensitive) != nil)
-                || ((jsonString || textMarkup) && embeddedMarkup && text.utf8.contains(60) && text.utf8.contains(38))
-                || (text.utf8.contains(58) && text.range(of: "mongodb", options: .caseInsensitive) != nil) else { return }
+        guard hasDot
+                || (hasPercent && text.range(of: "2e", options: .caseInsensitive) != nil)
+                || ((jsonString || textMarkup) && embeddedMarkup && hasLt && hasAmp)
+                || (hasColon && text.range(of: "mongodb", options: .caseInsensitive) != nil) else { return }
         let ns = text as NSString
         var tokens = Self.tokens
         if jsonString { tokens = embeddedMarkup ? Self.structuredTokens : Self.structuredValueTokens }
-        else if textMarkup, text.utf8.contains(60) { tokens = Self.textTokensWithMarkup }
+        else if textMarkup, hasLt { tokens = Self.textTokensWithMarkup }
         var standalone = false
-        if jsonString || boundedURL, text.utf8.contains(47) || text.utf8.contains(37),
+        if jsonString || boundedURL, hasSlash || hasPercent,
            let prefix = Self.fieldPrefix.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) {
             let tail = ns.substring(from: NSMaxRange(prefix.range))
             let authority = tail.prefix { !"/?#".contains($0) }

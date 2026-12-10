@@ -37,26 +37,72 @@ public enum DomainValidator {
         "com", "org", "net", "io", "edu", "gov", "mil", "int"
     ]
 
-    /// Structural shape of a hostname: one or more dotted labels ending in an
-    /// alphabetic TLD of two or more characters. Mirrors the scanner's original
-    /// regex so behaviour is identical up to the new TLD / reverse-DNS checks.
-    private static let shapeRegex =
-        #"^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$"#
-
     /// True when `host` is plausibly a real registrable domain.
     public static func isLikelyDomain(_ host: String) -> Bool {
-        guard isRegisteredHostname(host), let first = host.lowercased().split(separator: ".").first else { return false }
-        return !reverseDNSRoots.contains(String(first))
+        guard host.utf8.contains(46), isRegisteredHostname(host) else { return false }
+        let firstEnd = host.utf8.firstIndex(of: 46) ?? host.utf8.endIndex
+        let first = String(decoding: host.utf8[..<firstEnd], as: UTF8.self).lowercased()
+        return !reverseDNSRoots.contains(first)
     }
 
     /// Explicit URL authorities and TLS names can legitimately start with com, org or net.
+    /// Equivalent to `^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$` (case-insensitive)
+    /// plus non-`.local` and IANA TLD membership, implemented directly on UTF-8 bytes
+    /// to avoid invoking Foundation/Swift Regex on every token.
     static func isRegisteredHostname(_ host: String) -> Bool {
-        let h = host.lowercased()
-        guard h.utf8.count <= 253, h.range(of: shapeRegex, options: .regularExpression) != nil else { return false }
-        if h.hasSuffix(".local") { return false }
+        let count = host.utf8.count
+        guard count >= 4, count <= 253 else { return false }
+        return host.utf8.withContiguousStorageIfAvailable { bytes -> Bool in
+            validateHostnameBytes(bytes)
+        } ?? validateHostnameBytes(Array(host.utf8))
+    }
 
-        let labels = h.split(separator: ".").map(String.init)
-        guard let tld = labels.last, KnownTLDs.set.contains(tld) else { return false }
-        return true
+    private static func validateHostnameBytes<C: Collection>(_ bytes: C) -> Bool where C.Element == UInt8, C.Index == Int {
+        let start = bytes.startIndex
+        let end = bytes.endIndex
+        var labelStart = start
+        var lastDot = -1
+        var i = start
+        while i < end {
+            let raw = bytes[i]
+            if raw == 46 { // '.'
+                let len = i - labelStart
+                guard len >= 1, len <= 63 else { return false }
+                let first = bytes[labelStart] | 0x20
+                let last = bytes[i - 1] | 0x20
+                guard isASCIIAlnum(bytes[labelStart], lowered: first),
+                      isASCIIAlnum(bytes[i - 1], lowered: last) else { return false }
+                lastDot = i
+                labelStart = i + 1
+            } else {
+                let lowered = raw | 0x20
+                guard isASCIIAlnum(raw, lowered: lowered) || raw == 45 else { return false }
+            }
+            i += 1
+        }
+        guard lastDot >= start else { return false }
+        let tldStart = lastDot + 1
+        let tldLen = end - tldStart
+        guard tldLen >= 2, tldLen <= 63 else { return false }
+        var tldBytes = [UInt8]()
+        tldBytes.reserveCapacity(tldLen)
+        var j = tldStart
+        while j < end {
+            let raw = bytes[j]
+            let lowered = raw | 0x20
+            guard (97...122).contains(lowered), (raw >= 65 && raw <= 90) || (raw >= 97 && raw <= 122) else {
+                return false
+            }
+            tldBytes.append(lowered)
+            j += 1
+        }
+        let tld = String(decoding: tldBytes, as: UTF8.self)
+        if tld == "local" { return false }
+        return KnownTLDs.set.contains(tld)
+    }
+
+    @inline(__always)
+    private static func isASCIIAlnum(_ raw: UInt8, lowered: UInt8) -> Bool {
+        (raw >= 48 && raw <= 57) || (raw >= 65 && raw <= 90) || (raw >= 97 && raw <= 122)
     }
 }

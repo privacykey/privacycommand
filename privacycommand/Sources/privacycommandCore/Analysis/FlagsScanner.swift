@@ -27,66 +27,100 @@ public enum FlagsScanner {
         public init(findings: [FlagFinding] = []) { self.findings = findings }
     }
 
-    /// Convenience: scan a Mach-O on disk.
+    /// Convenience: scan a Mach-O on disk using a bounded FileHandle read
+    /// (avoids full-file heap loads on mounted DMGs where `.mappedIfSafe` falls back).
     public static func scan(executable url: URL,
                             maxBytes: Int = 64 * 1024 * 1024,
-                            timeoutSeconds: TimeInterval = 5) -> Result {
-        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { return Result() }
-        return scan(data: data.prefix(maxBytes), timeoutSeconds: timeoutSeconds)
+                            timeoutSeconds: TimeInterval? = 5) -> Result {
+        guard maxBytes > 0, let handle = try? FileHandle(forReadingFrom: url) else { return Result() }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: maxBytes), !data.isEmpty else { return Result() }
+        return scan(data: data, timeoutSeconds: timeoutSeconds)
     }
 
     /// Scan an arbitrary byte range. Walks null-terminated runs of
     /// ASCII printable bytes (mirroring `strings(1)`) and applies
     /// every rule to every run whose length plausibly matches.
     public static func scan(data: some DataProtocol,
-                            timeoutSeconds: TimeInterval = 5) -> Result {
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
+                            timeoutSeconds: TimeInterval? = 5) -> Result {
+        let deadline = timeoutSeconds.map { Date().addingTimeInterval($0) }
         var findings: [FlagFinding] = []
         var seen: Set<String> = []
         var candidates: UInt32 = 0
-        var current = [UInt8]()
-        current.reserveCapacity(256)
-
-        @inline(__always) func flush() {
-            // Most flag identifiers are short. Don't bother scanning
-            // strings shorter than 6 chars — every match would be a
-            // false positive in libstdc++ symbols.
-            if candidates != 0, current.count >= 6 {
-                let s = String(decoding: current, as: UTF8.self)
-                applyRules(to: s, candidates: candidates, into: &findings, seen: &seen)
-            }
-            current.removeAll(keepingCapacity: true)
-            candidates = 0
-        }
-
-        // Every rule starts at an ASCII word boundary. Two leading bytes
-        // cheaply exclude most rules before creating a string or calling ICU.
+        var runBytes = [UInt8]()
         var previousIsWord = false
         var wordStart: UInt8?
+        var checkedBytes = 0
+
+        let masks = prefixMasks
+        let maskCount = masks.count
+
+        @inline(__always) func isWordByte(_ b: UInt8) -> Bool {
+            let folded = b | 0x20
+            return (folded >= 97 && folded <= 122) || (b >= 48 && b <= 57) || b == 95
+        }
+
+        func finishRun(_ slice: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int) {
+            defer { candidates = 0 }
+            guard candidates != 0 else { return }
+            let count = end - start
+            if runBytes.isEmpty {
+                guard count >= 5 else { return }
+                let s = String(decoding: slice[start..<end], as: UTF8.self)
+                applyRules(to: s, candidates: candidates, into: &findings, seen: &seen)
+            } else {
+                if count > 0 { runBytes.append(contentsOf: slice[start..<end]) }
+                defer { runBytes.removeAll(keepingCapacity: true) }
+                guard runBytes.count >= 5 else { return }
+                let s = String(decoding: runBytes, as: UTF8.self)
+                applyRules(to: s, candidates: candidates, into: &findings, seen: &seen)
+            }
+        }
+
         for region in data.regions {
-            let expired = region.withUnsafeBytes { raw in
-                for b in raw {
+            let expired = region.withUnsafeBytes { raw -> Bool in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                let n = bytes.count
+                var runStart = -1
+                var i = 0
+                while i < n {
+                    if let deadline, (checkedBytes & 0x3fff) == 0, Date() > deadline { return true }
+                    checkedBytes += 1
+                    let b = bytes[i]
                     if b >= 0x20 && b < 0x7F {
+                        if runStart < 0 { runStart = i }
                         if let first = wordStart {
-                            candidates |= prefixMasks[Int(first) * 128 + Int(b)]
+                            let idx = Int(first) * 128 + Int(b)
+                            if idx < maskCount { candidates |= masks[idx] }
                         }
-                        let folded = b | 0x20
-                        let isWord = (97...122).contains(folded) || (48...57).contains(b) || b == 95
+                        let isWord = isWordByte(b)
                         wordStart = isWord && !previousIsWord ? b : nil
                         previousIsWord = isWord
-                        current.append(b)
                     } else {
-                        flush()
+                        if runStart >= 0 || !runBytes.isEmpty {
+                            finishRun(bytes, runStart >= 0 ? runStart : i, i)
+                            runStart = -1
+                        }
                         previousIsWord = false
                         wordStart = nil
-                        if Date() > deadline { return true }
                     }
+                    i += 1
+                }
+                if runStart >= 0 {
+                    runBytes.append(contentsOf: bytes[runStart..<n])
                 }
                 return false
             }
-            if expired { break }
+            if expired {
+                runBytes.removeAll(keepingCapacity: true)
+                candidates = 0
+                break
+            }
         }
-        flush()
+        if candidates != 0, runBytes.count >= 5 {
+            let s = String(decoding: runBytes, as: UTF8.self)
+            applyRules(to: s, candidates: candidates, into: &findings, seen: &seen)
+        }
         return Result(findings: findings)
     }
 
@@ -149,26 +183,26 @@ public enum FlagsScanner {
 
         // Boolean-y trial / pro / premium state. snake_case + camelCase.
         Rule(kind: .trialState, kbArticleID: "flag-trial-state", prefixes: ["is", "ha"],
-             pattern: #"\b(?:is[_]?(?:trial|pro|premium|paid|free|registered|activated|expired)|has[_]?(?:trial|premium|license))\b"#),
+             pattern: #"\b(?:is[_]?(?:[tT]rial|[pP]ro|[pP]remium|[pP]aid|[fF]ree|[rR]egistered|[aA]ctivated|[eE]xpired)|has[_]?(?:[tT]rial|[pP]remium|[lL]icense))\b"#),
         Rule(kind: .trialState, kbArticleID: "flag-trial-state", prefixes: ["Is"],
              pattern: #"\bIs(?:Trial|Pro|Premium|Paid|Registered|Activated|Expired|InTrial|TrialActive)\b"#),
 
         // Trial expiry / day counters.
         Rule(kind: .trialExpiry, kbArticleID: "flag-trial-expiry", prefixes: ["tr", "da"],
-             pattern: #"\b(?:trial[_]?(?:days|end|start|expir(?:y|es|ed|ation)|remaining)|days[_]?(?:remaining|left)|trialEnd|trialStart|trialExpir\w*)\b"#),
+             pattern: #"\b(?:trial[_]?(?:[dD]ays|[eE]nd|[sS]tart|[eE]xpir(?:y|es|ed|ation)|[rR]emaining)|days[_]?(?:[rR]emaining|[lL]eft)|trialEnd|trialStart|trialExpir\w*)\b"#),
 
         // Subscription state.
         Rule(kind: .subscription, kbArticleID: "flag-subscription", prefixes: ["su"],
-             pattern: #"\bsubscription[_]?(?:status|state|expir\w*|renewal|period|tier|plan)\b"#),
+             pattern: #"\bsubscription[_]?(?:[sS]tatus|[sS]tate|[eE]xpir\w*|[rR]enewal|[pP]eriod|[tT]ier|[pP]lan)\b"#),
 
         // License keys / activation codes (the *names*, not the values —
         // SecretsScanner handles values).
         Rule(kind: .licenseKey, kbArticleID: "flag-license-key", prefixes: ["li", "ac", "re"],
-             pattern: #"\b(?:license|activation|registration)[_]?(?:key|code|token|id)\b"#),
+             pattern: #"\b(?:license|activation|registration)[_]?(?:[kK]ey|[cC]ode|[tT]oken|[iI]d|ID)\b"#),
 
         // Pro / Premium / Tier-related flags.
         Rule(kind: .proPremium, kbArticleID: "flag-pro-premium", prefixes: ["pr", "pa"],
-             pattern: #"\b(?:pro[_]?(?:feature|mode|user|version|enabled)|premium[_]?(?:feature|mode|user|tier|enabled)|paid[_]?(?:feature|user|tier))\b"#),
+             pattern: #"\b(?:pro[_]?(?:[fF]eature|[mM]ode|[uU]ser|[vV]ersion|[eE]nabled)|premium[_]?(?:[fF]eature|[mM]ode|[uU]ser|[tT]ier|[eE]nabled)|paid[_]?(?:[fF]eature|[uU]ser|[tT]ier))\b"#),
 
         // ─── Feature flag platforms ────────────────────────────────────────
 
@@ -198,7 +232,7 @@ public enum FlagsScanner {
         // ─── Debug / dev / internal-only ───────────────────────────────────
 
         Rule(kind: .debugFlag, kbArticleID: "flag-debug", prefixes: ["DE", "is", "de", "kD"],
-             pattern: #"\b(?:DEBUG[_]?(?:MODE|ENABLED|BUILD)|isDebug\w*|debug[_]?mode|debug[_]?enabled|kDebug\w+)\b"#),
+             pattern: #"\b(?:DEBUG[_]?(?:MODE|ENABLED|BUILD)|isDebug\w*|debug[_]?(?:[mM]ode|[eE]nabled)|kDebug\w+)\b"#),
         Rule(kind: .internalOnly, kbArticleID: "flag-internal-only", prefixes: ["in", "st", "em"],
              pattern: #"\b(?:internal[_]?(?:only|build|user|tier|feature)|staff[_]?(?:only|user|mode)|employee[_]?(?:only|build))\b"#)
     ]
