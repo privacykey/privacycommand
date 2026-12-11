@@ -494,19 +494,23 @@ public enum MachOInspector {
             switch cmd {
             case LC_RPATH:
                 // rpath_command: cmd(4) cmdsize(4) path_offset(4) path(...)
-                let pathOff = u32(cursor + 8)
-                let strStart = cursor + Int(pathOff)
-                let strEnd = cursor + Int(cmdSize)
-                if strStart >= cursor + 12, strEnd <= data.count {
-                    rpaths.append(cString(in: data, from: strStart, until: strEnd))
+                if cmdSize >= 12 {
+                    let pathOff = u32(cursor + 8)
+                    let strStart = cursor + Int(pathOff)
+                    let strEnd = cursor + Int(cmdSize)
+                    if strStart >= cursor + 12, strStart < strEnd, strEnd <= data.count {
+                        rpaths.append(cString(in: data, from: strStart, until: strEnd))
+                    }
                 }
             case LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LOAD_UPWARD_DYLIB:
                 // dylib_command: cmd cmdsize dylib_struct{name_offset(4) timestamp(4) current_ver(4) compat_ver(4)}
-                let nameOff = u32(cursor + 8)
-                let strStart = cursor + Int(nameOff)
-                let strEnd = cursor + Int(cmdSize)
-                if strStart >= cursor + 24, strEnd <= data.count {
-                    dylibs.append(cString(in: data, from: strStart, until: strEnd))
+                if cmdSize >= 24 {
+                    let nameOff = u32(cursor + 8)
+                    let strStart = cursor + Int(nameOff)
+                    let strEnd = cursor + Int(cmdSize)
+                    if strStart >= cursor + 24, strStart < strEnd, strEnd <= data.count {
+                        dylibs.append(cString(in: data, from: strStart, until: strEnd))
+                    }
                 }
             case LC_ENCRYPTION_INFO, LC_ENCRYPTION_INFO_64:
                 // encryption_info_command: cmd cmdsize cryptoff cryptsize cryptid [pad]
@@ -583,12 +587,15 @@ public enum MachOInspector {
             return swap ? raw.byteSwapped : raw
         }
 
-        let LC_SYMTAB: UInt32 = 0x2
+        let LC_SYMTAB: UInt32   = 0x2
+        let LC_DYSYMTAB: UInt32 = 0xB
         let ncmds = u32(16)
         var cursor = headerSize
 
         var symoff: UInt32 = 0, nsyms: UInt32 = 0, stroff: UInt32 = 0, strsize: UInt32 = 0
-        var found = false
+        var foundSymtab = false
+        var iundefsym: UInt32 = 0, nundefsym: UInt32 = 0
+        var foundDysymtab = false
         for _ in 0..<Int(ncmds) {
             guard headerData.count >= cursor + 8 else { break }
             let cmd = u32(cursor)
@@ -599,28 +606,53 @@ public enum MachOInspector {
                 nsyms   = u32(cursor + 12)
                 stroff  = u32(cursor + 16)
                 strsize = u32(cursor + 20)
-                found = true
-                break
+                foundSymtab = true
+            } else if cmd == LC_DYSYMTAB, cmdSize >= 80 {
+                // dysymtab_command: cmd(0) cmdsize(4) ilocalsym(8) nlocalsym(12)
+                //                   iextdefsym(16) nextdefsym(20) iundefsym(24) nundefsym(28)
+                iundefsym = u32(cursor + 24)
+                nundefsym = u32(cursor + 28)
+                foundDysymtab = true
             }
+            if foundSymtab && foundDysymtab { break }
             cursor += Int(cmdSize)
         }
-        guard found, nsyms > 0, strsize > 0 else { return [] }
+        guard foundSymtab, nsyms > 0, strsize > 0 else { return [] }
 
         let nlistSize = is64 ? 16 : 12
         guard sliceOffset < fileSize,
               UInt64(symoff) < fileSize - sliceOffset,
               UInt64(stroff) < fileSize - sliceOffset else { return [] }
-        let symBase = sliceOffset + UInt64(symoff)
+        let symTableBase = sliceOffset + UInt64(symoff)
         let strBase = sliceOffset + UInt64(stroff)
 
-        let maxSymBytes = min(UInt64(nsyms) * UInt64(nlistSize), fileSize - symBase, 32 * 1024 * 1024)
+        // When LC_DYSYMTAB is present and in bounds, seek directly to the
+        // undefined-symbol range [iundefsym ..< iundefsym + nundefsym] so huge
+        // unstripped binaries (>2.1M local/defined symbols) don't silently
+        // truncate before imports and we avoid reading unrelated nlist entries.
+        let readStartIndex: UInt64
+        let readSymCount: UInt32
+        if foundDysymtab, UInt64(iundefsym) + UInt64(nundefsym) <= UInt64(nsyms) {
+            if nundefsym == 0 { return [] }
+            readStartIndex = UInt64(iundefsym)
+            readSymCount = nundefsym
+        } else {
+            readStartIndex = 0
+            readSymCount = nsyms
+        }
+
+        let startByteOffset = readStartIndex * UInt64(nlistSize)
+        guard startByteOffset < fileSize - symTableBase else { return [] }
+        let symBase = symTableBase + startByteOffset
+
+        let maxSymBytes = min(UInt64(readSymCount) * UInt64(nlistSize), fileSize - symBase, 32 * 1024 * 1024)
         let maxStrBytes = min(UInt64(strsize), fileSize - strBase, 64 * 1024 * 1024)
         guard let symData = readRange(handle, offset: symBase, count: Int(maxSymBytes)),
               let strData = readRange(handle, offset: strBase, count: Int(maxStrBytes)),
               !symData.isEmpty, !strData.isEmpty else { return [] }
 
         return safeWalk(symData: symData, strData: strData, swap: swap,
-                        nsyms: nsyms, nlistSize: nlistSize, limit: limit)
+                        nsyms: readSymCount, nlistSize: nlistSize, limit: limit)
     }
 
     private static func safeWalk(symData: Data, strData: Data, swap: Bool,

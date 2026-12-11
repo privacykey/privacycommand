@@ -36,6 +36,7 @@ final class FsUsageRunner {
     }
 
     func start() throws {
+        if lock.withLock({ stopped }) { return }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/fs_usage")
         process.arguments = ["-w", "-f", "filesys", String(pid)]
@@ -71,9 +72,20 @@ final class FsUsageRunner {
         }
 
         try process.run()
-        lock.withLock {
+        let alreadyStopped = lock.withLock { () -> Bool in
+            if self.stopped {
+                return true
+            }
             self.outHandle = handle
             self.process = process
+            return false
+        }
+        if alreadyStopped {
+            handle.readabilityHandler = nil
+            if process.isRunning {
+                process.terminate()
+            }
+            return
         }
         onLog("fs_usage started for pid \(pid)")
     }

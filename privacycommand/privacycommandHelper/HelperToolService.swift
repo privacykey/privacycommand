@@ -26,9 +26,9 @@ final class HelperToolListenerDelegate: NSObject, NSXPCListenerDelegate {
 
 final class HelperToolService: NSObject, HelperToolProtocol {
     private let connection: NSXPCConnection
+    private let connectionID = UUID()
     private let stateLock = NSLock()
     private var fsUsageRunner: FsUsageRunner?
-    private var installedKillSwitch = false
     /// Shared across the helper's lifetime — a single instance owns
     /// the pf anchor file and synchronizes install/remove across clients.
     private static let killSwitch = PfctlKillSwitch()
@@ -39,17 +39,13 @@ final class HelperToolService: NSObject, HelperToolProtocol {
     }
 
     func invalidate() {
-        let (runner, shouldRemoveKillSwitch) = stateLock.withLock { () -> (FsUsageRunner?, Bool) in
+        let runner = stateLock.withLock { () -> FsUsageRunner? in
             let r = fsUsageRunner
             fsUsageRunner = nil
-            let ks = installedKillSwitch
-            installedKillSwitch = false
-            return (r, ks)
+            return r
         }
         runner?.stop()
-        if shouldRemoveKillSwitch {
-            try? Self.killSwitch.remove()
-        }
+        try? Self.killSwitch.removeIfLastOwner(connectionID)
     }
 
     private var remoteReceiver: HelperToolEventReceiver? {
@@ -131,8 +127,7 @@ final class HelperToolService: NSObject, HelperToolProtocol {
     func installNetworkKillSwitch(addresses: [String],
                                   reply: @escaping (Bool, String?) -> Void) {
         do {
-            try Self.killSwitch.install(addresses: addresses)
-            stateLock.withLock { installedKillSwitch = true }
+            try Self.killSwitch.install(addresses: addresses, owner: connectionID)
             reply(true, nil)
         } catch {
             reply(false, error.localizedDescription)
@@ -142,7 +137,6 @@ final class HelperToolService: NSObject, HelperToolProtocol {
     func removeNetworkKillSwitch(reply: @escaping (Bool, String?) -> Void) {
         do {
             try Self.killSwitch.remove()
-            stateLock.withLock { installedKillSwitch = false }
             reply(true, nil)
         } catch {
             reply(false, error.localizedDescription)
@@ -154,7 +148,6 @@ final class HelperToolService: NSObject, HelperToolProtocol {
         // Best-effort tear-down of any kill-switch we installed so we
         // don't leave the user with a half-blocked machine.
         try? Self.killSwitch.remove()
-        stateLock.withLock { installedKillSwitch = false }
         invalidate()
         reply()
     }

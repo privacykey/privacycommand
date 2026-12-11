@@ -67,12 +67,17 @@ public struct HomebrewCaskInventory: Sendable {
         public let installedVersion: String?
         public let availableVersion: String?
         public let reason: String
+        /// True when the cask failed metadata/app discovery (e.g. `brew info`
+        /// returned nothing or its expected `.app`/suite/`.pkg` couldn't be
+        /// located), as opposed to an expected non-app cask (fonts, binaries).
+        public let discoveryFailed: Bool
 
-        public init(token: String, installedVersion: String?, availableVersion: String?, reason: String) {
+        public init(token: String, installedVersion: String?, availableVersion: String?, reason: String, discoveryFailed: Bool = false) {
             self.token = token
             self.installedVersion = installedVersion
             self.availableVersion = availableVersion
             self.reason = reason
+            self.discoveryFailed = discoveryFailed
         }
     }
 
@@ -299,8 +304,9 @@ public struct HomebrewCaskInventory: Sendable {
         guard let brew = Self.brewExecutable() else { throw InventoryError.brewNotFound }
 
         // One call covers casks and formulae, matching what `brew upgrade` sees.
+        // Give cold Homebrew index refreshes a generous 300s budget.
         progress?("Asking Homebrew what's outdated (it may refresh its package index first)")
-        let outdatedJSON = try Self.run(brew, ["outdated", "--json=v2"] + (greedy ? ["--greedy"] : []))
+        let outdatedJSON = try Self.run(brew, ["outdated", "--json=v2"] + (greedy ? ["--greedy"] : []), timeout: 300)
         let outdated = try Self.parseOutdated(outdatedJSON)
         let formulae = Self.parseOutdatedFormulae(outdatedJSON)
 
@@ -318,8 +324,10 @@ public struct HomebrewCaskInventory: Sendable {
         // they don't pay two sequential Ruby/Homebrew startup costs.
         progress?("Finding the installed apps for \(outdated.count) outdated cask\(outdated.count == 1 ? "" : "s")")
         final class BrewBox: @unchecked Sendable {
+            let lock = NSLock()
             var greedyOnly: [String] = []
             var infoJSON = Data()
+            var infoError: Error?
         }
         let brewBox = BrewBox()
         let tokens = outdated.map(\.token)
@@ -332,16 +340,26 @@ public struct HomebrewCaskInventory: Sendable {
                 defer { brewGroup.leave() }
                 if let greedyJSON = try? Self.run(brew, ["outdated", "--cask", "--greedy", "--json=v2"]),
                    let all = try? Self.parseOutdated(greedyJSON) {
-                    brewBox.greedyOnly = all.map(\.token).filter { !regularTokens.contains($0) }
+                    let filtered = all.map(\.token).filter { !regularTokens.contains($0) }
+                    brewBox.lock.withLock { brewBox.greedyOnly = filtered }
                 }
             }
         }
         brewGroup.enter()
         brewQueue.async {
             defer { brewGroup.leave() }
-            brewBox.infoJSON = (try? Self.run(brew, ["info", "--cask", "--json=v2"] + tokens)) ?? Data()
+            do {
+                let data = try Self.run(brew, ["info", "--cask", "--json=v2"] + tokens)
+                brewBox.lock.withLock { brewBox.infoJSON = data }
+            } catch {
+                brewBox.lock.withLock { brewBox.infoError = error }
+            }
         }
         brewGroup.wait()
+
+        if let infoError = brewBox.infoError {
+            throw infoError
+        }
 
         let greedyOnly = brewBox.greedyOnly
         let infoJSON = brewBox.infoJSON
@@ -367,41 +385,42 @@ public struct HomebrewCaskInventory: Sendable {
                     declaredSHA256: digests[cask.token]))
             case .failure(let why):
                 skipped.append(SkippedCask(token: cask.token, installedVersion: cask.installedVersion,
-                                           availableVersion: cask.availableVersion, reason: why.reason))
+                                           availableVersion: cask.availableVersion, reason: why.reason,
+                                           discoveryFailed: why.discoveryFailed))
             }
         }
         return OutdatedScan(targets: targets, skipped: skipped,
                             outdatedFormulae: formulae, greedyOnlyCasks: greedyOnly)
     }
 
-    private struct ResolvedApp { let app: URL; let pkgPath: String? }
-    private struct Unresolved: Error { let reason: String }
+    struct ResolvedApp { let app: URL; let pkgPath: String? }
+    struct Unresolved: Error { let reason: String; let discoveryFailed: Bool }
 
     /// Find the installed `.app` for one cask, or say why there isn't one.
-    private static func resolveInstalledApp(_ install: CaskInstall?, token: String)
+    static func resolveInstalledApp(_ install: CaskInstall?, token: String)
         -> Result<ResolvedApp, Unresolved> {
         let fm = FileManager.default
         switch install {
         case .none:
-            return .failure(Unresolved(reason: "brew info returned nothing for it"))
+            return .failure(Unresolved(reason: "brew info returned nothing for it", discoveryFailed: true))
         case .app(let url):
             guard fm.fileExists(atPath: url.path) else {
-                return .failure(Unresolved(reason: "its app isn't at \(url.path) (moved or deleted?)"))
+                return .failure(Unresolved(reason: "its app isn't at \(url.path) (moved or deleted?)", discoveryFailed: true))
             }
             return .success(ResolvedApp(app: url, pkgPath: nil))
         case .suite(let dir):
             guard let app = DMGMounter.firstAppBundle(in: dir) else {
-                return .failure(Unresolved(reason: "no app found in its suite folder \(dir.path)"))
+                return .failure(Unresolved(reason: "no app found in its suite folder \(dir.path)", discoveryFailed: true))
             }
             return .success(ResolvedApp(app: app, pkgPath: nil))
         case .pkg(let receipts, let pkgPath, let names):
             let candidates = installedApps(forReceipts: receipts)
             guard let app = choosePrimaryApp(candidates, names: names, token: token) else {
-                return .failure(Unresolved(reason: "installs with a .pkg, and none of its installed apps were found"))
+                return .failure(Unresolved(reason: "installs with a .pkg, and none of its installed apps were found", discoveryFailed: true))
             }
             return .success(ResolvedApp(app: app, pkgPath: pkgPath))
         case .other(let kinds):
-            return .failure(Unresolved(reason: skipReason(forKinds: kinds)))
+            return .failure(Unresolved(reason: skipReason(forKinds: kinds), discoveryFailed: false))
         }
     }
 
@@ -501,14 +520,22 @@ public struct HomebrewCaskInventory: Sendable {
         proc.terminationHandler = { _ in exited.signal() }
         try proc.run()
         let outReader = ProcessRunner.PipeReader(stdout, label: "privacycommand.brew.stdout")
-        if exited.wait(timeout: .now() + timeout) == .timedOut, proc.isRunning {
-            proc.terminate()
-            if exited.wait(timeout: .now() + .milliseconds(200)) == .timedOut, proc.isRunning {
-                kill(proc.processIdentifier, SIGKILL)
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            if proc.isRunning {
+                proc.terminate()
+                if exited.wait(timeout: .now() + .milliseconds(200)) == .timedOut, proc.isRunning {
+                    kill(proc.processIdentifier, SIGKILL)
+                }
+                proc.waitUntilExit()
             }
-            proc.waitUntilExit()
+            outReader.cancel()
+            throw RunError.timedOut(seconds: timeout)
         }
-        return outReader.finish(timeout: 2).data
+        let finished = outReader.finish(timeout: 2)
+        guard finished.completed else {
+            throw RunError.timedOut(seconds: timeout)
+        }
+        return finished.data
     }
 
     /// Lightweight thread-safe cancellation flag shared with long-running
@@ -561,6 +588,9 @@ public struct HomebrewCaskInventory: Sendable {
         let exited = DispatchSemaphore(value: 0)
         proc.terminationHandler = { _ in exited.signal() }
         do { try proc.run() } catch { throw RunError.launchFailed(error.localizedDescription) }
+        let childPID = proc.processIdentifier
+        FetchCleanupRegistry.shared.registerProcess(childPID)
+        defer { FetchCleanupRegistry.shared.unregisterProcess(childPID) }
 
         // Drain both pipes concurrently on dedicated private serial queues so
         // neither buffer can fill and wedge the child.
@@ -616,6 +646,9 @@ public struct HomebrewCaskInventory: Sendable {
         let exited = DispatchSemaphore(value: 0)
         proc.terminationHandler = { _ in exited.signal() }
         do { try proc.run() } catch { throw RunError.launchFailed(error.localizedDescription) }
+        let childPID = proc.processIdentifier
+        FetchCleanupRegistry.shared.registerProcess(childPID)
+        defer { FetchCleanupRegistry.shared.unregisterProcess(childPID) }
 
         let outReader = ProcessRunner.PipeReader(outPipe, label: "privacycommand.brew.stall.stdout")
         let errReader = ProcessRunner.PipeReader(errPipe, label: "privacycommand.brew.stall.stderr")
