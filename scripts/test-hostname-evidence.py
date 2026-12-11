@@ -479,7 +479,44 @@ int main(void) {
     assert names["www.apple.com"]["metadataOnly"] and names["www.apple.com"]["region"] == "XML document type"
     assert not any(m["region"] in ("Entitlements", "Code signature") and m["bare"] for m in main["matches"])
 
+    # Verify gated discovery-failure exit status: failed brew info holds (exit 3),
+    # while genuine empty outdated and non-app font casks still exit 0.
+    def run_gated_brew(stub_source, cli_args):
+        prefix = root / f"brew-gate-{abs(hash((stub_source, tuple(cli_args))))}"
+        (prefix / "bin").mkdir(parents=True, exist_ok=True)
+        stub = prefix / "bin/brew"
+        stub.write_text("#!/usr/bin/env python3\n" + stub_source)
+        stub.chmod(0o755)
+        env = dict(os.environ, HOMEBREW_PREFIX=str(prefix))
+        return subprocess.run([str(binary), *cli_args], env=env, capture_output=True, text=True)
 
+    info_fail_stub = (
+        "import json, sys\n"
+        "if sys.argv[1] == 'outdated':\n"
+        "    print(json.dumps({'formulae': [], 'casks': [{'name': 'broken-app', 'installed_versions': ['1.0'], 'current_version': '2.0'}]}))\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    for cli_args in (["preview", "--fetch", "--max-risk", "medium", "--json"],
+                     ["upgrade", "--dry-run", "--max-risk", "medium", "--json"]):
+        res = run_gated_brew(info_fail_stub, cli_args)
+        assert res.returncode == 3, (cli_args, res.returncode, res.stdout, res.stderr)
+        rows = json.loads(res.stdout)
+        assert len(rows) == 1 and rows[0]["token"] == "broken-app" and rows[0]["gate"]["decision"] == "held", rows
+
+    empty_stub = "import json\nprint(json.dumps({'formulae': [], 'casks': []}))\n"
+    res = run_gated_brew(empty_stub, ["preview", "--fetch", "--max-risk", "medium", "--json"])
+    assert res.returncode == 0 and json.loads(res.stdout) == [], (res.returncode, res.stdout, res.stderr)
+
+    font_stub = (
+        "import json, sys\n"
+        "if sys.argv[1] == 'outdated':\n"
+        "    print(json.dumps({'formulae': [], 'casks': [{'name': 'font-inter', 'installed_versions': ['1.0'], 'current_version': '2.0'}]}))\n"
+        "elif sys.argv[1] == 'info':\n"
+        "    print(json.dumps({'casks': [{'token': 'font-inter', 'artifacts': [{'font': ['Inter.ttf']}]}]}))\n"
+    )
+    res = run_gated_brew(font_stub, ["preview", "--fetch", "--max-risk", "medium", "--json"])
+    assert res.returncode == 0 and "gate" not in json.loads(res.stdout)[0], (res.returncode, res.stdout, res.stderr)
 
 
 if __name__ == "__main__":

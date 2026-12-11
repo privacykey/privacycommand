@@ -1,6 +1,10 @@
 # Explaining a destination in a Mac app upgrade
 
-**Status — proposed for review.** An upgrade introduces a hostname. A reviewer wants to know which component contains it, what the surrounding code suggests, and whether that changes the installation decision. The inputs are a public Mac app or DMG and, for an upgrade comparison, the installed build or a second public release.
+**Status — First delivery shipped in 0.3.0; optional REA pilot and review-file handoff remain open decisions.** An upgrade introduces a hostname. A reviewer wants to know which component contains it, what the surrounding code suggests, and whether that changes the installation decision. The inputs are a public Mac app or DMG and, for an upgrade comparison, the installed build or a second public release.
+
+> **Decision record:** The Swift attribution index, upgrade diff attribution, built-in instruction/function inspector, and runtime/export evidence labels below were implemented in PrivacyCommand 0.3.0. Two follow-up decisions remain open for future work:
+> 1. Whether a local REA/Hopper pilot explains unresolved destinations better than the built-in inspector baseline.
+> 2. Whether to add a portable CLI-to-desktop review-file handoff beyond `privacycommand inspect` and desktop History.
 
 ## The review experience
 
@@ -39,7 +43,7 @@ flowchart TD
 
 The [static analyzer](../privacycommand/Sources/privacycommandCore/Analysis/StaticAnalyzer.swift) already scans embedded binaries and resources, then merges their domains. Its automatic call-site map covers the main executable. The [report differ](../privacycommand/Sources/privacycommandCore/Reporting/ReportDiffer.swift) compares domains and networking functions separately. The desktop already [opens Hopper](../privacycommand/Sources/privacycommand/Views/DisassemblerLauncher.swift) and offers [Ghidra decompilation](../privacycommand/Sources/privacycommand/Views/DisassemblySummaryView.swift). REA would return evidence to the selected finding.
 
-## First delivery — attribution in Swift
+## First delivery — attribution in Swift (delivered in 0.3.0)
 
 - The first delivery indexes **DNS hostnames**. Apply the same host validation and normalization to bare hostnames and the host of every HTTP(S) URL in both the [binary scanner](../privacycommand/Sources/privacycommandCore/Analysis/BinaryStringScanner.swift) and [resource scanner](../privacycommand/Sources/privacycommandCore/Analysis/EmbeddedResourceScanner.swift). An explicit port is optional occurrence metadata. IP literals are addresses, outside the hostname index. Exclude user information, URL queries and fragments from these evidence records. Derive the new index alongside the existing scoring inputs.
 - For each file and hostname, keep the enclosing component, bundle-relative path, source kind, encoding, first available byte offset or plist key path, and count. Identify signature metadata when the offset supports it; a certificate URL belongs to that region. Distinguish a new hostname from a known one newly found in another component. Use a unique, corroborated signing or bundle identity to flag a possible move across paths; leave ambiguous matches unresolved.

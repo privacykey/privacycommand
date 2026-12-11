@@ -369,20 +369,26 @@ enum PreviewCommand {
             }
         }
 
-        exit(exitStatus(results, gated: threshold != nil, brewFailed: brewFailed))
+        exit(exitStatus(results, skipped: scan?.skipped ?? [],
+                        gated: threshold != nil, brewFailed: brewFailed))
     }
 
     /// 0 when nothing is left held (and brew succeeded); 1 when a brew upgrade
-    /// failed; 3 when a cask is still held for review after everything ran.
+    /// failed; 3 when a cask is still held for review after everything ran
+    /// (including any outdated cask whose metadata lookup or app resolution failed).
     /// Without --max-risk the command is inform-only and always exits 0.
-    static func exitStatus(_ results: [Result], gated: Bool, brewFailed: Bool) -> Int32 {
+    static func exitStatus(_ results: [Result],
+                           skipped: [HomebrewCaskInventory.SkippedCask] = [],
+                           gated: Bool,
+                           brewFailed: Bool) -> Int32 {
         guard gated else { return 0 }
         if brewFailed { return 1 }
         let stillHeld = results.contains { r in
             guard let d = r.decision, !d.cleared else { return false }
             return r.upgradeStatus != .upgraded
         }
-        return stillHeld ? 3 : 0
+        let discoveryHeld = skipped.contains(where: \.discoveryFailed)
+        return (stillHeld || discoveryHeld) ? 3 : 0
     }
 
     /// Restrict a scan to the named casks, with a note for each that isn't
@@ -740,7 +746,27 @@ enum PreviewCommand {
 
         var anyFailed = false
         for i in toUpgrade {
-            guard let token = token(of: results[i].target) else { continue }
+            guard case let .brewCask(token, _, expectedVersion) = results[i].target.source else { continue }
+            do {
+                let current = try HomebrewCaskInventory.currentCaskIdentity(token: token)
+                if let mismatch = HomebrewUpgrader.verifyIdentity(
+                    token: token,
+                    expectedVersion: expectedVersion,
+                    expectedSHA256: results[i].target.declaredSHA256,
+                    current: current
+                ) {
+                    FileHandle.standardError.write(Data("\(mismatch)\n".utf8))
+                    results[i].upgradeStatus = .failed
+                    anyFailed = true
+                    continue
+                }
+            } catch {
+                let why = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                FileHandle.standardError.write(Data("Refusing to upgrade \(token): couldn't recheck cask metadata (\(why))\n".utf8))
+                results[i].upgradeStatus = .failed
+                anyFailed = true
+                continue
+            }
             let command = HomebrewUpgrader.commandLine(casks: [token], greedy: greedy)
             if json {
                 FileHandle.standardError.write(Data("Running \(command)\n".utf8))
@@ -818,7 +844,11 @@ enum PreviewCommand {
                 if let i = s.installedVersion, let a = s.availableVersion {
                     head += "  \(displayVersion(i)) → \(displayVersion(a))"
                 }
-                print(ansi.paint(head + "  —  " + s.reason, .dim))
+                if threshold != nil && s.discoveryFailed {
+                    print(ansi.paint(head + "  —  held: " + s.reason, .red))
+                } else {
+                    print(ansi.paint(head + "  —  " + s.reason, .dim))
+                }
             }
             if threshold != nil {
                 print("  " + HomebrewUpgrader.commandLine(casks: skipped.map(\.token), greedy: greedy))
@@ -852,7 +882,8 @@ enum PreviewCommand {
         if let threshold {
             let decided = all.filter { $0.decision != nil }
             let cleared = decided.filter { $0.decision?.cleared == true }
-            let held = decided.count - cleared.count
+            let discoveryHeld = (scan?.skipped ?? []).filter(\.discoveryFailed).count
+            let held = decided.count - cleared.count + discoveryHeld
             let basis = fetched ? "the incoming build" : "the installed build"
             print("")
             print("Gate: cleared when risk ≤ \(threshold.description), judged on \(basis).")
@@ -1082,10 +1113,20 @@ enum PreviewCommand {
                 upgrade: r.upgradeStatus?.rawValue)
         }
         entries += skipped.map { s in
-            JSONEntry(name: s.token, path: nil, source: "brew-cask", token: s.token,
-                      installedVersion: s.installedVersion, availableVersion: s.availableVersion,
-                      summary: nil, error: nil, skippedReason: s.reason, fetched: nil,
-                      gate: nil, upgrade: nil)
+            let skippedGate: GateJSON?
+            if let threshold, s.discoveryFailed {
+                skippedGate = GateJSON(
+                    decision: "held",
+                    reason: "couldn't inspect cask — \(s.reason)",
+                    score: nil, tier: nil, basis: nil,
+                    maxRisk: threshold.maxScore)
+            } else {
+                skippedGate = nil
+            }
+            return JSONEntry(name: s.token, path: nil, source: "brew-cask", token: s.token,
+                             installedVersion: s.installedVersion, availableVersion: s.availableVersion,
+                             summary: nil, error: nil, skippedReason: s.reason, fetched: nil,
+                             gate: skippedGate, upgrade: nil)
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]

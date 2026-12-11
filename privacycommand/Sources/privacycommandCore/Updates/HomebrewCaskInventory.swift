@@ -67,12 +67,30 @@ public struct HomebrewCaskInventory: Sendable {
         public let installedVersion: String?
         public let availableVersion: String?
         public let reason: String
+        /// True when Homebrew reported the cask as outdated but its metadata
+        /// could not be fetched or its expected app bundle could not be found,
+        /// so `--max-risk` must hold it rather than treating it as a non-app skip.
+        public let discoveryFailed: Bool
 
-        public init(token: String, installedVersion: String?, availableVersion: String?, reason: String) {
+        public init(token: String, installedVersion: String?, availableVersion: String?,
+                    reason: String, discoveryFailed: Bool = false) {
             self.token = token
             self.installedVersion = installedVersion
             self.availableVersion = availableVersion
             self.reason = reason
+            self.discoveryFailed = discoveryFailed
+        }
+    }
+
+    /// The version and declared checksum currently published by Homebrew for a
+    /// cask, used to verify nothing changed between analysis and `brew upgrade`.
+    public struct CaskIdentity: Sendable, Equatable {
+        public let version: String?
+        public let sha256: String?
+
+        public init(version: String?, sha256: String?) {
+            self.version = version
+            self.sha256 = sha256
         }
     }
 
@@ -165,6 +183,33 @@ public struct HomebrewCaskInventory: Sendable {
             if case .app(let url) = $0 { return url }
             return nil
         }
+    }
+
+    /// Parse `brew info --cask --json=v2 <tokens…>` into `token → (version, sha256)`.
+    public static func parseCaskIdentities(_ json: Data) -> [String: CaskIdentity] {
+        let root = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any] ?? [:]
+        let casks = root["casks"] as? [[String: Any]] ?? []
+        var out: [String: CaskIdentity] = [:]
+        for cask in casks {
+            guard let token = cask["token"] as? String else { continue }
+            out[token] = CaskIdentity(
+                version: cask["version"] as? String,
+                sha256: cask["sha256"] as? String)
+        }
+        return out
+    }
+
+    /// Re-query `brew info --cask --json=v2 <token>` without updating taps, so
+    /// `upgrade --max-risk` can confirm the cask version and checksum haven't
+    /// shifted since the build was analyzed.
+    public static func currentCaskIdentity(token: String, timeout: TimeInterval = 30) throws -> CaskIdentity? {
+        guard let brew = brewExecutable() else { throw InventoryError.brewNotFound }
+        let data = try runChecked(
+            brew,
+            ["info", "--cask", "--json=v2", token],
+            timeout: timeout,
+            environmentOverrides: ["HOMEBREW_NO_AUTO_UPDATE": "1"])
+        return parseCaskIdentities(data)[token]
     }
 
     /// Parse `brew info --cask --json=v2 <tokens…>` into `token → how it installs`.
@@ -300,7 +345,10 @@ public struct HomebrewCaskInventory: Sendable {
 
         // One call covers casks and formulae, matching what `brew upgrade` sees.
         progress?("Asking Homebrew what's outdated (it may refresh its package index first)")
-        let outdatedJSON = try Self.run(brew, ["outdated", "--json=v2"] + (greedy ? ["--greedy"] : []))
+        let outdatedJSON = try Self.runChecked(
+            brew,
+            ["outdated", "--json=v2"] + (greedy ? ["--greedy"] : []),
+            timeout: 120)
         let outdated = try Self.parseOutdated(outdatedJSON)
         let formulae = Self.parseOutdatedFormulae(outdatedJSON)
 
@@ -367,7 +415,8 @@ public struct HomebrewCaskInventory: Sendable {
                     declaredSHA256: digests[cask.token]))
             case .failure(let why):
                 skipped.append(SkippedCask(token: cask.token, installedVersion: cask.installedVersion,
-                                           availableVersion: cask.availableVersion, reason: why.reason))
+                                           availableVersion: cask.availableVersion, reason: why.reason,
+                                           discoveryFailed: why.discoveryFailed))
             }
         }
         return OutdatedScan(targets: targets, skipped: skipped,
@@ -375,7 +424,7 @@ public struct HomebrewCaskInventory: Sendable {
     }
 
     private struct ResolvedApp { let app: URL; let pkgPath: String? }
-    private struct Unresolved: Error { let reason: String }
+    private struct Unresolved: Error { let reason: String; let discoveryFailed: Bool }
 
     /// Find the installed `.app` for one cask, or say why there isn't one.
     private static func resolveInstalledApp(_ install: CaskInstall?, token: String)
@@ -383,25 +432,25 @@ public struct HomebrewCaskInventory: Sendable {
         let fm = FileManager.default
         switch install {
         case .none:
-            return .failure(Unresolved(reason: "brew info returned nothing for it"))
+            return .failure(Unresolved(reason: "brew info returned nothing for it", discoveryFailed: true))
         case .app(let url):
             guard fm.fileExists(atPath: url.path) else {
-                return .failure(Unresolved(reason: "its app isn't at \(url.path) (moved or deleted?)"))
+                return .failure(Unresolved(reason: "its app isn't at \(url.path) (moved or deleted?)", discoveryFailed: true))
             }
             return .success(ResolvedApp(app: url, pkgPath: nil))
         case .suite(let dir):
             guard let app = DMGMounter.firstAppBundle(in: dir) else {
-                return .failure(Unresolved(reason: "no app found in its suite folder \(dir.path)"))
+                return .failure(Unresolved(reason: "no app found in its suite folder \(dir.path)", discoveryFailed: true))
             }
             return .success(ResolvedApp(app: app, pkgPath: nil))
         case .pkg(let receipts, let pkgPath, let names):
             let candidates = installedApps(forReceipts: receipts)
             guard let app = choosePrimaryApp(candidates, names: names, token: token) else {
-                return .failure(Unresolved(reason: "installs with a .pkg, and none of its installed apps were found"))
+                return .failure(Unresolved(reason: "installs with a .pkg, and none of its installed apps were found", discoveryFailed: true))
             }
             return .success(ResolvedApp(app: app, pkgPath: pkgPath))
         case .other(let kinds):
-            return .failure(Unresolved(reason: skipReason(forKinds: kinds)))
+            return .failure(Unresolved(reason: skipReason(forKinds: kinds), discoveryFailed: false))
         }
     }
 
@@ -548,10 +597,16 @@ public struct HomebrewCaskInventory: Sendable {
     /// pipe buffer and deadlock), enforcing a wall-clock `timeout`, and throwing
     /// on a non-zero exit — carrying brew's stderr. Use for commands whose
     /// failure must be surfaced (notably `brew fetch`).
-    static func runChecked(_ executable: URL, _ args: [String], timeout: TimeInterval) throws -> Data {
+    static func runChecked(_ executable: URL, _ args: [String], timeout: TimeInterval,
+                           environmentOverrides: [String: String] = [:]) throws -> Data {
         let proc = Process()
         proc.executableURL = executable
         proc.arguments = args
+        if !environmentOverrides.isEmpty {
+            var env = ProcessInfo.processInfo.environment
+            for (k, v) in environmentOverrides { env[k] = v }
+            proc.environment = env
+        }
         let outPipe = Pipe(), errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe

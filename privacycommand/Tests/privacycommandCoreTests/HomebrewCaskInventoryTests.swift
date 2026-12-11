@@ -36,6 +36,32 @@ final class HomebrewCaskInventoryTests: XCTestCase {
         XCTAssertTrue(try HomebrewCaskInventory.parseOutdated(json).isEmpty)
     }
 
+    func testParseCaskIdentitiesExtractsVersionAndSHA256() {
+        let json = """
+        {
+          "casks": [
+            {"token":"maccy","version":"2.8.0","sha256":"abcdef"},
+            {"token":"unpinned","version":"1.0","sha256":"no_check"}
+          ]
+        }
+        """.data(using: .utf8)!
+        let ids = HomebrewCaskInventory.parseCaskIdentities(json)
+        XCTAssertEqual(ids["maccy"], .init(version: "2.8.0", sha256: "abcdef"))
+        XCTAssertEqual(ids["unpinned"], .init(version: "1.0", sha256: "no_check"))
+        XCTAssertNil(ids["missing"])
+    }
+
+    func testSkippedCaskDefaultsDiscoveryFailedFalse() {
+        let expected = HomebrewCaskInventory.SkippedCask(
+            token: "font-inter", installedVersion: "1.0", availableVersion: "2.0",
+            reason: "installs fonts, not an app")
+        XCTAssertFalse(expected.discoveryFailed)
+        let failed = HomebrewCaskInventory.SkippedCask(
+            token: "broken", installedVersion: "1.0", availableVersion: "2.0",
+            reason: "brew info returned nothing for it", discoveryFailed: true)
+        XCTAssertTrue(failed.discoveryFailed)
+    }
+
     // MARK: - parseAppTargets
 
     func testParseAppTargetsResolvesPathsWithFallback() {
