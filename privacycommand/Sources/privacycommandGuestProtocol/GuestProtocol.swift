@@ -194,7 +194,10 @@ public enum GuestWireCodec {
                                  decoder: JSONDecoder = .init()) throws
         -> (envelope: GuestEnvelope, bytesConsumed: Int)? {
         guard buffer.count >= 4 else { return nil }
-        let lengthBE: UInt32 = buffer.prefix(4).withUnsafeBytes { $0.load(as: UInt32.self) }
+        let start = buffer.startIndex
+        let lengthBE: UInt32 = buffer[start..<(start + 4)].withUnsafeBytes {
+            $0.loadUnaligned(as: UInt32.self)
+        }
         let length = Int(UInt32(bigEndian: lengthBE))
         // 16 MB hard ceiling — guards against a corrupted prefix
         // making us try to allocate a giant buffer.
@@ -202,7 +205,7 @@ public enum GuestWireCodec {
             throw GuestWireError.frameTooLarge(length)
         }
         guard buffer.count >= 4 + length else { return nil }
-        let body = buffer.subdata(in: 4..<(4 + length))
+        let body = buffer.subdata(in: (start + 4)..<(start + 4 + length))
         let envelope = try decoder.decode(GuestEnvelope.self, from: body)
         return (envelope, 4 + length)
     }

@@ -7,73 +7,267 @@ public struct StaticAnalyzer {
 
     public let privacyDB: PrivacyKeyDatabase
 
-    public init(privacyDB: PrivacyKeyDatabase = .builtin) {
+    private let upgradeCache: UpgradeScanCache?
+
+    public init(privacyDB: PrivacyKeyDatabase = .builtin, upgradeCache: UpgradeScanCache? = nil) {
+        self.upgradeCache = upgradeCache
         self.privacyDB = privacyDB
     }
 
-    public func analyze(bundleAt url: URL,
+    public func analyze(bundleAt url: URL, sourceArtifact: URL? = nil, artifactSHA256: String? = nil,
                         progress: ((String) -> Void)? = nil) throws -> StaticReport {
         let bundle = try AppBundle.resolve(bundleURL: url)
-        return analyze(bundle: bundle, progress: progress)
+        return analyze(bundle: bundle, sourceArtifact: sourceArtifact, artifactSHA256: artifactSHA256, progress: progress)
     }
 
     /// `progress`, when supplied, is called on the calling thread before each
     /// major pass with a short human-readable phase label (e.g. for a CLI
     /// spinner or a GUI progress line). Passing `nil` — the default — keeps the
     /// analyzer's behaviour identical for every existing caller.
-    public func analyze(bundle: AppBundle,
+    public func analyze(bundle: AppBundle, sourceArtifact: URL? = nil, artifactSHA256: String? = nil,
                         progress: ((String) -> Void)? = nil) -> StaticReport {
         progress?("Reading Info.plist & entitlements")
         let plistResult = InfoPlistReader.read(for: bundle, db: privacyDB)
         let entitlements = EntitlementsReader.read(for: bundle)
-        progress?("Checking code signature & notarization")
-        let signing = CodesignWrapper.info(for: bundle)
-        let notarization = CodesignWrapper.notarization(for: bundle)
-        progress?("Scanning frameworks & binary strings")
-        let framework = FrameworkScanner.scan(bundle: bundle)
-        let scan = BinaryStringScanner.scan(
-            executable: bundle.executableURL,
-            symbols: BinaryStringScanner.defaultPrivacySymbols + AntiAnalysisDetector.scanSymbols)
+        let masReceipt = MASReceiptDetector.detect(for: bundle)
         let provenance = ProvenanceReader.read(for: bundle)
-        let updateMechanism = UpdateMechanismDetector.detect(
-            in: bundle, plist: plistResult.raw, scan: scan)
 
-        // New forensic passes — none are in the hot path; each uses bytes
-        // already on disk or shelling to `codesign` (which is fast).
-        // Scan the main executable plus every embedded Mach-O (frameworks,
-        // helpers, XPC services, login items) for hard-coded secrets, so one
-        // buried in a vendored binary is found and attributed to the file it
-        // lives in rather than silently missed. Each finding's sourceFile is a
-        // path relative to the .app ("Contents/MacOS/AppName"). The main
-        // executable goes first so it wins attribution when the same secret
-        // appears in more than one file.
-        progress?("Scanning embedded binaries for secrets")
+        progress?("Analyzing signatures, binaries & resources")
+
+        let mainExec = bundle.executableURL.standardizedFileURL
         let bundleRoot = bundle.url.path
-        func bundleRelative(_ url: URL) -> String {
+        @Sendable func bundleRelative(_ url: URL) -> String {
             let p = url.standardizedFileURL.path
             return p.hasPrefix(bundleRoot + "/")
                 ? String(p.dropFirst(bundleRoot.count + 1))
                 : url.lastPathComponent
         }
-        let mainExec = bundle.executableURL.standardizedFileURL
-        let embeddedMachOs = BundleSigningAuditor.enumerateExecutables(in: bundle.url)
-            .filter { $0.standardizedFileURL != mainExec }
-        let secretFiles = ([mainExec] + embeddedMachOs)
-            .map { (url: $0, label: bundleRelative($0)) }
-        let secrets = SecretsScanner.scan(files: secretFiles).findings
-        progress?("Auditing embedded signatures")
-        let bundleSigning = BundleSigningAuditor.audit(bundle: bundle)
-        // MAS receipt drives the anti-analysis encrypted-segment gate (FairPlay
-        // is expected for App Store apps); AppStoreInfo below reuses it.
-        let masReceipt = MASReceiptDetector.detect(for: bundle)
-        let antiAnalysis = AntiAnalysisDetector.analyse(
-            executable: bundle.executableURL, scan: scan, isMASApp: masReceipt.isMASApp).findings
-        let rpathAudit = RPathAuditor.audit(executable: bundle.executableURL)
-        progress?("Scanning embedded assets & manifests")
-        let embeddedAssets = EmbeddedAssetScanner.scan(bundle: bundle)
-        let privacyManifest = PrivacyManifestReader.read(for: bundle)
-        let notarizationDeep = NotarizationDeepDive.analyse(bundle: bundle)
-        let flagFindings = FlagsScanner.scan(executable: bundle.executableURL).findings
+
+        // Disjoint output slots written by independent concurrent lanes and
+        // read only after `group.wait()`, keeping output 100% deterministic.
+        final class LaneResults: @unchecked Sendable {
+            var signing: CodeSigningInfo?
+            var assessment: ProcessRunner.SyncResult?
+            var stapler: NotarizationDeepDiveReport.ToolOutput?
+            var framework: (frameworks: [FrameworkRef], loginItems: [BundleRef], xpcServices: [BundleRef], helpers: [BundleRef])?
+            var appExtensions: [AppExtensionRef] = []
+            var mainLoadCmds: MachOInspector.LoadCommandsSummary = .empty
+            var rpathAudit: RPathAudit?
+            var embeddedAssets: EmbeddedAssets?
+            var privacyManifest: PrivacyManifest?
+            var importedSymbols: Set<String> = []
+            var flagFindings: [FlagFinding] = []
+            var resourceScan: EmbeddedResourceScanner.Result?
+            var scan: BinaryStringScanner.Result?
+            var mainDigest: (ExecutableIdentity, String)?
+            var netCallSites: (sites: [DisassemblyAnalyzer.NetworkCallSite], note: String?, limit: String?, extra: [String: [DisassemblyAnalyzer.NetworkCallSite]], complete: [String]) = ([], nil, nil, [:], [])
+            var antiAnalysis: [AntiAnalysisDetector.Result.Finding] = []
+            var updateMechanism: UpdateMechanism?
+            var inventoryIncomplete = false
+            var secrets: [SecretFinding] = []
+            var bundleSigning: BundleSigningAudit?
+            var embeddedScan: BinaryStringScanner.Result?
+            var embeddedSamples: [(URL, HostnameSample)] = []
+            var computedArtifactSHA256: String?
+            var computedArtifactNote: String?
+        }
+
+        let lanes = LaneResults()
+        let queue = DispatchQueue(label: "privacycommand.static-analyzer.lanes", qos: .userInitiated, attributes: .concurrent)
+        let group = DispatchGroup()
+        let signingReady = DispatchSemaphore(value: 0)
+        let cache = upgradeCache
+        let mainSymbols = BinaryStringScanner.defaultPrivacySymbols
+            + AntiAnalysisDetector.scanSymbols
+            + SDKFingerprintDatabase.allSymbolPatterns
+        let embeddedSymbols = BinaryStringScanner.defaultPrivacySymbols
+            + SDKFingerprintDatabase.allSymbolPatterns
+        let plistRaw = plistResult.raw
+
+        // Lane 1: Main executable string scan -> disassembly + anti-analysis + update mechanism.
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            autoreleasepool {
+                var mainDigest: (ExecutableIdentity, String)?
+                var identityBudget = ExecutableIdentity.maxFileSize
+                let scan = BinaryStringScanner.scan(
+                    executable: bundle.executableURL,
+                    symbols: mainSymbols,
+                    maxBytes: BinaryStringScanner.defaultExecutableByteLimit,
+                    timeoutSeconds: nil,
+                    remainingIdentityBytes: &identityBudget,
+                    identifyWithoutHits: true,
+                    upgradeCache: cache,
+                    onFullDigest: { mainDigest = ($0, $1) })
+                lanes.scan = scan
+                lanes.mainDigest = mainDigest
+                lanes.netCallSites = StaticAnalyzer.networkCallSites(for: bundle.executableURL, slices: scan.sample.slices)
+                lanes.antiAnalysis = AntiAnalysisDetector.analyse(
+                    executable: bundle.executableURL, scan: scan, isMASApp: masReceipt.isMASApp).findings
+                lanes.updateMechanism = UpdateMechanismDetector.detect(
+                    in: bundle, plist: plistRaw, scan: scan)
+            }
+        }
+
+        // Lane 2: Main code signature (reused by BundleSigningAuditor).
+        group.enter()
+        queue.async {
+            defer {
+                signingReady.signal()
+                group.leave()
+            }
+            autoreleasepool {
+                lanes.signing = CodesignWrapper.info(for: bundle)
+            }
+        }
+
+        // Lane 3: Gatekeeper assessment (spctl subprocess).
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            autoreleasepool {
+                lanes.assessment = CodesignWrapper.assessGatekeeper(bundleURL: bundle.url)
+            }
+        }
+
+        // Lane 4: Notarization stapler validation (xcrun stapler subprocess).
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            autoreleasepool {
+                lanes.stapler = NotarizationDeepDive.staplerValidate(bundleURL: bundle.url)
+            }
+        }
+
+        // Lane 5: Frameworks, app extensions, Mach-O load commands, rpath audit.
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            autoreleasepool {
+                lanes.framework = FrameworkScanner.scan(bundle: bundle)
+                lanes.appExtensions = AppExtensionScanner.scan(bundle: bundle)
+                lanes.mainLoadCmds = MachOInspector.loadCommands(of: bundle.executableURL)
+                lanes.rpathAudit = RPathAuditor.audit(executable: bundle.executableURL)
+            }
+        }
+
+        // Lane 6: Embedded assets, privacy manifest (+ imported symbols), feature flags.
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            autoreleasepool {
+                lanes.embeddedAssets = EmbeddedAssetScanner.scan(bundle: bundle)
+                let manifest = PrivacyManifestReader.read(for: bundle)
+                lanes.privacyManifest = manifest
+                if manifest != nil {
+                    lanes.importedSymbols = Set(MachOInspector.importedSymbols(of: bundle.executableURL))
+                }
+                lanes.flagFindings = FlagsScanner.scan(executable: bundle.executableURL, timeoutSeconds: nil).findings
+            }
+        }
+
+        // Lane 7: Embedded resources (plists/json/strings).
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            autoreleasepool {
+                lanes.resourceScan = EmbeddedResourceScanner.scan(bundle: bundle)
+            }
+        }
+
+        // Lane 8: Source artifact SHA-256 when not pre-supplied.
+        if artifactSHA256 == nil, let sourceArtifact {
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                do { lanes.computedArtifactSHA256 = try ProvenanceReader.sha256(of: sourceArtifact) }
+                catch { lanes.computedArtifactNote = "Artifact SHA-256 could not be read." }
+            }
+        }
+
+        // Lane 9: Enumerate executables once, then fan out secrets, embedded
+        // string scan, and embedded signature audit in parallel.
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            var inventoryIncomplete = false
+            let executables = BundleSigningAuditor.enumerateExecutables(
+                in: bundle.url, onReadError: { inventoryIncomplete = true })
+            lanes.inventoryIncomplete = inventoryIncomplete
+            let resolvedMainPath = mainExec.resolvingSymlinksInPath().path
+            let embeddedMachOs = executables.filter {
+                $0.standardizedFileURL.resolvingSymlinksInPath().path != resolvedMainPath
+            }
+            let sortedEmbedded = embeddedMachOs.sorted { $0.path < $1.path }
+            let secretFiles = ([mainExec] + embeddedMachOs).map { (url: $0, label: bundleRelative($0)) }
+
+            // Sub-lane 9a: Secrets across main + embedded executables (no wall-clock deadline).
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                autoreleasepool {
+                    lanes.secrets = SecretsScanner.scan(files: secretFiles, timeoutSeconds: nil).findings
+                }
+            }
+
+            // Sub-lane 9b: Embedded Mach-O string scan (onFile called in sorted URL order).
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                autoreleasepool {
+                    var samples: [(URL, HostnameSample)] = []
+                    samples.reserveCapacity(sortedEmbedded.count)
+                    let embeddedScan = BinaryStringScanner.scan(
+                        executables: sortedEmbedded,
+                        symbols: embeddedSymbols,
+                        upgradeCache: cache) { url, result in
+                        samples.append((url, result.sample))
+                    }
+                    lanes.embeddedScan = embeddedScan
+                    lanes.embeddedSamples = samples
+                }
+            }
+
+            // Sub-lane 9c: Embedded bundle signing audit (reusing main signing result).
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                signingReady.wait()
+                autoreleasepool {
+                    let mainSigning = lanes.signing
+                    lanes.bundleSigning = inventoryIncomplete
+                        ? BundleSigningAuditor.audit(bundle: bundle, mainSigning: mainSigning)
+                        : BundleSigningAuditor.audit(bundle: bundle, executables: executables, mainSigning: mainSigning)
+                }
+            }
+        }
+
+        group.wait()
+
+        let signing = lanes.signing ?? CodesignWrapper.info(for: bundle)
+        let initialAssessment = lanes.assessment ?? CodesignWrapper.assessGatekeeper(bundleURL: bundle.url)
+        let framework = lanes.framework ?? (frameworks: [], loginItems: [], xpcServices: [], helpers: [])
+        let scan = lanes.scan ?? BinaryStringScanner.Result()
+        let mainDigest = lanes.mainDigest
+        let updateMechanism = lanes.updateMechanism ?? UpdateMechanismDetector.detect(in: bundle, plist: plistResult.raw, scan: scan)
+        let inventoryIncomplete = lanes.inventoryIncomplete
+        let secrets = lanes.secrets
+        let bundleSigning = lanes.bundleSigning ?? .empty
+        let antiAnalysis = lanes.antiAnalysis
+        let rpathAudit = lanes.rpathAudit ?? .empty
+        let embeddedAssets = lanes.embeddedAssets ?? .empty
+        let privacyManifest = lanes.privacyManifest
+        let (notarizationDeep, finalAssessment) = NotarizationDeepDive.analyseWithAssessment(
+            bundle: bundle, assessment: initialAssessment, scannedDigest: mainDigest, stapler: lanes.stapler)
+        let notarization = CodesignWrapper.notarization(from: finalAssessment)
+        let flagFindings = lanes.flagFindings
+        let embeddedScan = lanes.embeddedScan ?? BinaryStringScanner.Result()
+        let resourceScan = lanes.resourceScan ?? EmbeddedResourceScanner.Result()
+        let netCallSites = lanes.netCallSites
+        let appExtensions = lanes.appExtensions
+        let mainLoadCmds = lanes.mainLoadCmds
+        let importedSymbols = lanes.importedSymbols
 
         // `masReceipt` is computed above (the anti-analysis MAS gate needs it).
         // The iTunes Lookup + privacy-label fetch are async and live in the
@@ -90,24 +284,21 @@ public struct StaticAnalyzer {
             frameworks: framework.frameworks
         )
 
-        // Endpoints/strings from EVERY embedded Mach-O (frameworks, XPC
-        // services, helpers, .appex extensions) — not just the main executable.
-        // An SDK's network domains usually live in its embedded framework
-        // binary, so the main-exec-only scan missed them entirely. Capability
-        // inference deliberately still keys on the main executable's symbols.
-        progress?("Extracting endpoints from embedded binaries")
-        let embeddedScan = BinaryStringScanner.scan(executables: embeddedMachOs)
-        // Endpoints also live in bundled config/resource files (Settings
-        // bundles, config.json, SDK plists), which the binary scan never reads.
-        let resourceScan = EmbeddedResourceScanner.scan(bundle: bundle)
+        var evidence = HostnameEvidence()
+        if let artifactSHA256 { evidence.artifactSHA256 = artifactSHA256 }
+        else if let computed = lanes.computedArtifactSHA256 { evidence.artifactSHA256 = computed }
+        else if let note = lanes.computedArtifactNote { evidence.artifactIdentityNote = note }
+        if inventoryIncomplete { evidence.limit("Incomplete executable inventory") }
+        evidence.record(mainExec, in: bundle.url, executable: true, sample: scan.sample)
+        evidence.mainExecutablePath = evidence.files.first?.path
+        for (url, sample) in lanes.embeddedSamples {
+            evidence.record(url, in: bundle.url, executable: true, sample: sample)
+        }
+        for reason in embeddedScan.sample.limits { evidence.limit(reason) }
+        evidence.append(resourceScan.evidence)
         let domains = scan.domains.union(embeddedScan.domains).union(resourceScan.domains).sorted()
         let urls = scan.urls.union(embeddedScan.urls).union(resourceScan.urls).sorted()
         let paths = scan.paths.union(embeddedScan.paths).sorted()
-
-        // Persist the network call-site map so it's diffable across updates.
-        // Size-capped + disassembler-gated so large apps aren't slowed.
-        progress?("Disassembling for network call-sites")
-        let netCallSites = StaticAnalyzer.networkCallSites(for: bundle.executableURL)
 
         progress?("Finalizing report")
         var warnings: [Finding] = []
@@ -246,7 +437,7 @@ public struct StaticAnalyzer {
         )
 
         let sdkHits = SDKFingerprintDetector.detect(
-            in: draft, extraSymbols: scan.foundFrameworkSymbols)
+            in: draft, extraSymbols: scan.foundFrameworkSymbols.union(embeddedScan.foundFrameworkSymbols))
 
         // Telemetry / advertising / attribution count is high-signal — surface
         // it as a finding so it propagates into the risk score and the report
@@ -327,7 +518,7 @@ public struct StaticAnalyzer {
         // App extensions (.appex in PlugIns) -- enumerate their extension
         // points and flag the high-privilege kinds (network / endpoint-
         // security / file-provider / content-filter run with elevated access).
-        for ext in AppExtensionScanner.scan(bundle: bundle) {
+        for ext in appExtensions {
             enrichedWarnings.append(Finding(
                 severity: ext.isHighPrivilege ? .warn : .info,
                 message: "App extension: \(ext.extensionPointDisplay)",
@@ -342,7 +533,6 @@ public struct StaticAnalyzer {
         // App runtime / packaging -- native vs Electron / Node / Catalyst / etc.
         // Electron & friends bundle a web/script engine and load remote
         // content, a materially larger attack surface than a native app.
-        let mainLoadCmds = MachOInspector.loadCommands(of: bundle.executableURL)
         let frameworkNames = framework.frameworks.map { $0.url.lastPathComponent }
         let resourceNames = (try? FileManager.default.contentsOfDirectory(
             atPath: bundle.resourcesURL.path)) ?? []
@@ -364,7 +554,7 @@ public struct StaticAnalyzer {
         if let manifest = privacyManifest {
             let xc = PrivacyManifestReader.crossCheck(
                 manifest: manifest,
-                importedSymbols: Set(MachOInspector.importedSymbols(of: bundle.executableURL)))
+                importedSymbols: importedSymbols)
             if !xc.declaredButUnused.isEmpty {
                 enrichedWarnings.append(Finding(
                     severity: .info,
@@ -402,7 +592,7 @@ public struct StaticAnalyzer {
             if !tx.undeclaredTrackingDomains.isEmpty {
                 enrichedWarnings.append(Finding(
                     severity: .info,
-                    message: "\(tx.undeclaredTrackingDomains.count) tracker domain(s) contacted but not listed in NSPrivacyTrackingDomains.",
+                    message: "\(tx.undeclaredTrackingDomains.count) tracker domain(s) found in this build but not listed in NSPrivacyTrackingDomains.",
                     evidence: Array(tx.undeclaredTrackingDomains.prefix(12)),
                     kbArticleID: "privacy-manifest"))
             }
@@ -462,6 +652,10 @@ public struct StaticAnalyzer {
             notarizationDeepDive: notarizationDeep,
             flagFindings: flagFindings,
             networkCallSites: netCallSites.sites,
+            hostnameEvidence: evidence,
+            networkCallSiteLimit: netCallSites.limit,
+            additionalSliceCallSites: netCallSites.extra.isEmpty ? nil : netCallSites.extra,
+            completeCodeSlices: netCallSites.complete,
             appStoreInfo: appStoreInfo
         )
     }
@@ -477,17 +671,64 @@ public struct StaticAnalyzer {
     /// Disassemble the main executable (size-capped) and extract the network
     /// call-site map. Returns the sites plus an optional fidelity note when we
     /// deliberately skipped because the binary is too large.
-    static func networkCallSites(for executable: URL)
-        -> (sites: [DisassemblyAnalyzer.NetworkCallSite], note: String?) {
+    static func networkCallSites(for executable: URL, slices: [HostnameEvidence.Slice])
+        -> (sites: [DisassemblyAnalyzer.NetworkCallSite], note: String?, limit: String?, extra: [String: [DisassemblyAnalyzer.NetworkCallSite]], complete: [String]) {
         let attrs = try? FileManager.default.attributesOfItem(atPath: executable.path)
         let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
         if size > disassemblySizeCap {
-            return ([], "Network call-site map skipped: the executable is \(size / (1024 * 1024)) MB (cap \(disassemblySizeCap / (1024 * 1024)) MB).")
+            return ([], "Network call-site map skipped: the executable is \(size / (1024 * 1024)) MB (cap \(disassemblySizeCap / (1024 * 1024)) MB).", "Main executable exceeds the disassembly size limit", [:], [])
         }
-        guard let text = DisassemblyAnalyzer.disassemble(executable: executable) else {
-            return ([], nil)   // no disassembler installed — stay silent
+        let names = disassemblyTargets(slices)
+        let targets: [String?] = names.isEmpty ? [nil] : names.map(Optional.some)
+        var primary = [DisassemblyAnalyzer.NetworkCallSite]()
+        var extra = [String: [DisassemblyAnalyzer.NetworkCallSite]]()
+        var limits = [String](), complete = [String]()
+        if slices.isEmpty {
+            limits.append("No verified architecture for code comparison")
+        } else if names.count < slices.count {
+            limits.append("Unsupported, unread or ambiguous architecture slices excluded from code comparison")
         }
-        return (DisassemblyAnalyzer.analyse(disassembly: text).networkCallSites, nil)
+        // The primary map drives scoring and keeps its full 4 MiB / 20 s pass.
+        // Reserve a separate 2 MiB / 8 s of tool output and runtime for the
+        // alternates together. Each gets a share even if a previous pass hit its cap.
+        let alternateCount = max(1, targets.count - 1)
+        for (index, architecture) in targets.enumerated() {
+            let bytes = index == 0 ? 4 * 1024 * 1024 : 2 * 1024 * 1024 / alternateCount
+            let timeout: TimeInterval = index == 0 ? 20 : 8 / Double(alternateCount)
+            let output = DisassemblyAnalyzer.scanDisassembly(executable: executable, architecture: architecture,
+                maxBytes: bytes, timeout: timeout)
+            let summary = output.text.map { DisassemblyAnalyzer.analyse(disassembly: $0, truncated: output.limit != nil) }
+            var reason = output.limit
+            if reason == nil, let summary {
+                if summary.totalLines > 200_000 { reason = "Disassembly line limit" }
+                else if summary.totalInstructions == 0 { reason = "No instructions recognized in disassembly" }
+                else if summary.totalFunctions == 0 { reason = "No named functions recognized in disassembly" }
+            }
+            if let reason {
+                limits.append([architecture, reason].compactMap { $0 }.joined(separator: " · "))
+            } else if let architecture, summary != nil {
+                complete.append(architecture)
+            }
+            let sites = (summary?.networkCallSites ?? []).map { site in
+                var located = site
+                located.architecture = architecture
+                return located
+            }
+            if index == 0 { primary = sites }
+            else if let architecture { extra[architecture] = sites }
+        }
+        return (primary, nil, limits.isEmpty ? nil : limits.joined(separator: ", "), extra, complete)
+    }
+
+    static func disassemblyTargets(_ slices: [HostnameEvidence.Slice]) -> [String] {
+        let groups = Dictionary(grouping: slices) {
+            MachOInspector.DisassemblyArchitecture(cpu: $0.cpuType, subtype: $0.cpuSubtype)
+        }
+        return MachOInspector.DisassemblyArchitecture.allCases.compactMap { target in
+            guard let candidates = groups[target], candidates.count == 1,
+                  candidates[0].headerRead == true else { return nil }
+            return target.rawValue
+        }
     }
 
     // MARK: - Inference

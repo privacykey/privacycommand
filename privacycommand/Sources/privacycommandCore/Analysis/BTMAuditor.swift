@@ -76,24 +76,9 @@ public enum BTMAuditor {
         // don't ship it.
         let path = "/usr/bin/sfltool"
         guard FileManager.default.isExecutableFile(atPath: path) else { return nil }
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: path)
-        task.arguments = ["dumpbtm"]
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = Pipe()
-        do { try task.run() } catch { return nil }
-        // Block with a timeout — sfltool dumpbtm normally finishes in <1s.
-        let deadline = Date().addingTimeInterval(timeout)
-        while task.isRunning {
-            if Date() > deadline { task.terminate(); break }
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        guard let data = try? pipe.fileHandleForReading.readToEnd(),
-              let str = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-        return str
+        let result = ProcessRunner.runSync(launchPath: path, arguments: ["dumpbtm"], timeout: timeout)
+        guard !result.stdout.isEmpty else { return nil }
+        return result.stdout
     }
 
     // MARK: - Parsing

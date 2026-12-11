@@ -137,7 +137,7 @@ final class UpdateFetcher: ObservableObject {
             phase = .analyzing
             let report = try await Task.detached { () -> StaticReport in
                 let analyzer = StaticAnalyzer()
-                return try analyzer.analyze(bundleAt: appURL)
+                return try analyzer.analyze(bundleAt: appURL, sourceArtifact: downloadedURL)
             }.value
 
             phase = .ready(report)

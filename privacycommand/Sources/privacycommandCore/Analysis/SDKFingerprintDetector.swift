@@ -48,9 +48,9 @@ public enum SDKFingerprintDetector {
         ).map { $0.lowercased() }
         let urls = report.hardcodedURLs.map { $0.lowercased() }
         let domains = report.hardcodedDomains.map { $0.lowercased() }
-        // Host set for domain matching: declared domains plus the hosts parsed
-        // out of any hard-coded full URLs.
-        let hosts = Set(domains + urls.compactMap { URLComponents(string: $0)?.host?.lowercased() })
+        // Host list (sorted for deterministic evidence across runs): declared
+        // domains plus the hosts parsed out of any hard-coded full URLs.
+        let hosts = Set(domains + urls.compactMap { URLComponents(string: $0)?.host?.lowercased() }).sorted()
         // Symbols are case-sensitive — many SDKs use mixed case (e.g. FIRApp).
         let symbols = extraSymbols
 

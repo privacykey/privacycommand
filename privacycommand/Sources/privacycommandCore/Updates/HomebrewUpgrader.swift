@@ -18,6 +18,33 @@ public enum HomebrewUpgrader {
         (["brew"] + arguments(casks: casks, greedy: greedy)).joined(separator: " ")
     }
 
+    /// Confirm that Homebrew's current metadata for `token` still matches the
+    /// version and checksum that were analyzed. Returns `nil` when unchanged,
+    /// or a plain-language reason to abort the install.
+    public static func verifyIdentity(
+        token: String,
+        expectedVersion: String?,
+        expectedSHA256: String?,
+        current: HomebrewCaskInventory.CaskIdentity?
+    ) -> String? {
+        guard let current else {
+            return "Refusing to upgrade \(token): `brew info` returned no metadata immediately before install."
+        }
+        if let expectedVersion, !expectedVersion.isEmpty {
+            let actualVersion = current.version ?? ""
+            if actualVersion != expectedVersion {
+                return "Refusing to upgrade \(token): Homebrew cask version changed from \(expectedVersion) to \(actualVersion.isEmpty ? "unknown" : actualVersion) since analysis."
+            }
+        }
+        if let expectedSHA256, !expectedSHA256.isEmpty {
+            let actualSHA256 = current.sha256 ?? ""
+            if actualSHA256.lowercased() != expectedSHA256.lowercased() {
+                return "Refusing to upgrade \(token): Homebrew cask SHA-256 changed since analysis."
+            }
+        }
+        return nil
+    }
+
     public enum UpgradeError: Error, LocalizedError {
         case brewNotFound
         case launchFailed(String)

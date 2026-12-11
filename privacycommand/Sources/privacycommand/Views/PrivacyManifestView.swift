@@ -81,7 +81,7 @@ struct PrivacyManifestView: View {
 
     private func trackingDomains(_ domains: [String]) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text("Tracking domains").font(.subheadline.bold())
+            Text("Tracking domains declared in the manifest").font(.subheadline.bold())
             ForEach(domains, id: \.self) { d in
                 Text(d).font(.caption.monospaced()).textSelection(.enabled)
                     .foregroundStyle(.secondary)

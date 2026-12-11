@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0
+
+- Static audits run independent signing, Gatekeeper, stapler, resource, secrets, and binary-string passes concurrently with bounded Mach-O header reads and per-file autorelease pools, cutting single-app audit time by 2–12× while keeping JSON output deterministic.
+- Hardened the privileged helper's XPC code-signing check, `pfctl` kill-switch address validation and `/etc/pf.conf` rollback, VM wire framing, Gatekeeper/bundle-signing verification, risk scoring, and `--max-risk` hard holds. Gated upgrade previews now hold and exit non-zero when Homebrew metadata lookup or app resolution fails, and `upgrade --max-risk` rechecks each cask's version and SHA-256 immediately before running `brew upgrade`. Added `SIGINT`/`SIGTERM` cleanup for mounted DMGs, batched `brew --cache` lookups, and a stall-based download watchdog.
+- Audits resume as soon as macOS signing tools finish. This reduces the wait for apps with many embedded frameworks or helpers.
+- Upgrade audits scan binary strings faster and limit simultaneous installed-app scans to up to four to reduce peak memory. A cached download whose private copy matches Homebrew’s declared SHA-256 can be analyzed immediately. The next download can run during analysis. The CLI reuses verified binary scan evidence across upgrades when the installed executable or helper matches a previous build.
+
+- Fetched upgrade previews show which executable or resource gained or lost a hostname, where else it appears, and whether the change is conclusive. Summaries prioritize URL authorities and associated domains, group repeated findings, and list coverage limits such as skipped JavaScript and ASAR archives.
+- `privacycommand audit --verbose` shows hostname locations. The JSON audit includes a per-file index, and upgrade JSON adds both indexes and typed `hostnameChanges` rows. Evidence records the byte or plist key, the architecture and how the host appears. The scanner reads escaped XML and JSON, supported network URLs, and MongoDB seed lists. For HTML links embedded in supported text resources and executable strings (standalone `.html` and `.htm` files are skipped), the index reads quoted and unquoted attributes, decodes character references, and records the original byte span. Credentials and URL payloads are excluded from structured hostname evidence, and hostname evidence informs the reviewer without altering the risk score.
+- An upgrade preview prints an `inspect` command for a verified source. The desktop lets you inspect an executable on a selected architecture or reopen a resource from a matching app or archive. The tool checks the incoming archive against Homebrew’s checksum when available and verifies source digests before inspection.
+- The desktop Static tab can locate instructions referencing a hostname string, including a percent-encoded hostname, and show nearby named networking functions when available. Runtime views label reverse DNS and can match a recorded TLS server name to static findings. History supports keyboard and VoiceOver navigation.
+
 ## 0.2.2
 
 The command-line tool now shows what it's doing while it works, and its upgrade reports are easier to read.

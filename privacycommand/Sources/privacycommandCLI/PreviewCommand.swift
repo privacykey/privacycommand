@@ -260,8 +260,55 @@ enum PreviewCommand {
                               version: versionColumn(t), status: "queued")
         })
 
+        // Install SIGINT/SIGTERM cleanup handlers when fetching archives so
+        // Ctrl-C detaches mounted DMGs and removes private temp dirs cleanly.
+        var signalSources: [DispatchSourceSignal] = []
+        if fetch {
+            let signalQueue = DispatchQueue(label: "privacycommand.cli.signal")
+            for sig in [SIGINT, SIGTERM] {
+                signal(sig, SIG_IGN)
+                let src = DispatchSource.makeSignalSource(signal: sig, queue: signalQueue)
+                src.setEventHandler {
+                    board.stop()
+                    FetchCleanupRegistry.shared.cleanupAllSynchronously()
+                    _exit(128 + sig)
+                }
+                src.resume()
+                signalSources.append(src)
+            }
+        }
+        defer { signalSources.forEach { $0.cancel() } }
+
+        // Resolve all cask cache paths in a single batched `brew --cache` call
+        // (saving one Ruby/Homebrew startup per cask).
+        let batchedCachePaths: [String: URL] = fetch
+            ? CaskArtifactFetcher.resolveCachePaths(tokens: targets.compactMap { token(of: $0) })
+            : [:]
+
+        // When every target will be fetched (no post-scan tier/noteworthy
+        // filter), start downloading the first incoming archive immediately so
+        // network I/O overlaps with the installed-app scans.
+        typealias PreparedResult = Swift.Result<CaskArtifactFetcher.PreparedDownload, Error>
+        var prestartedFirst: (token: String, task: Task<PreparedResult?, Never>, cancel: HomebrewCaskInventory.CancelFlag)?
+        if fetch && minTier == nil && !onlyNoteworthy,
+           let first = targets.first, let firstToken = token(of: first) {
+            let expectedSHA = first.declaredSHA256
+            let cachedPath = batchedCachePaths[firstToken]
+            let cancelFlag = HomebrewCaskInventory.CancelFlag()
+            let task = Task.detached { () -> PreparedResult? in
+                PreparedResult {
+                    try CaskArtifactFetcher.prepareDownload(
+                        token: firstToken,
+                        expectedSHA256: expectedSHA,
+                        knownCacheURL: cachedPath,
+                        cancelFlag: cancelFlag)
+                }
+            }
+            prestartedFirst = (firstToken, task, cancelFlag)
+        }
+
         // 2. Analyze the installed builds (parallel — I/O-bound on codesign/spctl).
-        var results = analyze(targets, board: board)
+        var results = analyze(targets, keepReports: fetch, board: board)
 
         // Display filter, reused for both the fetch set and rendering.
         let shouldShow: (Result) -> Bool = { r in
@@ -276,15 +323,25 @@ enum PreviewCommand {
         //    --min-tier bound how much gets downloaded. (With --max-risk those
         //    filters are rejected above, so every cask is fetched and judged.)
         if fetch {
-            runFetchPass(&results, shouldShow: shouldShow, board: board)
+            runFetchPass(&results, shouldShow: shouldShow, board: board,
+                         knownCachePaths: batchedCachePaths, prestartedFirst: prestartedFirst)
+            for idx in results.indices { results[idx].installedReport = nil }
         }
         board.stop()
 
         // 4. Gate: decide cleared / held per cask.
         if let threshold {
             for idx in results.indices {
+                let holds: [String]
+                if fetch, case .analyzed(let diff)? = results[idx].fetched {
+                    holds = diff.hardHoldReasons
+                } else {
+                    holds = []
+                }
                 results[idx].decision = UpgradeGate.decide(
-                    evidence(for: results[idx], fetched: fetch), threshold: threshold)
+                    evidence(for: results[idx], fetched: fetch),
+                    threshold: threshold,
+                    hardHoldReasons: holds)
             }
         }
 
@@ -312,20 +369,26 @@ enum PreviewCommand {
             }
         }
 
-        exit(exitStatus(results, gated: threshold != nil, brewFailed: brewFailed))
+        exit(exitStatus(results, skipped: scan?.skipped ?? [],
+                        gated: threshold != nil, brewFailed: brewFailed))
     }
 
     /// 0 when nothing is left held (and brew succeeded); 1 when a brew upgrade
-    /// failed; 3 when a cask is still held for review after everything ran.
+    /// failed; 3 when a cask is still held for review after everything ran
+    /// (including any outdated cask whose metadata lookup or app resolution failed).
     /// Without --max-risk the command is inform-only and always exits 0.
-    static func exitStatus(_ results: [Result], gated: Bool, brewFailed: Bool) -> Int32 {
+    static func exitStatus(_ results: [Result],
+                           skipped: [HomebrewCaskInventory.SkippedCask] = [],
+                           gated: Bool,
+                           brewFailed: Bool) -> Int32 {
         guard gated else { return 0 }
         if brewFailed { return 1 }
         let stillHeld = results.contains { r in
             guard let d = r.decision, !d.cleared else { return false }
             return r.upgradeStatus != .upgraded
         }
-        return stillHeld ? 3 : 0
+        let discoveryHeld = skipped.contains(where: \.discoveryFailed)
+        return (stillHeld || discoveryHeld) ? 3 : 0
     }
 
     /// Restrict a scan to the named casks, with a note for each that isn't
@@ -370,8 +433,9 @@ enum PreviewCommand {
     struct Result {
         let target: HomebrewCaskInventory.PreviewTarget
         let installedVersion: String?
+        let installedBundleURL: URL?
         let summary: NoteworthySummary?
-        let installedReport: StaticReport?
+        var installedReport: StaticReport?
         let error: String?
         var fetched: FetchOutcome?
         /// Set only with --max-risk.
@@ -380,26 +444,30 @@ enum PreviewCommand {
         var upgradeStatus: UpgradeStatus?
     }
 
-    static func analyze(_ targets: [HomebrewCaskInventory.PreviewTarget], board: StatusBoard) -> [Result] {
+    static func analyze(_ targets: [HomebrewCaskInventory.PreviewTarget], keepReports: Bool, board: StatusBoard) -> [Result] {
         let total = targets.count
         board.setFooter("Analyzing installed apps — 0 of \(total) done")
         var slots = [Result?](repeating: nil, count: total)
         var done = 0
         let lock = NSLock()
-        DispatchQueue.concurrentPerform(iterations: total) { idx in
+        let workerLimit = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
+        BoundedScanWorkers.perform(count: total, limit: workerLimit) { idx in
             let target = targets[idx]
             let id = rowID(target)
             board.update(id) { $0.state = .working; $0.status = "reading the app" }
             let result: Result
             do {
-                let report = try StaticAnalyzer().analyze(bundleAt: target.bundleURL) { phase in
+                let analyzer = token(of: target).map { UpgradeAudit.analyzer(token: $0, side: "installed", reuseBaseline: keepReports) }
+                    ?? StaticAnalyzer()
+                let report = try analyzer.analyze(bundleAt: target.bundleURL) { phase in
                     board.update(id) { $0.status = StatusBoard.phaseText(phase) }
                 }
                 let summary = NoteworthySummary.summarize(report)
                 result = Result(target: target,
                                 installedVersion: report.bundle.bundleVersion,
+                                installedBundleURL: report.bundle.url,
                                 summary: summary,
-                                installedReport: report,
+                                installedReport: keepReports ? report : nil,
                                 error: nil)
                 board.update(id) {
                     $0.state = summary.isNoteworthy ? .noteworthy : .clean
@@ -407,12 +475,16 @@ enum PreviewCommand {
                 }
             } catch {
                 result = Result(target: target, installedVersion: nil,
+                                installedBundleURL: nil,
                                 summary: nil, installedReport: nil,
                                 error: error.localizedDescription)
                 board.update(id) { $0.state = .failed; $0.status = "couldn't analyze — " + error.localizedDescription }
             }
-            lock.lock(); slots[idx] = result; done += 1; let n = done; lock.unlock()
-            board.setFooter("Analyzing installed apps — \(n) of \(total) done")
+            lock.lock()
+            slots[idx] = result
+            done += 1
+            board.setFooter("Analyzing installed apps — \(done) of \(total) done")
+            lock.unlock()
         }
         return slots.compactMap { $0 }
     }
@@ -440,27 +512,54 @@ enum PreviewCommand {
     // MARK: - Fetch pass (download incoming cask → analyze → diff)
 
     /// For each shown brew-cask target, download the incoming artifact, analyze
-    /// it, and diff against the installed build. Sequential (downloads are large
-    /// and network-bound). Bridges the synchronous CLI to the async fetch API
+    /// it, and diff against the installed build. Only the next private archive
+    /// is prepared ahead of time; mounts and scans are serial. Bridges the CLI
     /// with a Task + semaphore so the process never exits before teardown.
-    static func runFetchPass(_ results: inout [Result], shouldShow: (Result) -> Bool, board: StatusBoard) {
+    static func runFetchPass(
+        _ results: inout [Result],
+        shouldShow: (Result) -> Bool,
+        board: StatusBoard,
+        knownCachePaths: [String: URL] = [:],
+        prestartedFirst: (token: String, task: Task<Swift.Result<CaskArtifactFetcher.PreparedDownload, Error>?, Never>, cancel: HomebrewCaskInventory.CancelFlag)? = nil
+    ) {
         struct Job: Sendable {
             let index: Int
             let id: String
             let token: String
-            let installed: StaticReport?
+            let hasInstalled: Bool
             let appName: String
             let pkgPath: String?
+            let declaredSHA256: String?
+            let knownCacheURL: URL?
         }
+
+        final class ReportStore: @unchecked Sendable {
+            var reports: [Int: StaticReport] = [:]
+            func take(_ index: Int) -> StaticReport? { reports.removeValue(forKey: index) }
+        }
+        let reportStore = ReportStore()
 
         var jobs: [Job] = []
         for i in results.indices where shouldShow(results[i]) {
             let target = results[i].target
             guard let token = token(of: target) else { continue }
-            jobs.append(Job(index: i, id: rowID(target), token: token, installed: results[i].installedReport,
-                            appName: target.bundleURL.lastPathComponent, pkgPath: target.incomingPkgPath))
+            if let report = results[i].installedReport {
+                reportStore.reports[i] = report
+                results[i].installedReport = nil
+            }
+            jobs.append(Job(index: i, id: rowID(target), token: token, hasInstalled: reportStore.reports[i] != nil,
+                            appName: target.bundleURL.lastPathComponent, pkgPath: target.incomingPkgPath,
+                            declaredSHA256: target.declaredSHA256, knownCacheURL: knownCachePaths[token]))
         }
-        guard !jobs.isEmpty else { return }
+        guard !jobs.isEmpty else {
+            if let prestartedFirst {
+                prestartedFirst.cancel.cancel()
+                let done = DispatchSemaphore(value: 0)
+                Task { _ = await prestartedFirst.task.value; done.signal() }
+                done.wait()
+            }
+            return
+        }
 
         // On a terminal the board shows each step; elsewhere (logs, CI) one
         // plain line per cask is enough.
@@ -473,32 +572,62 @@ enum PreviewCommand {
         let box = Box()
         let semaphore = DispatchSemaphore(value: 0)
         let jobsCopy = jobs
+        let reusedFirst: Task<Swift.Result<CaskArtifactFetcher.PreparedDownload, Error>?, Never>?
+        if let pre = prestartedFirst, let first = jobsCopy.first, first.token == pre.token, first.hasInstalled {
+            reusedFirst = pre.task
+            if !board.enabled { board.log("  fetching \(first.token)…") }
+        } else {
+            reusedFirst = nil
+            prestartedFirst?.cancel.cancel()
+        }
+        let unusedPrestart = reusedFirst == nil ? prestartedFirst?.task : nil
         Task {
-            for (n, job) in jobsCopy.enumerated() {
-                board.setFooter("Fetching incoming builds — \(n + 1) of \(jobsCopy.count)")
+            typealias Preparation = Swift.Result<CaskArtifactFetcher.PreparedDownload, Error>
+            var completed = 0
+            board.setFooter("Fetching incoming builds — 1 of \(jobsCopy.count)")
+            await DownloadLookahead.run(jobsCopy, firstPending: reusedFirst, prepare: { job -> Preparation? in
                 if !board.enabled { board.log("  fetching \(job.token)…") }
+                guard job.hasInstalled else { return nil }
                 board.update(job.id) { $0.state = .working; $0.status = "looking up the download" }
-                let outcome = await fetchOne(
-                    token: job.token, installed: job.installed, appName: job.appName, pkgPath: job.pkgPath,
-                    progress: { phase in
+                let prepared = Preparation {
+                    try CaskArtifactFetcher.prepareDownload(
+                        token: job.token,
+                        expectedSHA256: job.declaredSHA256,
+                        knownCacheURL: job.knownCacheURL
+                    ) { phase in
                         switch phase {
                         case .downloading(let cacheFile):
                             board.update(job.id, live: { downloadStatus(cacheFile) }) {
                                 $0.state = .downloading; $0.status = "downloading"
                             }
                         case .unpacking:
-                            board.update(job.id) { $0.state = .working; $0.status = "opening the download" }
+                            board.update(job.id) { $0.state = .working; $0.status = "checking the download" }
                         }
-                    },
-                    analyzing: { step in
+                    }
+                }
+                if case .success = prepared {
+                    board.update(job.id) { $0.state = .queued; $0.status = "ready to inspect" }
+                }
+                return prepared
+            }, consume: { job, prepared in
+                completed += 1
+                board.setFooter("Inspecting incoming builds — \(completed) of \(jobsCopy.count)")
+                let outcome: FetchOutcome
+                if let installed = reportStore.take(job.index), let prepared {
+                    board.update(job.id) { $0.state = .working; $0.status = "opening the download" }
+                    outcome = await inspectDownload(prepared, token: job.token, installed: installed, appName: job.appName, pkgPath: job.pkgPath) { step in
                         board.update(job.id) {
                             $0.state = .working; $0.status = "analyzing the new build — " + StatusBoard.phaseText(step)
                         }
-                    })
+                    }
+                } else {
+                    outcome = .skipped("installed build couldn't be analyzed")
+                }
                 box.map[job.index] = outcome
                 let (state, status) = boardOutcome(outcome)
                 board.update(job.id) { $0.state = state; $0.status = status }
-            }
+            })
+            if let unusedPrestart { _ = await unusedPrestart.value }
             semaphore.signal()
         }
         semaphore.wait()   // teardown is complete before we proceed to render/exit.
@@ -511,24 +640,23 @@ enum PreviewCommand {
         switch outcome {
         case .analyzed(let d):
             let n = d.diff.changedSections.reduce(0) { $0 + $1.added.count + $1.removed.count + $1.modified.count }
-            guard n > 0 else { return (.clean, "no privacy-relevant changes") }
+            guard n > 0 else { return (.clean, "no changes within available coverage") }
             return (.noteworthy, "\(n) change\(plural(n)) · risk \(d.installedRiskScore) → \(d.incomingRiskScore)")
         case .skipped(let why): return (.skipped, "skipped — " + why)
         case .failed(let why):  return (.failed, "couldn't fetch — " + why)
         }
     }
 
-    static func fetchOne(token: String, installed: StaticReport?,
-                         appName: String, pkgPath: String?,
-                         progress: ((CaskArtifactFetcher.Phase) -> Void)? = nil,
-                         analyzing: ((String) -> Void)? = nil) async -> FetchOutcome {
-        guard let installed else { return .skipped("installed build couldn't be analyzed") }
+    private static func inspectDownload(_ prepared: Swift.Result<CaskArtifactFetcher.PreparedDownload, Error>,
+                                        token: String, installed: StaticReport, appName: String, pkgPath: String?,
+                                        analyzing: @escaping (String) -> Void) async -> FetchOutcome {
         do {
-            let incoming = try await CaskArtifactFetcher.withDownloadedApp(
-                token: token, preferredAppName: appName, pkgPath: pkgPath, progress: progress
-            ) { app in
-                analyzing?("Reading the app")
-                return try StaticAnalyzer().analyze(bundleAt: app) { analyzing?($0) }
+            let download = try prepared.get()
+            let incoming = try await download.withApp(preferredAppName: appName, pkgPath: pkgPath) { app, digest in
+                analyzing("Reading the app")
+                UpgradeTrace.emit("scan-start", token: token)
+                defer { UpgradeTrace.emit("scan-end", token: token) }
+                return try UpgradeAudit.analyzer(token: token, side: "incoming", reuseBaseline: false).analyze(bundleAt: app, artifactSHA256: digest) { analyzing($0) }
             }
             return .analyzed(IncomingCaskComparison.compare(installed: installed, incoming: incoming))
         } catch let e as CaskArtifactFetcher.FetchError {
@@ -618,7 +746,27 @@ enum PreviewCommand {
 
         var anyFailed = false
         for i in toUpgrade {
-            guard let token = token(of: results[i].target) else { continue }
+            guard case let .brewCask(token, _, expectedVersion) = results[i].target.source else { continue }
+            do {
+                let current = try HomebrewCaskInventory.currentCaskIdentity(token: token)
+                if let mismatch = HomebrewUpgrader.verifyIdentity(
+                    token: token,
+                    expectedVersion: expectedVersion,
+                    expectedSHA256: results[i].target.declaredSHA256,
+                    current: current
+                ) {
+                    FileHandle.standardError.write(Data("\(mismatch)\n".utf8))
+                    results[i].upgradeStatus = .failed
+                    anyFailed = true
+                    continue
+                }
+            } catch {
+                let why = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                FileHandle.standardError.write(Data("Refusing to upgrade \(token): couldn't recheck cask metadata (\(why))\n".utf8))
+                results[i].upgradeStatus = .failed
+                anyFailed = true
+                continue
+            }
             let command = HomebrewUpgrader.commandLine(casks: [token], greedy: greedy)
             if json {
                 FileHandle.standardError.write(Data("Running \(command)\n".utf8))
@@ -682,7 +830,7 @@ enum PreviewCommand {
             } else if let err = r.error {
                 print("      " + ansi.paint("couldn't analyze: \(err)", .red))
             }
-            if let outcome = r.fetched { renderIncoming(outcome, ansi: ansi) }
+            if let outcome = r.fetched { renderIncoming(outcome, for: r, ansi: ansi) }
             print("")
         }
 
@@ -696,7 +844,11 @@ enum PreviewCommand {
                 if let i = s.installedVersion, let a = s.availableVersion {
                     head += "  \(displayVersion(i)) → \(displayVersion(a))"
                 }
-                print(ansi.paint(head + "  —  " + s.reason, .dim))
+                if threshold != nil && s.discoveryFailed {
+                    print(ansi.paint(head + "  —  held: " + s.reason, .red))
+                } else {
+                    print(ansi.paint(head + "  —  " + s.reason, .dim))
+                }
             }
             if threshold != nil {
                 print("  " + HomebrewUpgrader.commandLine(casks: skipped.map(\.token), greedy: greedy))
@@ -718,7 +870,7 @@ enum PreviewCommand {
                 if case .analyzed(let d) = $0.fetched { return d.diff.hasAnyChange } else { return false }
             }.count
             print("\(changed) of \(analyzedIncoming.count) fetched incoming build\(plural(analyzedIncoming.count)) " +
-                  "\(analyzedIncoming.count == 1 ? "has" : "have") privacy-relevant changes.")
+                  "\(analyzedIncoming.count == 1 ? "has" : "have") differences in the scan results.")
             print(ansi.paint("Incoming builds are analyzed before Gatekeeper clearance, so a 'notarization' " +
                              "difference can be an artifact of the fresh download rather than a real change.", .dim))
         } else if scan != nil {
@@ -730,7 +882,8 @@ enum PreviewCommand {
         if let threshold {
             let decided = all.filter { $0.decision != nil }
             let cleared = decided.filter { $0.decision?.cleared == true }
-            let held = decided.count - cleared.count
+            let discoveryHeld = (scan?.skipped ?? []).filter(\.discoveryFailed).count
+            let held = decided.count - cleared.count + discoveryHeld
             let basis = fetched ? "the incoming build" : "the installed build"
             print("")
             print("Gate: cleared when risk ≤ \(threshold.description), judged on \(basis).")
@@ -796,21 +949,54 @@ enum PreviewCommand {
 
     /// The per-cask "incoming build" block shown under each result when --fetch
     /// is on.
-    private static func renderIncoming(_ outcome: FetchOutcome, ansi: Ansi) {
+    private static func renderIncoming(_ outcome: FetchOutcome, for result: Result, ansi: Ansi) {
         switch outcome {
         case .analyzed(let d):
             let version = d.incomingVersion.map { " \($0)" } ?? ""
             let delta = d.riskScoreDelta
             let deltaText = ansi.paint("(\(deltaLabel(delta)))", delta > 0 ? .yellow : delta < 0 ? .green : .dim)
             print("    incoming\(version): risk \(d.installedRiskScore) → \(d.incomingRiskScore) \(deltaText)")
+            for note in d.diff.coverageNotes { print("      " + ansi.paint(note, .dim)) }
+            if let digest = d.diff.left.mainExecutableSHA256 { print("      Installed main executable SHA-256 · " + digest) }
+            if let digest = d.diff.right.artifactSHA256 {
+                let checked = result.target.declaredSHA256?.lowercased() == digest
+                print("      Incoming artifact SHA-256 · " + digest + (checked ? " · matches Homebrew checksum" : " · no declared checksum"))
+            }
             let changed = d.diff.changedSections
             if changed.isEmpty {
-                print("      " + ansi.paint("no privacy-relevant changes", .green))
+                print("      " + ansi.paint("no differences recorded within available coverage", .green))
             } else {
+                var showedInspectExample = false
                 for sec in changed {
-                    for a in sec.added    { print("      " + ansi.paint("+ \(sec.title): \(a)", .yellow)) }
-                    for rm in sec.removed { print("      " + ansi.paint("− \(sec.title): \(rm)", .dim)) }
-                    for m in sec.modified { print("      ~ \(sec.title): \(m.before) → \(m.after)") }
+                    if let rows = d.diff.hostnamePreview(for: sec) {
+                        if sec.title == "Signing and document metadata" {
+                            let names = Set(d.diff.hostnameChanges.filter(\.metadataOnly).map(\.host)).sorted()
+                            print("      Signing and document metadata · \(sec.totalChanges) changed row\(plural(sec.totalChanges)) · \(list(names)). See --json for locations.")
+                        } else {
+                            let records = d.diff.hostnameChanges.filter { !$0.metadataOnly }
+                            for row in rows { print("      Hostname sources: " + row.display) }
+                            let partial = records.filter(\.inconclusive).count
+                            if records.count > rows.count || partial > 0 {
+                                print("      \(records.count) file changes · \(partial) inconclusive. Use --json for every row and file location.")
+                            }
+                        }
+                        if !showedInspectExample, let token = token(of: result.target),
+                           let example = InspectCommand.example(for: rows, in: d, token: token, installedApp: result.installedBundleURL) {
+                            print("      Inspect with the preview --fetch --json output saved as review.json")
+                            print("        " + example)
+                            showedInspectExample = true
+                        }
+                        continue
+                    }
+                    if sec.title == "Hard-coded paths", sec.totalChanges > 12 {
+                        print("      Hard-coded paths · \(sec.totalChanges) changed strings. See --json for individual paths.")
+                        continue
+                    }
+                    let rows = sec.added.map { ansi.paint("+ \(sec.title): \($0)", .yellow) }
+                        + sec.removed.map { ansi.paint("− \(sec.title): \($0)", .dim) }
+                        + sec.modified.map { "~ \(sec.title): \($0.before) → \($0.after)" }
+                    for row in rows.prefix(12) { print("      " + row) }
+                    if rows.count > 12 { print("      \(rows.count - 12) more in \(sec.title). See --json for the full list.") }
                 }
             }
         case .skipped(let why):
@@ -880,6 +1066,13 @@ enum PreviewCommand {
         let incomingRiskScore: Int?
         let riskScoreDelta: Int?
         let changedSections: [SectionJSON]?
+        var coverageNotes: [String]? = nil
+        var installedMainExecutableSHA256: String? = nil
+        var hostnameChanges: [ReportDiff.HostnameChange]? = nil
+        var incomingArtifactSHA256: String? = nil
+        var matchesDeclaredSHA256: Bool? = nil
+        var installedHostnameEvidence: HostnameEvidence? = nil
+        var incomingHostnameEvidence: HostnameEvidence? = nil
     }
 
     struct SectionJSON: Codable {
@@ -915,15 +1108,25 @@ enum PreviewCommand {
                 summary: r.summary,
                 error: r.error,
                 skippedReason: nil,
-                fetched: fetched ? fetchJSON(r.fetched) : nil,
+                fetched: fetched ? fetchJSON(r.fetched, declaredSHA256: r.target.declaredSHA256) : nil,
                 gate: gateJSON(r.decision, threshold: threshold),
                 upgrade: r.upgradeStatus?.rawValue)
         }
         entries += skipped.map { s in
-            JSONEntry(name: s.token, path: nil, source: "brew-cask", token: s.token,
-                      installedVersion: s.installedVersion, availableVersion: s.availableVersion,
-                      summary: nil, error: nil, skippedReason: s.reason, fetched: nil,
-                      gate: nil, upgrade: nil)
+            let skippedGate: GateJSON?
+            if let threshold, s.discoveryFailed {
+                skippedGate = GateJSON(
+                    decision: "held",
+                    reason: "couldn't inspect cask — \(s.reason)",
+                    score: nil, tier: nil, basis: nil,
+                    maxRisk: threshold.maxScore)
+            } else {
+                skippedGate = nil
+            }
+            return JSONEntry(name: s.token, path: nil, source: "brew-cask", token: s.token,
+                             installedVersion: s.installedVersion, availableVersion: s.availableVersion,
+                             summary: nil, error: nil, skippedReason: s.reason, fetched: nil,
+                             gate: skippedGate, upgrade: nil)
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -941,7 +1144,7 @@ enum PreviewCommand {
                         maxRisk: threshold.maxScore)
     }
 
-    private static func fetchJSON(_ outcome: FetchOutcome?) -> FetchJSON? {
+    private static func fetchJSON(_ outcome: FetchOutcome?, declaredSHA256: String?) -> FetchJSON? {
         switch outcome {
         case .none:
             return nil
@@ -956,14 +1159,21 @@ enum PreviewCommand {
         case .analyzed(let d):
             let sections = d.diff.changedSections.map { sec in
                 SectionJSON(title: sec.title, added: sec.added, removed: sec.removed,
-                            modified: sec.modified.map { "\($0.before) → \($0.after)" })
+                            modified: sec.modified.map { $0.tokens.isEmpty ? $0.display : "\($0.before) → \($0.after)" })
             }
             return FetchJSON(status: "analyzed", reason: nil,
                              incomingVersion: d.incomingVersion,
                              installedRiskScore: d.installedRiskScore,
                              incomingRiskScore: d.incomingRiskScore,
                              riskScoreDelta: d.riskScoreDelta,
-                             changedSections: sections)
+                             changedSections: sections,
+                             coverageNotes: d.diff.coverageNotes.isEmpty ? nil : d.diff.coverageNotes,
+                             installedMainExecutableSHA256: d.diff.left.mainExecutableSHA256,
+                             hostnameChanges: d.diff.hostnameChanges,
+                             incomingArtifactSHA256: d.diff.right.artifactSHA256,
+                             matchesDeclaredSHA256: declaredSHA256.flatMap { $0.count == 64 ? $0.lowercased() == d.diff.right.artifactSHA256 : nil },
+                             installedHostnameEvidence: d.installedHostnameEvidence,
+                             incomingHostnameEvidence: d.incomingHostnameEvidence)
         }
     }
 
@@ -993,5 +1203,29 @@ enum PreviewCommand {
         case .high:     return 2
         case .critical: return 3
         }
+    }
+}
+
+/// Optional timing events on stderr keep the JSON report stable for scripts.
+enum UpgradeTrace {
+    private static let enabled = ProcessInfo.processInfo.environment["PRIVACYCOMMAND_UPGRADE_TRACE"] == "1"
+
+    static func emit(_ event: String, token: String, side: String? = nil) {
+        guard enabled else { return }
+        var fields: [String: Any] = ["event": event, "token": token, "timestamp": Date().timeIntervalSince1970]
+        if let side { fields["side"] = side }
+        guard let data = try? JSONSerialization.data(withJSONObject: fields) else { return }
+        var line = Data("upgrade-trace ".utf8)
+        line.append(data)
+        line.append(10)
+        try? FileHandle.standardError.write(contentsOf: line)
+    }
+}
+
+enum UpgradeAudit {
+    static func analyzer(token: String, side: String, reuseBaseline: Bool) -> StaticAnalyzer {
+        StaticAnalyzer(upgradeCache: UpgradeScanCache.forCLI(allowRead: reuseBaseline) { _ in
+            UpgradeTrace.emit("cache-hit", token: token, side: side)
+        })
     }
 }

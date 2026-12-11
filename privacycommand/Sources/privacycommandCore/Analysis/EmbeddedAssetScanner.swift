@@ -11,7 +11,7 @@ public enum EmbeddedAssetScanner {
         let fm = FileManager.default
         guard let walker = fm.enumerator(at: bundle.url,
                                          includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-                                         options: [.skipsHiddenFiles]) else {
+                                         options: []) else {
             return .empty
         }
 

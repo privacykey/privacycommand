@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 #if SWIFT_PACKAGE
 import privacycommandCore
@@ -60,7 +61,7 @@ struct StaticAnalysisView: View {
             case .helpers:          return "Helpers / XPC services"
             case .sdks:             return "Telemetry & SDKs"
             case .flags:            return "Feature flags & trials"
-            case .domains:          return "Hard-coded domains"
+            case .domains:          return "Hostnames in this build"
             case .paths:            return "Hard-coded paths"
             }
         }
@@ -456,14 +457,8 @@ struct StaticAnalysisView: View {
     }
 
     private func domains(_ r: StaticReport) -> some View {
-        Group {
-            if r.hardcodedDomains.isEmpty { EmptyView() }
-            else {
-                GroupBox(label: HStack { Text("Hard-coded domains"); FidelityBadge(.staticAnalysis) }) {
-                    Text(r.hardcodedDomains.joined(separator: "\n")).font(.callout.monospaced()).padding(8)
-                }
-            }
-        }
+        HostnameEvidenceView(report: r).id(r.analyzedAt)
+            .id(r.analyzedAt)
     }
 
     private func paths(_ r: StaticReport) -> some View {
@@ -605,5 +600,191 @@ struct StaticAnalysisView: View {
                 }
             }
         }
+    }
+}
+
+/// File-level hostname evidence for the selected build. A full-file digest is
+/// checked again before opening an executable from a saved report.
+struct HostnameEvidenceView: View {
+    let report: StaticReport
+    @State private var query = ""
+    @State private var visibleCount = 8
+    private struct InspectionRequest: Identifiable {
+        let id = UUID()
+        let occurrence: Occurrence
+        let slice: HostnameEvidence.Slice
+    }
+
+    @State private var requested: InspectionRequest?
+    @State private var verified: VerifiedTarget?
+    @State private var verificationError: String?
+
+    private struct VerifiedTarget: Identifiable {
+        let id = UUID()
+        let snapshot: HostnameEvidence.VerifiedSnapshot
+        let componentDigest: String?
+        let sourceLabel: String
+        let host: String
+    }
+
+    private typealias Occurrence = HostnameEvidence.Occurrence
+
+    var body: some View {
+        GroupBox(label: HStack(spacing: 6) {
+            Text("Hostnames in this build")
+            FidelityBadge(.staticAnalysis)
+            InfoButton(articleID: "domain-file-evidence")
+        }) {
+            VStack(alignment: .leading, spacing: 8) {
+                if let evidence = report.hostnameEvidence, evidence.version == HostnameEvidence.currentVersion {
+                    findings(evidence)
+                } else {
+                    Text(report.hostnameEvidence == nil
+                         ? "File source unavailable in this report. Scan the original app to identify matching files."
+                         : "This report uses an unsupported hostname evidence version. Scan the original app for file sources.")
+                        .foregroundStyle(.secondary)
+                    if !report.hardcodedDomains.isEmpty {
+                        Text(report.hardcodedDomains.joined(separator: "\n"))
+                            .font(.callout.monospaced()).textSelection(.enabled)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+        }
+        .onChange(of: query) { visibleCount = 8 }
+        .task(id: requested?.id) {
+            guard let request = requested else { return }
+            let file = request.occurrence.file, bundle = report.bundle.url
+            do {
+                let snapshot = try await Task.detached(priority: .userInitiated) {
+                    try file.verifiedSnapshot(in: bundle, slice: request.slice)
+                }.value
+                try Task.checkCancellation()
+                let arch = request.slice.architecture
+                verified = VerifiedTarget(snapshot: snapshot, componentDigest: file.verifiedDigest, sourceLabel: file.path + " · " + arch, host: request.occurrence.match.host)
+            } catch {
+                guard !Task.isCancelled else { return }
+                verificationError = "\(file.path) · \(HostnameEvidence.VerificationError.unverified.localizedDescription)"
+            }
+            requested = nil
+        }
+        .sheet(item: $verified) { target in
+            DisassemblySummaryView(executableURL: target.snapshot.url, onClose: { verified = nil },
+                                   selectedHostname: target.host, verifiedSHA256: target.snapshot.digest, sourceLabel: target.sourceLabel,
+                                   componentDigest: target.componentDigest, archiveDigest: report.hostnameEvidence?.artifactSHA256)
+        }
+    }
+
+    @ViewBuilder
+    private func findings(_ evidence: HostnameEvidence) -> some View {
+        let occurrences = evidence.rankedOccurrences.filter { occurrence in
+            query.isEmpty || occurrence.match.host.localizedCaseInsensitiveContains(query)
+                || occurrence.file.path.localizedCaseInsensitiveContains(query)
+        }
+        Text([report.bundle.bundleID ?? report.bundle.url.lastPathComponent,
+              report.bundle.bundleVersion.map { "v\($0)" }, report.bundle.buildNumber.map { "build \($0)" }].compactMap { $0 }.joined(separator: " · "))
+            .font(.caption).foregroundStyle(.secondary)
+        let counts = evidence.findingCounts
+        Text("\(counts.total) host/file matches in \(counts.files) files · " + counts.breakdown)
+            .font(.caption).foregroundStyle(.secondary)
+        TextField("Find a hostname or file", text: $query)
+            .textFieldStyle(.roundedBorder)
+        if occurrences.isEmpty {
+            Text(query.isEmpty ? "No hostname strings found in the files examined." : "No matching hostname or file.")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+        ForEach(occurrences.prefix(visibleCount)) { occurrence in
+            occurrenceRow(occurrence)
+        }
+        if occurrences.count > visibleCount {
+            Button("Show more (\(occurrences.count - visibleCount) remaining)") { visibleCount += 25 }
+        }
+        if let verificationError {
+            Label(verificationError, systemImage: "exclamationmark.triangle")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        Divider()
+        coverage(evidence)
+    }
+
+    private func occurrenceRow(_ occurrence: Occurrence) -> some View {
+        let file = occurrence.file, match = occurrence.match
+        return HStack(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(match.host).font(.callout.monospaced().bold())
+                    Text(match.evidenceKind.label).font(.caption).foregroundStyle(.secondary)
+                }
+                Text(file.sourceLabel).font(.caption.monospaced()).textSelection(.enabled)
+                Text(match.locationSummary).font(.caption).foregroundStyle(.secondary)
+                DisclosureGroup("File details") {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let component = file.component { Text("Component · \(component)") }
+                        if file.executable && match.slice == nil { Text("Architecture for this occurrence is unknown.") }
+                        Text(file.coverageSummary)
+                        Text(file.identitySummary)
+                    }
+                    .textSelection(.enabled)
+                }
+                .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            if file.executable {
+                let slices = match.recordedSlices(in: file)
+                if let first = match.slice ?? slices.first, file.verifiedDigest != nil, slices.contains(first) {
+                    Button(requested?.occurrence.id == occurrence.id ? "Verifying…" : "Inspect executable") {
+                        verificationError = nil
+                        requested = InspectionRequest(occurrence: occurrence, slice: first)
+                    }
+                    .disabled(requested != nil).controlSize(.small)
+                    if slices.count > 1 {
+                        Menu("Choose slice") {
+                            ForEach(slices, id: \.self) { slice in
+                                Button(slice.architecture) {
+                                    verificationError = nil
+                                    requested = InspectionRequest(occurrence: occurrence, slice: slice)
+                                }
+                            }
+                        }
+                        .menuStyle(.borderlessButton).fixedSize().controlSize(.small).disabled(requested != nil)
+                    }
+                } else {
+                    Text(file.verifiedDigest == nil ? "Full file identity unavailable" : "Occurrence slice unavailable")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Button {
+                let scope = [report.bundle.bundleID, report.bundle.bundleVersion, report.bundle.buildNumber.map { "build \($0)" }].compactMap { $0 }.joined(separator: " ")
+                let row = ["Found in file", scope, match.host, match.evidenceKind.label, file.sourceLabel, match.locationSummary,
+                           file.coverageSummary, report.hostnameEvidence?.artifactSHA256.map { "Artifact SHA-256 \($0)" },
+                           file.identitySummary]
+                    .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(row, forType: .string)
+            } label: {
+                Label("Copy file evidence", systemImage: "doc.on.doc").labelStyle(.iconOnly)
+            }
+            .buttonStyle(.borderless).help("Copy hostname, source, location and scan coverage")
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func coverage(_ evidence: HostnameEvidence) -> some View {
+        let incomplete = evidence.files.filter { !$0.limits.isEmpty }
+        return DisclosureGroup("Scan coverage · \(evidence.files.count) files\(evidence.complete ? "" : " · partial")") {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(evidence.artifactSHA256.map { "Artifact SHA-256 · \($0)" } ?? evidence.artifactIdentityNote ?? "Original artifact digest unavailable.")
+                if let digest = evidence.mainExecutableSHA256 { Text("Main executable SHA-256 · " + digest) }
+                Text(evidence.scopeSummary)
+                ForEach(evidence.limits, id: \.self) { Text($0) }
+                ForEach(incomplete) { file in
+                    Text("\(file.path) · \(file.coverageSummary)")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .textSelection(.enabled)
+        }
+        .font(.caption).foregroundStyle(.secondary)
     }
 }

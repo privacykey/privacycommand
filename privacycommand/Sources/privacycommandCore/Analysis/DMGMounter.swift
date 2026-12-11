@@ -98,20 +98,26 @@ public enum DMGMounter {
     /// bundle. We deliberately stop at the first hit — most DMGs ship a
     /// single app, and surfacing a chooser for the rare multi-app DMG
     /// would be more confusing than helpful.
-    public static func firstAppBundle(in mountPoint: URL) -> URL? {
+    public static func firstAppBundle(in mountPoint: URL, maxDepth: Int = 6) -> URL? {
+        guard maxDepth > 0 else { return nil }
         let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
         guard let entries = try? fm.contentsOfDirectory(
             at: mountPoint,
-            includingPropertiesForKeys: [.isDirectoryKey],
+            includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles, .skipsPackageDescendants])
         else { return nil }
         // Prefer top-level .app first — most DMGs have exactly that.
-        if let top = entries.first(where: { $0.pathExtension == "app" }) {
-            return top
+        for entry in entries {
+            let values = try? entry.resourceValues(forKeys: Set(keys))
+            guard values?.isSymbolicLink != true, values?.isDirectory == true else { continue }
+            if entry.pathExtension.lowercased() == "app" { return entry }
         }
-        // Otherwise walk one level deeper (some DMGs nest under "Applications/").
-        for sub in entries where (try? sub.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
-            if let app = firstAppBundle(in: sub) { return app }
+        // Otherwise walk deeper without following symlinks (e.g. a DMG's `Applications` alias).
+        for sub in entries {
+            let values = try? sub.resourceValues(forKeys: Set(keys))
+            guard values?.isSymbolicLink != true, values?.isDirectory == true else { continue }
+            if let app = firstAppBundle(in: sub, maxDepth: maxDepth - 1) { return app }
         }
         return nil
     }
@@ -135,6 +141,29 @@ public enum DMGMounter {
             task.standardOutput = outPipe
             task.standardError = errPipe
 
+            // Drain both pipes concurrently while hdiutil runs so large EULA /
+            // multi-volume plist output can never fill the 64 KB pipe buffer.
+            final class PipeStore: @unchecked Sendable {
+                let lock = NSLock()
+                var outData = Data()
+                var errData = Data()
+            }
+            let store = PipeStore()
+            let drainQueue = DispatchQueue(label: "privacycommand.hdiutil.drain", attributes: .concurrent)
+            let reads = DispatchGroup()
+            reads.enter()
+            drainQueue.async {
+                let d = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+                store.lock.withLock { store.outData = d }
+                reads.leave()
+            }
+            reads.enter()
+            drainQueue.async {
+                let d = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+                store.lock.withLock { store.errData = d }
+                reads.leave()
+            }
+
             // 60-second wall-clock cap. Mounting a sparse DMG can be
             // slow on first attach but rarely takes more than a few
             // seconds. We don't want to wedge the auditor if hdiutil
@@ -145,15 +174,12 @@ public enum DMGMounter {
             }
             task.terminationHandler = { proc in
                 timeoutTask.cancel()
-                // Read to EOF, not availableData — a single availableData call
-                // can under-read a multi-volume `-plist` and make a good attach
-                // look like a parse failure (and then leak the volume).
-                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                _ = reads.wait(timeout: .now() + 2)
+                let (out, err) = store.lock.withLock { (store.outData, store.errData) }
                 if proc.terminationStatus == 0 {
-                    cont.resume(returning: outData)
+                    cont.resume(returning: out)
                 } else {
-                    let stderr = String(data: errData, encoding: .utf8) ?? ""
+                    let stderr = String(decoding: err, as: UTF8.self)
                     cont.resume(throwing: MountError.hdiutilFailed(
                         proc.terminationStatus, stderr))
                 }
@@ -161,6 +187,9 @@ public enum DMGMounter {
             do {
                 try task.run()
             } catch {
+                timeoutTask.cancel()
+                try? outPipe.fileHandleForWriting.close()
+                try? errPipe.fileHandleForWriting.close()
                 cont.resume(throwing: error)
             }
         }

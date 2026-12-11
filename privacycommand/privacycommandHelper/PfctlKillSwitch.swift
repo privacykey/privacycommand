@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Manages a `pf` anchor that drops all outbound traffic to a chosen
 /// set of IP addresses. Used to implement the network kill switch.
@@ -14,16 +15,14 @@ import Foundation
 ///
 /// **Anchor lifecycle**:
 ///   1. Write the anchor file at /etc/pf.anchors/com.permissionauditor.killswitch
-///   2. Append a hook line in /etc/pf.conf so the system pf includes our
-///      anchor when reloaded. (We restore /etc/pf.conf on remove.)
+///   2. Append two hook lines in /etc/pf.conf so the system pf includes our
+///      anchor when reloaded. (We remove only our hook lines on remove.)
 ///   3. Reload the system ruleset: `pfctl -f /etc/pf.conf`
-///   4. Enable pf if it isn't already: `pfctl -e`
-///   5. Populate the address table: `pfctl -a anchor -t blocked -T add ...`
-///
-/// On remove we flush the anchor (`pfctl -a anchor -F all`) and roll
-/// back the /etc/pf.conf change. We never disable pf system-wide on
-/// remove — that would clobber any other firewall rules the user has
-/// configured (Lulu, Little Snitch, corporate MDM, etc.).
+///   4. Enable pf with a reference token (`pfctl -E`) and release it with
+///      `pfctl -X <token>` on remove.
+///   5. Populate the address table: `pfctl -a anchor -t blocked -T add -- ...`
+///      using strictly validated single IPv4/IPv6 literals (no flags, CIDRs,
+///      loopback, unspecified, or link-local addresses).
 final class PfctlKillSwitch {
 
     static let anchorName = "com.permissionauditor.killswitch"
@@ -33,99 +32,113 @@ final class PfctlKillSwitch {
     static let pfConfBackupPath = "/etc/pf.conf.permauditor.bak"
     static let pfctlPath = "/sbin/pfctl"
 
-    /// Tracks whether we've added the anchor hook to /etc/pf.conf so
-    /// that `remove()` knows whether to roll back.
-    private var didModifyPfConf = false
+    private let lock = NSLock()
+    private var enableToken: String?
 
     // MARK: - Public API
 
     func install(addresses: [String]) throws {
-        // Sanitize input — drop empty strings and obvious garbage. We
-        // don't validate IPs strictly; pfctl will reject malformed
-        // entries when the table is populated.
-        let cleaned = addresses
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && !$0.contains(" ") }
-        guard !cleaned.isEmpty else {
-            throw KillSwitchError.noAddresses
-        }
+        try lock.withLock {
+            let cleaned = Self.validatedAddresses(addresses)
+            guard !cleaned.isEmpty else {
+                throw KillSwitchError.noAddresses
+            }
 
-        // 1. Write the anchor file. The rule blocks outbound traffic to
-        // the named table — table contents are populated separately so
-        // we can update them without rewriting the rule.
-        let anchorRule = """
-            table <\(Self.tableName)> persist
-            block drop out quick to <\(Self.tableName)>
-            """
-        try anchorRule.write(toFile: Self.anchorFile,
-                             atomically: true, encoding: .utf8)
+            // 1. Write the anchor file.
+            let anchorRule = """
+                table <\(Self.tableName)> persist
+                block drop out quick to <\(Self.tableName)>
+                """ + "\n"
+            try anchorRule.write(toFile: Self.anchorFile,
+                                 atomically: true, encoding: .utf8)
 
-        // 2. Add an anchor hook to /etc/pf.conf if it isn't already there.
-        try ensurePfConfHook()
+            // 2. Add two valid pf.conf hook lines if not already present.
+            try ensurePfConfHook()
 
-        // 3. Reload the system ruleset so our anchor's hook is picked up.
-        let load = run(Self.pfctlPath, ["-f", Self.pfConfPath])
-        guard load.status == 0 else {
-            throw KillSwitchError.pfctlFailed("pfctl -f", load.stderr)
-        }
+            // 3. Reload the system ruleset; roll back our hook lines if reload fails.
+            let load = run(Self.pfctlPath, ["-f", Self.pfConfPath])
+            guard load.status == 0 else {
+                try? rollbackPfConfHook()
+                throw KillSwitchError.pfctlFailed("pfctl -f", load.stderr)
+            }
 
-        // 4. Enable pf if it isn't already. Returns non-zero ("pf already
-        // enabled") if it's already on — that's fine, we ignore stderr.
-        _ = run(Self.pfctlPath, ["-E"])
+            // 4. Enable pf with a tracked reference token so we release only our
+            //    own reference on remove without disturbing other firewall rules.
+            if enableToken == nil {
+                let enable = run(Self.pfctlPath, ["-E"])
+                guard enable.status == 0 else {
+                    _ = run(Self.pfctlPath, ["-a", Self.anchorName, "-F", "all"])
+                    try? rollbackPfConfHook()
+                    throw KillSwitchError.pfctlFailed("pfctl -E", enable.stderr)
+                }
+                enableToken = Self.parseEnableToken(enable.stderr + "\n" + enable.stdout)
+            }
 
-        // 5. Populate the table. `-T flush` first to handle the case where
-        // install() is called twice (e.g. user updated the address set).
-        _ = run(Self.pfctlPath, ["-a", Self.anchorName,
-                                 "-t", Self.tableName, "-T", "flush"])
-        let add = run(Self.pfctlPath, ["-a", Self.anchorName,
-                                       "-t", Self.tableName, "-T", "add"]
-                      + cleaned)
-        guard add.status == 0 else {
-            throw KillSwitchError.pfctlFailed("pfctl -T add", add.stderr)
+            // 5. Populate the table. `--` ends option parsing before validated IPs.
+            _ = run(Self.pfctlPath, ["-a", Self.anchorName,
+                                     "-t", Self.tableName, "-T", "flush"])
+            let add = run(Self.pfctlPath, ["-a", Self.anchorName,
+                                           "-t", Self.tableName, "-T", "add", "--"]
+                          + cleaned)
+            guard add.status == 0 else {
+                _ = run(Self.pfctlPath, ["-a", Self.anchorName, "-F", "all"])
+                if let token = enableToken {
+                    _ = run(Self.pfctlPath, ["-X", token])
+                    enableToken = nil
+                }
+                try? rollbackPfConfHook()
+                throw KillSwitchError.pfctlFailed("pfctl -T add", add.stderr)
+            }
         }
     }
 
     func remove() throws {
-        // Flush the anchor — drops all rules and the table contents.
-        _ = run(Self.pfctlPath, ["-a", Self.anchorName, "-F", "all"])
-        // Roll back our /etc/pf.conf change if we made one.
-        try rollbackPfConfHook()
-        // We deliberately do *not* disable pf — the user might have
-        // their own pf rules (or another firewall) and we shouldn't
-        // clobber those.
+        try lock.withLock {
+            // Flush the anchor — drops all rules and the table contents.
+            _ = run(Self.pfctlPath, ["-a", Self.anchorName, "-F", "all"])
+            // Release our pf enable reference token if we acquired one.
+            if let token = enableToken {
+                _ = run(Self.pfctlPath, ["-X", token])
+                enableToken = nil
+            }
+            // Surgically remove only our hook lines from /etc/pf.conf.
+            try rollbackPfConfHook()
+        }
     }
 
-    // MARK: - /etc/pf.conf hook management
+    // MARK: - Address validation & /etc/pf.conf hook management (delegated to HelperSecurityLogic)
+
+    static func validatedAddresses(_ addresses: [String]) -> [String] {
+        HelperSecurityLogic.validatedKillSwitchAddresses(addresses)
+    }
+
+    private static func parseEnableToken(_ output: String) -> String? {
+        HelperSecurityLogic.parsePfEnableToken(output)
+    }
 
     private func ensurePfConfHook() throws {
-        let line = "anchor \"\(Self.anchorName)\" load anchor \"\(Self.anchorName)\" from \"\(Self.anchorFile)\""
-        let existing = (try? String(contentsOfFile: Self.pfConfPath, encoding: .utf8)) ?? ""
-        if existing.contains(line) { return }   // already installed
-
-        // Back up the original pf.conf so remove() can restore it.
-        if !FileManager.default.fileExists(atPath: Self.pfConfBackupPath) {
-            try? existing.write(toFile: Self.pfConfBackupPath,
-                                atomically: true, encoding: .utf8)
+        // Abort rather than clobber /etc/pf.conf if it cannot be read cleanly.
+        let existing = try String(contentsOfFile: Self.pfConfPath, encoding: .utf8)
+        let (updated, changed) = HelperSecurityLogic.insertPfAnchorHooks(
+            in: existing, anchorName: Self.anchorName, anchorFile: Self.anchorFile)
+        if changed {
+            try updated.write(toFile: Self.pfConfPath, atomically: true, encoding: .utf8)
         }
-        let updated = existing.hasSuffix("\n") ? existing + line + "\n"
-                                               : existing + "\n" + line + "\n"
-        try updated.write(toFile: Self.pfConfPath,
-                          atomically: true, encoding: .utf8)
-        didModifyPfConf = true
     }
 
     private func rollbackPfConfHook() throws {
-        guard FileManager.default.fileExists(atPath: Self.pfConfBackupPath) else {
-            return
+        guard FileManager.default.fileExists(atPath: Self.pfConfPath) else { return }
+        let existing = try String(contentsOfFile: Self.pfConfPath, encoding: .utf8)
+        let (updated, changed) = HelperSecurityLogic.removePfAnchorHooks(
+            in: existing, anchorName: Self.anchorName, anchorFile: Self.anchorFile)
+        if changed {
+            try updated.write(toFile: Self.pfConfPath, atomically: true, encoding: .utf8)
+            _ = run(Self.pfctlPath, ["-f", Self.pfConfPath])
         }
-        let original = try String(contentsOfFile: Self.pfConfBackupPath,
-                                  encoding: .utf8)
-        try original.write(toFile: Self.pfConfPath,
-                           atomically: true, encoding: .utf8)
-        try? FileManager.default.removeItem(atPath: Self.pfConfBackupPath)
-        // Reload pf so the rollback takes effect immediately.
-        _ = run(Self.pfctlPath, ["-f", Self.pfConfPath])
-        didModifyPfConf = false
+        // Clean up any legacy backup file left by older versions without overwriting user edits.
+        if FileManager.default.fileExists(atPath: Self.pfConfBackupPath) {
+            try? FileManager.default.removeItem(atPath: Self.pfConfBackupPath)
+        }
     }
 
     // MARK: - Subprocess helper
@@ -136,7 +149,7 @@ final class PfctlKillSwitch {
         let stderr: String
     }
 
-    private func run(_ path: String, _ args: [String]) -> RunResult {
+    private func run(_ path: String, _ args: [String], timeout: TimeInterval = 10) -> RunResult {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: path)
         task.arguments = args
@@ -144,15 +157,46 @@ final class PfctlKillSwitch {
         let errPipe = Pipe()
         task.standardOutput = outPipe
         task.standardError = errPipe
+
+        let exited = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in exited.signal() }
         do { try task.run() } catch {
             return .init(status: -1, stdout: "", stderr: "\(error)")
         }
-        task.waitUntilExit()
-        let outStr = String(data: outPipe.fileHandleForReading.availableData,
-                            encoding: .utf8) ?? ""
-        let errStr = String(data: errPipe.fileHandleForReading.availableData,
-                            encoding: .utf8) ?? ""
-        return .init(status: task.terminationStatus, stdout: outStr, stderr: errStr)
+
+        let outQueue = DispatchQueue(label: "privacycommand.pfctl.drain.stdout")
+        let errQueue = DispatchQueue(label: "privacycommand.pfctl.drain.stderr")
+        let group = DispatchGroup()
+        let dataLock = NSLock()
+        var outData = Data()
+        var errData = Data()
+        group.enter()
+        outQueue.async {
+            let d = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+            dataLock.withLock { outData = d }
+            group.leave()
+        }
+        group.enter()
+        errQueue.async {
+            let d = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+            dataLock.withLock { errData = d }
+            group.leave()
+        }
+
+        if exited.wait(timeout: .now() + timeout) == .timedOut, task.isRunning {
+            task.terminate()
+            if exited.wait(timeout: .now() + .milliseconds(200)) == .timedOut, task.isRunning {
+                kill(task.processIdentifier, SIGKILL)
+            }
+            task.waitUntilExit()
+        }
+        _ = group.wait(timeout: .now() + 2)
+        let (finalOut, finalErr) = dataLock.withLock { (outData, errData) }
+        return .init(
+            status: task.terminationStatus,
+            stdout: String(decoding: finalOut, as: UTF8.self),
+            stderr: String(decoding: finalErr, as: UTF8.self)
+        )
     }
 }
 
@@ -163,7 +207,7 @@ enum KillSwitchError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .noAddresses:
-            return "No addresses supplied for the kill switch."
+            return "No valid non-local IP addresses supplied for the kill switch."
         case .pfctlFailed(let cmd, let stderr):
             return "\(cmd) failed: \(stderr.trimmingCharacters(in: .whitespacesAndNewlines))"
         }

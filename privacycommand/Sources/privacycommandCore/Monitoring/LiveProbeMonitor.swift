@@ -29,7 +29,9 @@ public actor LiveProbeMonitor {
     public nonisolated let pollInterval: TimeInterval
 
     private var pollTask: Task<Void, Never>?
-    private var logStdoutTask: Task<Void, Never>?
+    private var logTask: Task<Void, Never>?
+    private var logStreamCont: AsyncStream<Data>.Continuation?
+    private var logHandle: FileHandle?
     private var logProcess: Process?
 
     private var trackedPIDs: Set<Int32> = []
@@ -90,10 +92,14 @@ public actor LiveProbeMonitor {
         stopped = true
         pollTask?.cancel()
         pollTask = nil
+        logHandle?.readabilityHandler = nil
+        logHandle = nil
+        logStreamCont?.finish()
+        logStreamCont = nil
+        logTask?.cancel()
+        logTask = nil
         logProcess?.terminate()
         logProcess = nil
-        logStdoutTask?.cancel()
-        logStdoutTask = nil
         continuation?.finish()
     }
 
@@ -213,38 +219,46 @@ public actor LiveProbeMonitor {
         ]
         let pipe = Pipe()
         proc.standardOutput = pipe
-        proc.standardError = Pipe()
+        proc.standardError = FileHandle.nullDevice
+        let handle = pipe.fileHandleForReading
+        let (chunkStream, chunkCont) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(512))
+        logStreamCont = chunkCont
+        logTask?.cancel()
+        logTask = Task { [weak self] in
+            let lineBuffer = LineBuffer()
+            for await chunk in chunkStream {
+                if Task.isCancelled { break }
+                guard let self else { break }
+                for line in lineBuffer.append(chunk) {
+                    await self.handleLogLine(line)
+                }
+            }
+        }
+        handle.readabilityHandler = { fh in
+            let chunk = fh.availableData
+            if chunk.isEmpty {
+                fh.readabilityHandler = nil
+                chunkCont.finish()
+                return
+            }
+            chunkCont.yield(chunk)
+        }
+        proc.terminationHandler = { _ in
+            handle.readabilityHandler = nil
+            chunkCont.finish()
+        }
         do { try proc.run() } catch {
+            handle.readabilityHandler = nil
+            chunkCont.finish()
+            logTask?.cancel()
+            logTask = nil
+            logStreamCont = nil
             // log-stream not available is non-fatal — pasteboard polling
             // still works.
             return
         }
+        logHandle = handle
         logProcess = proc
-
-        // Tail stdout in chunks. We can't use `handle.bytes.lines` here
-        // because that's an AsyncSequence on FileHandle which behaves
-        // poorly with long-running subprocesses (the file handle never
-        // signals EOF). Manual chunking + newline-splitting is more
-        // robust.
-        let handle = pipe.fileHandleForReading
-        logStdoutTask = Task { [weak self] in
-            var buffer = Data()
-            while !Task.isCancelled {
-                let chunk = handle.availableData
-                if chunk.isEmpty {
-                    try? await Task.sleep(nanoseconds: 100_000_000) // 100 ms
-                    continue
-                }
-                buffer.append(chunk)
-                while let nl = buffer.firstIndex(of: 0x0A) {
-                    let lineData = buffer.prefix(upTo: nl)
-                    buffer.removeSubrange(0..<(nl + 1))
-                    if let line = String(data: lineData, encoding: .utf8) {
-                        await self?.handleLogLine(line)
-                    }
-                }
-            }
-        }
     }
 
     private func handleLogLine(_ line: String) {

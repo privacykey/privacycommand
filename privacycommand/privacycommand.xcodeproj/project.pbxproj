@@ -124,6 +124,7 @@
 		0BBBBBBB000000000000C142 /* BatchAppResult.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C142 /* BatchAppResult.swift */; };
 		0BBBBBBB000000000000C143 /* BatchAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C143 /* BatchAnalyzer.swift */; };
 		0BBBBBBB000000000000C150 /* EmbeddedResourceScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C150 /* EmbeddedResourceScanner.swift */; };
+		0BBBBBBB000000000000C16F /* HostnameEvidence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C16F /* HostnameEvidence.swift */; };
 		0BBBBBBB000000000000C151 /* AppRuntimeDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C151 /* AppRuntimeDetector.swift */; };
 		0BBBBBBB000000000000C152 /* AppExtensionScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C152 /* AppExtensionScanner.swift */; };
 		0BBBBBBB000000000000C153 /* RequiredReasonAPIs.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C153 /* RequiredReasonAPIs.swift */; };
@@ -161,11 +162,14 @@
 		0BBBBBBB000000000000C903 /* HomebrewDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C903 /* HomebrewDetector.swift */; };
 		0BBBBBBB000000000000C904 /* UpdatePreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C904 /* UpdatePreferences.swift */; };
 		0BBBBBBB000000000000C905 /* CommandLineTool.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C905 /* CommandLineTool.swift */; };
+		0BBBBBBB000000000000C906 /* CaskArtifactFetcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C906 /* CaskArtifactFetcher.swift */; };
+		0BBBBBBB000000000000C907 /* HomebrewCaskInventory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000C907 /* HomebrewCaskInventory.swift */; };
 		0BBBBBBB000000000000D001 /* PathClassifierTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000D001 /* PathClassifierTests.swift */; };
 		0BBBBBBB000000000000D002 /* BinaryStringScannerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000D002 /* BinaryStringScannerTests.swift */; };
 		0BBBBBBB000000000000D003 /* StaticAnalyzerSmokeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000D003 /* StaticAnalyzerSmokeTests.swift */; };
 		0BBBBBBB000000000000D004 /* CodesignDeveloperNameTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000D004 /* CodesignDeveloperNameTests.swift */; };
 		0BBBBBBB000000000000D005 /* SecretsScannerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000D005 /* SecretsScannerTests.swift */; };
+		0BBBBBBB000000000000D006 /* HostnameInspectorViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000D006 /* HostnameInspectorViewTests.swift */; };
 		0DDDDDDD000000000000B003 /* PrivacyKeyDatabase.json in Resources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000B003 /* PrivacyKeyDatabase.json */; };
 		0DDDDDDD000000000000B004 /* PathClassifier.json in Resources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000B004 /* PathClassifier.json */; };
 		0DDDDDDD000000000000B005 /* RiskRules.json in Resources */ = {isa = PBXBuildFile; fileRef = 0FFFFFFF000000000000B005 /* RiskRules.json */; };
@@ -362,6 +366,7 @@
 		0FFFFFFF000000000000C142 /* BatchAppResult.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BatchAppResult.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000C143 /* BatchAnalyzer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BatchAnalyzer.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000C150 /* EmbeddedResourceScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedResourceScanner.swift; sourceTree = "<group>"; };
+		0FFFFFFF000000000000C16F /* HostnameEvidence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostnameEvidence.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000C151 /* AppRuntimeDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppRuntimeDetector.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000C152 /* AppExtensionScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppExtensionScanner.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000C153 /* RequiredReasonAPIs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RequiredReasonAPIs.swift; sourceTree = "<group>"; };
@@ -398,11 +403,14 @@
 		0FFFFFFF000000000000C903 /* HomebrewDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomebrewDetector.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000C904 /* UpdatePreferences.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdatePreferences.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000C905 /* CommandLineTool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandLineTool.swift; sourceTree = "<group>"; };
+		0FFFFFFF000000000000C906 /* CaskArtifactFetcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaskArtifactFetcher.swift; sourceTree = "<group>"; };
+		0FFFFFFF000000000000C907 /* HomebrewCaskInventory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomebrewCaskInventory.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000D001 /* PathClassifierTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PathClassifierTests.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000D002 /* BinaryStringScannerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BinaryStringScannerTests.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000D003 /* StaticAnalyzerSmokeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StaticAnalyzerSmokeTests.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000D004 /* CodesignDeveloperNameTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodesignDeveloperNameTests.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000D005 /* SecretsScannerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretsScannerTests.swift; sourceTree = "<group>"; };
+		0FFFFFFF000000000000D006 /* HostnameInspectorViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostnameInspectorViewTests.swift; sourceTree = "<group>"; };
 		0FFFFFFF000000000000E001 /* privacycommand.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = privacycommand.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		0FFFFFFF000000000000E002 /* privacycommandTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = privacycommandTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		45C386EC5EE885DE4E4DFA6F /* Shared.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = Shared.xcconfig; path = ../Config/Shared.xcconfig; sourceTree = "<group>"; };
@@ -659,6 +667,7 @@
 				0FFFFFFF000000000000C152 /* AppExtensionScanner.swift */,
 				0FFFFFFF000000000000C151 /* AppRuntimeDetector.swift */,
 				0FFFFFFF000000000000C150 /* EmbeddedResourceScanner.swift */,
+				0FFFFFFF000000000000C16F /* HostnameEvidence.swift */,
 				0FFFFFFF000000000000C116 /* SandboxContainerInspector.swift */,
 				0FFFFFFF000000000000C117 /* BTMAuditor.swift */,
 				0FFFFFFF000000000000C118 /* NotarizationDeepDive.swift */,
@@ -761,6 +770,8 @@
 				0FFFFFFF000000000000C903 /* HomebrewDetector.swift */,
 				0FFFFFFF000000000000C904 /* UpdatePreferences.swift */,
 				0FFFFFFF000000000000C905 /* CommandLineTool.swift */,
+				0FFFFFFF000000000000C906 /* CaskArtifactFetcher.swift */,
+				0FFFFFFF000000000000C907 /* HomebrewCaskInventory.swift */,
 			);
 			path = Updates;
 			sourceTree = "<group>";
@@ -792,6 +803,7 @@
 				0FFFFFFF000000000000D003 /* StaticAnalyzerSmokeTests.swift */,
 				0FFFFFFF000000000000D004 /* CodesignDeveloperNameTests.swift */,
 				0FFFFFFF000000000000D005 /* SecretsScannerTests.swift */,
+				0FFFFFFF000000000000D006 /* HostnameInspectorViewTests.swift */,
 			);
 			name = Tests;
 			path = Tests/privacycommandCoreTests;
@@ -1109,6 +1121,7 @@
 				0BBBBBBB000000000000C152 /* AppExtensionScanner.swift in Sources */,
 				0BBBBBBB000000000000C151 /* AppRuntimeDetector.swift in Sources */,
 				0BBBBBBB000000000000C150 /* EmbeddedResourceScanner.swift in Sources */,
+				0BBBBBBB000000000000C16F /* HostnameEvidence.swift in Sources */,
 				0BBBBBBB000000000000C116 /* SandboxContainerInspector.swift in Sources */,
 				0BBBBBBB000000000000C117 /* BTMAuditor.swift in Sources */,
 				0BBBBBBB000000000000C125 /* MalimiteImporter.swift in Sources */,
@@ -1155,6 +1168,8 @@
 				0BBBBBBB000000000000C903 /* HomebrewDetector.swift in Sources */,
 				0BBBBBBB000000000000C904 /* UpdatePreferences.swift in Sources */,
 				0BBBBBBB000000000000C905 /* CommandLineTool.swift in Sources */,
+				0BBBBBBB000000000000C906 /* CaskArtifactFetcher.swift in Sources */,
+				0BBBBBBB000000000000C907 /* HomebrewCaskInventory.swift in Sources */,
 				0BBBBBBB000000000000C008 /* AppStoreInfo.swift in Sources */,
 				0BBBBBBB000000000000C11B /* MASReceiptDetector.swift in Sources */,
 				0BBBBBBB000000000000C11C /* AppStoreLookup.swift in Sources */,
@@ -1214,6 +1229,7 @@
 				0BBBBBBB000000000000D003 /* StaticAnalyzerSmokeTests.swift in Sources */,
 				0BBBBBBB000000000000D004 /* CodesignDeveloperNameTests.swift in Sources */,
 				0BBBBBBB000000000000D005 /* SecretsScannerTests.swift in Sources */,
+				0BBBBBBB000000000000D006 /* HostnameInspectorViewTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

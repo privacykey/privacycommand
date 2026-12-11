@@ -48,6 +48,9 @@ jobs:
       - name: Run tests
         run: swift test
 
+      - name: Compare hostname evidence in two local app fixtures
+        run: python3 ../scripts/test-hostname-evidence.py .build/debug/privacycommand
+
       - name: CLI smoke test (privacycommand exit-code contract)
         # Exercises the built executable end-to-end: a parseable system app must
         # analyze cleanly and exit 0. Skipped if the runner image lacks it.

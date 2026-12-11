@@ -112,6 +112,7 @@ public actor VMGuestSession {
     /// `.decompileFailed` / a disconnect.
     private var decompileCont: CheckedContinuation<DecompilationIndex, Error>?
     private var decompileClasses: [DecompiledClass] = []
+    private var decompileHostCapped = false
     private var decompileScope: DecompileScope?
     private var decompileBinaryPath: String?
 
@@ -141,10 +142,10 @@ public actor VMGuestSession {
         self.pathClassifier = pathClassifier
         self.riskClassifier = riskClassifier
 
-        let (es, ec) = AsyncStream<DynamicEvent>.makeStream()
-        let (ls, lc) = AsyncStream<LiveProbeEvent>.makeStream()
-        let (rs, rc) = AsyncStream<SystemResourceMonitor.Sample>.makeStream()
-        let (ns, nc) = AsyncStream<Notice>.makeStream()
+        let (es, ec) = AsyncStream<DynamicEvent>.makeStream(bufferingPolicy: .bufferingNewest(4096))
+        let (ls, lc) = AsyncStream<LiveProbeEvent>.makeStream(bufferingPolicy: .bufferingNewest(1024))
+        let (rs, rc) = AsyncStream<SystemResourceMonitor.Sample>.makeStream(bufferingPolicy: .bufferingNewest(1024))
+        let (ns, nc) = AsyncStream<Notice>.makeStream(bufferingPolicy: .bufferingNewest(1024))
         self.events = es; self.eventsCont = ec
         self.liveProbes = ls; self.liveProbesCont = lc
         self.resourceSamples = rs; self.resourceCont = rc
@@ -195,6 +196,7 @@ public actor VMGuestSession {
                           handshakeTimeout: TimeInterval = 5) async throws -> DecompilationIndex {
         _ = try await connectAndHandshake(timeout: handshakeTimeout)
         decompileClasses = []
+        decompileHostCapped = false
         decompileScope = scope
         decompileBinaryPath = guestBundlePath
         return try await withTaskCancellationHandler {
@@ -231,21 +233,15 @@ public actor VMGuestSession {
         do {
             try await openConnection(timeout: timeout)
             startReceiveLoop()
-            return try await withThrowingTaskGroup(of: AgentInfo.self) { group in
-                group.addTask { try await self.awaitHandshake() }
-                group.addTask {
-                    try await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
-                    throw SessionError.handshakeTimeout
-                }
-                defer { group.cancelAll() }
-                guard let info = try await group.next() else {
-                    throw SessionError.handshakeTimeout
-                }
-                return info
+            let timeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                await self?.failHandshakeIfPending(SessionError.handshakeTimeout)
             }
+            defer { timeoutTask.cancel() }
+            return try await awaitHandshake()
         } catch {
-            // Resolve any still-pending handshake waiter (e.g. the timeout
-            // task won) exactly once, and drop the half-open connection.
+            // Resolve any still-pending handshake waiter exactly once, and drop the half-open connection.
             failHandshakeIfPending(error)
             throw error
         }
@@ -340,7 +336,8 @@ public actor VMGuestSession {
                 return
             }
             guard let decoded else { return }   // need more bytes
-            readBuffer.removeFirst(decoded.bytesConsumed)
+            readBuffer.removeSubrange(readBuffer.startIndex..<(readBuffer.startIndex + decoded.bytesConsumed))
+            if readBuffer.isEmpty { readBuffer = Data() }
             handle(decoded.envelope)
         }
     }
@@ -387,6 +384,7 @@ public actor VMGuestSession {
                 localEndpoint: .init(address: "", port: 0),
                 remoteEndpoint: .init(address: remoteAddress, port: remotePort),
                 remoteHostname: remoteHost,
+                remoteHostnameSource: remoteHost == nil ? nil : .guestReported,
                 bytesSent: bytesSent, bytesReceived: bytesReceived,
                 tlsSNI: tlsSNI, payloadSamples: [],
                 risk: .expected)
@@ -414,12 +412,18 @@ public actor VMGuestSession {
             deliver(.targetExited(exitCode: exitCode, signal: signal))
 
         case .decompiledClass(let json):
+            // Cap retained classes so a misbehaving peer cannot exhaust host memory.
+            guard decompileClasses.count < 20_000 else {
+                decompileHostCapped = true
+                return
+            }
             if let data = json.data(using: .utf8),
                let cls = try? decoder.decode(DecompiledClass.self, from: data) {
                 decompileClasses.append(cls)
             }
 
         case .decompileComplete(let truncated, let functionCount):
+            let effectiveTruncated = truncated || decompileHostCapped
             let index = DecompilationIndex(
                 source: .ghidra,
                 binaryPath: decompileBinaryPath ?? "",
@@ -428,10 +432,11 @@ public actor VMGuestSession {
                     $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
                 },
                 functionCount: functionCount,
-                truncated: truncated,
-                note: truncated ? "Capped — some functions were not decompiled." : nil)
+                truncated: effectiveTruncated,
+                note: effectiveTruncated ? "Capped — some functions were not decompiled." : nil)
             decompileCont?.resume(returning: index)
             decompileCont = nil
+            decompileHostCapped = false
 
         case .decompileFailed(let message):
             failDecompileIfPending(SessionError.decompileFailed(message))

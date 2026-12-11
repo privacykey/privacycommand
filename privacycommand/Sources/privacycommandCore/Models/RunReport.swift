@@ -128,7 +128,18 @@ public struct PathCategoryCount: Codable, Hashable, Sendable {
 }
 
 public struct HostFrequency: Codable, Hashable, Sendable {
+    public static func summarize(_ events: [NetworkEvent]) -> [HostFrequency] {
+        Dictionary(grouping: events, by: { $0.connectionHostname ?? $0.remoteEndpoint.address }).map { host, events in
+            var row = HostFrequency(host: host, bytesSent: events.reduce(0) { $0 + $1.bytesSent },
+                                    bytesReceived: events.reduce(0) { $0 + $1.bytesReceived }, connectionCount: events.count)
+            let names = Set(events.compactMap(\.reverseLookupName))
+            if events.allSatisfy({ $0.connectionHostname == nil }), names.count == 1 { row.reverseLookupName = names.first }
+            return row
+        }.sorted { $0.connectionCount == $1.connectionCount ? $0.host < $1.host : $0.connectionCount > $1.connectionCount }
+    }
+
     public let host: String
+    public var reverseLookupName: String? = nil
     public let bytesSent: UInt64
     public let bytesReceived: UInt64
     public let connectionCount: Int

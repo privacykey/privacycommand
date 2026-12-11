@@ -260,20 +260,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        guard let coordinator else { return }
-        // We're on the main thread here. The coordinator's monitor is an
-        // actor — fetching the live PID set is `async`, so we drive a
-        // RunLoop tick to wait for it (acceptable on terminate; the process
-        // is going away).
-        let semaphore = DispatchSemaphore(value: 0)
-        var pids: Set<Int32> = []
-        Task.detached {
-            pids = await coordinator.currentlyTrackedPIDsForExit()
-            semaphore.signal()
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let coordinator else { return .terminateNow }
+        // Fetch live PIDs asynchronously on MainActor so we never deadlock the
+        // main thread waiting on a semaphore for MainActor work, with a one-shot
+        // 2-second fallback so quit never hangs if a monitor actor is blocked.
+        final class ReplyOnce: @unchecked Sendable {
+            private let lock = NSLock()
+            private var replied = false
+            func fire(_ body: () -> Void) {
+                let shouldRun = lock.withLock { () -> Bool in
+                    guard !replied else { return false }
+                    replied = true
+                    return true
+                }
+                if shouldRun { body() }
+            }
         }
-        // Cap at 1 second — terminate handlers shouldn't block forever.
-        _ = semaphore.wait(timeout: .now() + .seconds(1))
-        AnalysisCoordinator.terminateTargetTree(pids)
+        let once = ReplyOnce()
+        let fallback = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            once.fire { sender.reply(toApplicationShouldTerminate: true) }
+        }
+        Task { @MainActor in
+            let pids = await coordinator.currentlyTrackedPIDsForExit()
+            AnalysisCoordinator.terminateTargetTree(pids)
+            fallback.cancel()
+            once.fire { sender.reply(toApplicationShouldTerminate: true) }
+        }
+        return .terminateLater
     }
 }

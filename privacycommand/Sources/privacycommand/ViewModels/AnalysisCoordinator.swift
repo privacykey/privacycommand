@@ -16,6 +16,7 @@ final class AnalysisCoordinator: ObservableObject {
     /// mount details so the user can eject the disk image when done
     /// inspecting. Cleared on `select(url:)` of a different bundle.
     @Published var mountedDMG: DMGMounter.Mount?
+    private var mountedArtifact: ArtifactSnapshot?
     @Published var events: [DynamicEvent] = []
     @Published var isMonitoring = false
     /// True while a Tier-2 connection trace (relaunch-under-interposer) runs.
@@ -162,7 +163,9 @@ final class AnalysisCoordinator: ObservableObject {
     /// bundle walking, SDK matching, secrets scanning, etc.) runs on a
     /// `Task.detached` so the main thread stays responsive — the UI
     /// observes `isAnalyzing` for the modal spinner.
-    func select(url: URL) {
+    func select(url: URL) { select(url: url, sourceArtifact: nil) }
+
+    private func select(url: URL, sourceArtifact: URL?) {
         guard !isAnalyzing else { return }
 
         // Reject .zip up-front with a clear message.
@@ -186,8 +189,12 @@ final class AnalysisCoordinator: ObservableObject {
                     if let prev = self.mountedDMG {
                         try? await DMGMounter.detach(prev)
                         self.mountedDMG = nil
+                        self.mountedArtifact = nil
                     }
-                    let mount = try await DMGMounter.mount(dmg: url)
+                    // Sparse bundles are directories. File-backed images can be pinned to a private copy.
+                    let image: ArtifactSnapshot? = url.pathExtension.lowercased() == "sparsebundle" ? nil :
+                        try await Task.detached(priority: .userInitiated) { try ArtifactSnapshot(copying: url) }.value
+                    let mount = try await DMGMounter.mount(dmg: image?.url ?? url)
                     guard let app = DMGMounter.firstAppBundle(
                         in: mount.primaryMountPoint) else {
                         try? await DMGMounter.detach(mount)
@@ -196,10 +203,11 @@ final class AnalysisCoordinator: ObservableObject {
                         self.analyzingURL = nil
                         return
                     }
+                    self.mountedArtifact = image
                     self.mountedDMG = mount
                     self.isAnalyzing = false   // re-enter via .app branch
                     self.analyzingURL = nil
-                    self.select(url: app)
+                    self.select(url: app, sourceArtifact: image?.url)
                 } catch {
                     self.lastError = "Couldn't mount \(url.lastPathComponent): \(error.localizedDescription)"
                     self.isAnalyzing = false
@@ -221,16 +229,9 @@ final class AnalysisCoordinator: ObservableObject {
             // capture sidesteps Sendable-checking for class-isolated state.
             let result: Result<StaticReport, Error> = await Task.detached(priority: .userInitiated) {
                 let auditorVersion = RunReport.currentAuditorVersion
-                // Reuse the report from a prior scan of this exact build (e.g. a
-                // "Scan all apps" pass) instead of re-running the identical,
-                // expensive static analysis. A miss — or a changed app — falls
-                // through to a fresh scan, whose result seeds the cache.
-                if let cached = StaticReportCache.shared.load(
-                    for: url, auditorVersion: auditorVersion) {
-                    return .success(cached)
-                }
+                // An embedded file can change without changing the cheap batch-cache fingerprint.
                 do {
-                    let report = try StaticAnalyzer().analyze(bundleAt: url)
+                    let report = try StaticAnalyzer().analyze(bundleAt: url, sourceArtifact: sourceArtifact)
                     StaticReportCache.shared.store(
                         report, for: url, auditorVersion: auditorVersion)
                     return .success(report)
@@ -419,6 +420,10 @@ final class AnalysisCoordinator: ObservableObject {
                 privacyManifest: report.privacyManifest,
                 notarizationDeepDive: report.notarizationDeepDive,
                 flagFindings: report.flagFindings,
+                networkCallSites: report.networkCallSites,
+                hostnameEvidence: report.hostnameEvidence,
+                networkCallSiteLimit: report.networkCallSiteLimit,
+                additionalSliceCallSites: report.additionalSliceCallSites, completeCodeSlices: report.completeCodeSlices,
                 appStoreInfo: updated,
                 analyzedAt: report.analyzedAt
             )
@@ -467,6 +472,7 @@ final class AnalysisCoordinator: ObservableObject {
         guard let mount = mountedDMG else { return }
         try? await DMGMounter.detach(mount)
         self.mountedDMG = nil
+        self.mountedArtifact = nil
     }
 
     /// Disk-image extensions hdiutil knows how to mount. Conservative
@@ -635,17 +641,19 @@ final class AnalysisCoordinator: ObservableObject {
             // its events through `monitor.ingest(file:)` so they get
             // classified and surfaced to the UI.
             if helperReady, let installer = helperInstaller {
+                let fileStream = installer.makeFileEventStream()
                 do {
                     try await installer.startFileMonitor(forPID: pid)
                     helperEventTask = Task { [weak self] in
                         guard let self else { return }
-                        for await fileEvent in installer.fileEventStream {
+                        for await fileEvent in fileStream {
                             // Skip events that arrive after we've stopped.
                             if Task.isCancelled { break }
                             await self.monitor?.ingest(file: fileEvent)
                         }
                     }
                 } catch {
+                    installer.finishFileEventStream()
                     // Helper failure is non-fatal — the run continues without
                     // file monitoring. Surface the error so the user knows.
                     self.lastError = "File monitoring unavailable: \(error.localizedDescription)"
@@ -1095,10 +1103,6 @@ final class AnalysisCoordinator: ObservableObject {
         Task {
             let outcome: Result<StaticReport, Error> = await Task.detached(priority: .userInitiated) {
                 let auditorVersion = RunReport.currentAuditorVersion
-                if let cached = StaticReportCache.shared.load(
-                    for: url, auditorVersion: auditorVersion) {
-                    return .success(cached)
-                }
                 do {
                     let report = try StaticAnalyzer().analyze(bundleAt: url)
                     StaticReportCache.shared.store(

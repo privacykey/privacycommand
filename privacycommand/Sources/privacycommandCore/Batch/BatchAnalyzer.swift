@@ -100,7 +100,7 @@ public struct BatchAnalyzer: Sendable {
             return BatchAppResult.derive(url: url, report: cached, risk: risk)
         }
         do {
-            let report = try StaticAnalyzer().analyze(bundleAt: url)
+            let report = try autoreleasepool { try StaticAnalyzer().analyze(bundleAt: url) }
             StaticReportCache.shared.store(report, for: url, auditorVersion: auditorVersion)
             let risk = RiskScorer().score(staticReport: report)
             return BatchAppResult.derive(url: url, report: report, risk: risk)

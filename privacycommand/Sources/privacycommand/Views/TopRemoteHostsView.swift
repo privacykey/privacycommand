@@ -32,7 +32,7 @@ struct TopRemoteHostsView: View {
                 refreshPicker
             }
             if hosts.isEmpty {
-                Text("No connections in the selected window.")
+                Text("No connections observed in the selected window.")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 ForEach(hosts.prefix(8), id: \.host) { h in
@@ -80,8 +80,11 @@ struct TopRemoteHostsView: View {
     private func row(_ h: HostFrequency) -> some View {
         HStack {
             Image(systemName: "network").foregroundStyle(.secondary)
-            Text(h.host).lineLimit(1).truncationMode(.middle)
-            DomainCategoryBadge(host: h.host)
+            VStack(alignment: .leading) {
+                Text(h.host).lineLimit(1).truncationMode(.middle)
+                if let name = h.reverseLookupName { Text("Reverse DNS · " + name).font(.caption).foregroundStyle(.secondary) }
+            }
+            DomainCategoryBadge(host: h.reverseLookupName ?? h.host)
             Spacer()
             Text("\(h.connectionCount) conn\(h.connectionCount == 1 ? "" : "s")")
                 .font(.caption.monospacedDigit())
@@ -107,15 +110,7 @@ struct TopRemoteHostsView: View {
         }
         let filtered = cutoff.map { c in networkEvents.filter { $0.lastSeen >= c } }
             ?? networkEvents
-        let grouped = Dictionary(grouping: filtered,
-                                 by: { $0.remoteHostname ?? $0.remoteEndpoint.address })
-        let aggregated = grouped.map { (host, evs) in
-            HostFrequency(host: host,
-                          bytesSent: evs.reduce(0) { $0 + $1.bytesSent },
-                          bytesReceived: evs.reduce(0) { $0 + $1.bytesReceived },
-                          connectionCount: evs.count)
-        }
-        return aggregated.sorted { $0.connectionCount > $1.connectionCount }
+        return HostFrequency.summarize(filtered)
     }
 
     private func timeAgo(_ date: Date) -> String {

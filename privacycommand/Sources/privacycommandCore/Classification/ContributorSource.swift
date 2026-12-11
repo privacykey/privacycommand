@@ -214,7 +214,7 @@ public extension RiskContributor {
 
     private func dynamicNetSource(title: String, events: [NetworkEvent]) -> ContributorSource {
         let snippet = events.prefix(10).map {
-            "[\($0.risk.rawValue)]\t\($0.processName)[\($0.pid)]\t→ \($0.remoteHostname ?? $0.remoteEndpoint.address):\($0.remoteEndpoint.port) (\($0.netProto.rawValue.uppercased()))"
+            "[\($0.risk.rawValue)]\t\($0.processName)[\($0.pid)]\t→ \($0.observedEndpointLabel) (\($0.netProto.rawValue.uppercased()))"
         }.joined(separator: "\n")
         return ContributorSource(
             title: title,

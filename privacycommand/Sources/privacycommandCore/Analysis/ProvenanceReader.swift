@@ -67,12 +67,21 @@ public enum ProvenanceReader {
         )
     }
 
-    /// Compute SHA-256 of a file. Memory-mapped read so we don't blow up the
-    /// heap for large executables. Synchronous — call from a Task.
+    /// Compute SHA-256 of a file in 1 MiB chunks, including large archives.
+    /// Synchronous — call from a Task.
     public static func sha256(of url: URL) throws -> String {
-        let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-        let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let reachedEOF = try autoreleasepool {
+                guard let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty else { return true }
+                hasher.update(data: chunk)
+                return false
+            }
+            if reachedEOF { break }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// Convenience for "did the user paste a hash that matches?" Trims and
@@ -150,5 +159,42 @@ public enum ProvenanceReader {
             uuid: parts[3],
             date: date
         )
+    }
+}
+
+/// Private, stable input shared by archive extraction and the reported digest.
+/// Clones the source into a `0700` private directory (zero-copy on APFS while
+/// preserving extended attributes such as quarantine) and hashes the private
+/// copy with a chunked SHA-256 read.
+public final class ArtifactSnapshot: Sendable {
+    public let url: URL
+    public let sha256: String
+    private let directory: URL
+
+    public init(copying source: URL) throws {
+        let fm = FileManager.default
+        directory = fm.temporaryDirectory.appendingPathComponent("privacycommand-artifact-" + UUID().uuidString)
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        FetchCleanupRegistry.shared.registerTempDirectory(directory)
+        url = directory.appendingPathComponent(source.lastPathComponent)
+        do {
+            let resolved = source.resolvingSymlinksInPath()
+            guard try resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw CocoaError(.fileReadUnsupportedScheme)
+            }
+            try fm.copyItem(at: resolved, to: url)
+            let type = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard type.isRegularFile == true, type.isSymbolicLink != true else { throw CocoaError(.fileReadUnknown) }
+            self.sha256 = try ProvenanceReader.sha256(of: url)
+        } catch {
+            FetchCleanupRegistry.shared.unregisterTempDirectory(directory)
+            try? fm.removeItem(at: directory)
+            throw error
+        }
+    }
+
+    deinit {
+        FetchCleanupRegistry.shared.unregisterTempDirectory(directory)
+        try? FileManager.default.removeItem(at: directory)
     }
 }

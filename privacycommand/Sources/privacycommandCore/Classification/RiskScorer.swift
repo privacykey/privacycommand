@@ -74,6 +74,7 @@ public struct RiskScorer: Sendable {
         contributors += scoreDeclarations(staticReport)
         contributors += scoreInferredCapabilities(staticReport)
         contributors += scoreEntitlements(staticReport)
+        contributors += scoreForensicFindings(staticReport)
         contributors += scoreManifestConsistency(staticReport)
         contributors += scoreFileEvents(events)
         contributors += scoreNetworkEvents(events)
@@ -219,6 +220,63 @@ public struct RiskScorer: Sendable {
                 }
                 out.append(.init(source: .staticAnalysis, category: "high-trust-entitlement",
                     detail: ne.title + " — " + ne.detail, impact: ne.severity == .high ? 10 : 5))
+            }
+        }
+        return out
+    }
+
+    // MARK: - Additional static forensic contributors
+
+    private func scoreForensicFindings(_ report: StaticReport) -> [RiskContributor] {
+        var out: [RiskContributor] = []
+        let isApple = report.codeSigning.isPlatformBinary
+
+        if !report.secrets.isEmpty {
+            out.append(.init(
+                source: .staticAnalysis,
+                category: "secret-findings",
+                detail: "Found \(report.secrets.count) hard-coded credential\(report.secrets.count == 1 ? "" : "s") in bundled binaries.",
+                impact: 15))
+        }
+        if !isApple {
+            let signingErrors = report.bundleSigning.verdicts.filter { $0.severity == .error }
+            if !signingErrors.isEmpty {
+                out.append(.init(
+                    source: .staticAnalysis,
+                    category: "bundle-signing-error",
+                    detail: signingErrors.map(\.summary).joined(separator: " "),
+                    impact: 20))
+            }
+            let signingWarns = report.bundleSigning.verdicts.filter { $0.severity == .warn }
+            if !signingWarns.isEmpty {
+                out.append(.init(
+                    source: .staticAnalysis,
+                    category: "bundle-signing-warn",
+                    detail: signingWarns.map(\.summary).joined(separator: " "),
+                    impact: 10))
+            }
+            let hijackable = report.rpathAudit.hijackableCount
+            if hijackable > 0 {
+                out.append(.init(
+                    source: .staticAnalysis,
+                    category: "rpath-hijacking",
+                    detail: "\(hijackable) user-writable rpath entr\(hijackable == 1 ? "y" : "ies").",
+                    impact: min(12, hijackable * 6)))
+            }
+            let anti = report.antiAnalysis.filter { $0.confidence != .low }
+            if !anti.isEmpty {
+                out.append(.init(
+                    source: .staticAnalysis,
+                    category: "anti-analysis",
+                    detail: "\(anti.count) anti-analysis / anti-debugging signal\(anti.count == 1 ? "" : "s").",
+                    impact: anti.contains(where: { $0.confidence == .high }) ? 10 : 6))
+            }
+            if report.atsConfig?.allowsArbitraryLoads == true {
+                out.append(.init(
+                    source: .staticAnalysis,
+                    category: "ats-arbitrary-loads",
+                    detail: "App Transport Security allows arbitrary plain HTTP loads.",
+                    impact: 6))
             }
         }
         return out

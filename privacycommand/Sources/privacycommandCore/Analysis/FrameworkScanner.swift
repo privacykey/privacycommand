@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Security)
+import Security
+#endif
 
 public enum FrameworkScanner {
 
@@ -80,24 +83,38 @@ public enum FrameworkScanner {
     }
 
     private static func csTeamID(at url: URL) -> (teamID: String?, isApple: Bool) {
-        // Each nested bundle has its own signature; we read it via codesign for
-        // simplicity (calling Security.framework on every framework would be
-        // ideal but is more code than this is worth).
-        let result = ProcessRunner.runSync(
-            launchPath: "/usr/bin/codesign",
-            arguments: ["-dvv", url.path],
-            timeout: 8
-        )
-        let combined = result.stdout + "\n" + result.stderr
-        var teamID: String?
-        for line in combined.split(separator: "\n") {
-            if line.hasPrefix("TeamIdentifier=") {
-                teamID = String(line.dropFirst("TeamIdentifier=".count))
+        // Inspect the nested bundle's signature in-process via Security.framework
+        // instead of spawning `/usr/bin/codesign -dvv` for every framework/helper.
+        #if canImport(Security)
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode) == errSecSuccess,
+              let code = staticCode else {
+            return (nil, false)
+        }
+        var infoCF: CFDictionary?
+        let flags = SecCSFlags(rawValue: kSecCSSigningInformation)
+        guard SecCodeCopySigningInformation(code, flags, &infoCF) == errSecSuccess,
+              let dict = infoCF as? [String: Any] else {
+            return (nil, false)
+        }
+        let teamID = (dict[kSecCodeInfoTeamIdentifier as String] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        var isApple = false
+        if let certs = dict[kSecCodeInfoCertificates as String] as? [SecCertificate] {
+            for cert in certs {
+                var cn: CFString?
+                if SecCertificateCopyCommonName(cert, &cn) == errSecSuccess,
+                   let name = cn as String?,
+                   name == "Software Signing"
+                    || name == "Apple Code Signing Certification Authority"
+                    || name == "Apple Mac OS Application Signing" {
+                    isApple = true
+                    break
+                }
             }
         }
-        let isApple = combined.contains("Authority=Software Signing")
-                   || combined.contains("Authority=Apple Code Signing Certification Authority")
-                   || combined.contains("Authority=Apple Mac OS Application Signing")
         return (teamID, isApple)
+        #else
+        return (nil, false)
+        #endif
     }
 }

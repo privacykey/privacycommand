@@ -72,7 +72,7 @@ struct TimelineView: View {
                     .font(.callout.monospaced()).lineLimit(1)
             case .network(let n):
                 Image(systemName: "network")
-                Text("\(n.netProto.rawValue.uppercased()) \(n.processName)[\(n.pid)] -> \(n.remoteHostname ?? n.remoteEndpoint.address):\(n.remoteEndpoint.port)")
+                Text("Observed during run · \(n.netProto.rawValue.uppercased()) · \(n.processName) [\(n.pid)] · \(n.observedEndpointLabel)")
                     .font(.callout.monospaced()).lineLimit(1)
                 if let path = n.processPath, !path.isEmpty {
                     Button {

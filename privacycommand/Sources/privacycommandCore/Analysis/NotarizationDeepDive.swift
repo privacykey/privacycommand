@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 
 /// Deeper notarization / Gatekeeper checks that complement the basic
 /// `NotarizationStatus` already captured in the `StaticReport`.
@@ -19,17 +18,35 @@ import CryptoKit
 public enum NotarizationDeepDive {
 
     public static func analyse(bundle: AppBundle) -> NotarizationDeepDiveReport {
-        let stapler = staplerValidate(bundleURL: bundle.url)
-        let spctl   = spctlAssess(bundleURL: bundle.url)
-        let sha     = sha256OfExecutable(bundle.executableURL)
-        return NotarizationDeepDiveReport(
-            staplerOutput: stapler,
+        analyse(bundle: bundle, assessment: nil, scannedDigest: nil)
+    }
+
+    static func analyse(bundle: AppBundle, assessment: ProcessRunner.SyncResult?,
+                        scannedDigest: (ExecutableIdentity, String)?,
+                        stapler: NotarizationDeepDiveReport.ToolOutput? = nil) -> NotarizationDeepDiveReport {
+        analyseWithAssessment(bundle: bundle, assessment: assessment, scannedDigest: scannedDigest, stapler: stapler).report
+    }
+
+    static func analyseWithAssessment(
+        bundle: AppBundle,
+        assessment: ProcessRunner.SyncResult?,
+        scannedDigest: (ExecutableIdentity, String)?,
+        stapler: NotarizationDeepDiveReport.ToolOutput? = nil
+    ) -> (report: NotarizationDeepDiveReport, finalAssessment: ProcessRunner.SyncResult) {
+        let staplerResult = stapler ?? staplerValidate(bundleURL: bundle.url)
+        let (spctl, finalAssessment) = deepAssessmentWithResult(reusing: assessment) {
+            CodesignWrapper.assessGatekeeper(bundleURL: bundle.url)
+        }
+        let sha = executableSHA256(at: bundle.executableURL, scannedDigest: scannedDigest)
+        let report = NotarizationDeepDiveReport(
+            staplerOutput: staplerResult,
             spctlOutput: spctl,
             executableSHA256: sha,
             executableURL: bundle.executableURL)
+        return (report, finalAssessment)
     }
 
-    private static func staplerValidate(bundleURL: URL) -> NotarizationDeepDiveReport.ToolOutput {
+    static func staplerValidate(bundleURL: URL) -> NotarizationDeepDiveReport.ToolOutput {
         let path = "/usr/bin/xcrun"
         guard FileManager.default.isExecutableFile(atPath: path) else {
             return .init(rawText: "(xcrun unavailable)", verdict: .unknown)
@@ -57,24 +74,53 @@ public enum NotarizationDeepDive {
         return .failed
     }
 
-    private static func spctlAssess(bundleURL: URL) -> NotarizationDeepDiveReport.ToolOutput {
-        let result = ProcessRunner.runSync(
-            launchPath: "/usr/sbin/spctl",
-            arguments: ["--assess", "-vvv", bundleURL.path],
-            timeout: 15)
-        let combined = (result.stdout + "\n" + result.stderr).lowercased()
+    /// A timeout or an inconclusive first assessment leaves the deep check its own attempt.
+    static func deepAssessmentWithResult(
+        reusing assessment: ProcessRunner.SyncResult?,
+        assess: () -> ProcessRunner.SyncResult
+    ) -> (output: NotarizationDeepDiveReport.ToolOutput, result: ProcessRunner.SyncResult) {
+        if let assessment {
+            let output = spctlOutput(from: assessment)
+            if output.verdict != .unknown { return (output, assessment) }
+        }
+        let retried = assess()
+        return (spctlOutput(from: retried), retried)
+    }
+
+    static func deepAssessment(reusing assessment: ProcessRunner.SyncResult?,
+                               assess: () -> ProcessRunner.SyncResult) -> NotarizationDeepDiveReport.ToolOutput {
+        deepAssessmentWithResult(reusing: assessment, assess: assess).output
+    }
+
+    static func spctlOutput(from result: ProcessRunner.SyncResult) -> NotarizationDeepDiveReport.ToolOutput {
+        let lines = (result.stdout + "\n" + result.stderr)
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        // Ignore `origin=`, `source=`, `override=` metadata lines (a developer cert
+        // name such as `origin=Developer ID Application: Unsigned Rejected LLC` must
+        // never trigger `.failed`) and inspect only status lines from the final
+        // `<path>: accepted|rejected` line onward so newline-injected paths cannot spoof.
+        let lastPathStatusIdx = CodesignWrapper.lastSpctlPathStatusIndex(in: lines)
+        let statusSlice: ArraySlice<String> = lastPathStatusIdx.map { lines[$0...] } ?? lines[...]
+        let statuses = statusSlice.compactMap { line -> String? in
+            guard !CodesignWrapper.isSpctlMetadataLine(line) else { return nil }
+            return CodesignWrapper.spctlStatusText(of: line)
+        }
         let verdict: NotarizationDeepDiveReport.Verdict
-        if combined.contains("accepted") { verdict = .ok }
-        else if combined.contains("rejected") || combined.contains("unsigned") { verdict = .failed }
-        else { verdict = .unknown }
+        if statuses.contains(where: { $0.hasPrefix("rejected") || $0.contains("rejected") || $0.contains("unsigned") || $0.contains("not signed") }) {
+            verdict = .failed
+        } else if result.exitCode == 0, statuses.contains(where: { $0.hasPrefix("accepted") || $0 == "accepted" }) {
+            verdict = .ok
+        } else {
+            verdict = .unknown
+        }
         let raw = (result.stdout + "\n" + result.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
         return .init(rawText: raw.isEmpty ? "(no output)" : raw, verdict: verdict)
     }
 
-    private static func sha256OfExecutable(_ url: URL) -> String? {
-        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { return nil }
-        let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
+    static func executableSHA256(at url: URL, scannedDigest: (ExecutableIdentity, String)?) -> String? {
+        if let (identity, digest) = scannedDigest, identity.stillNames(url) { return digest }
+        return try? ProvenanceReader.sha256(of: url)
     }
 }
 
