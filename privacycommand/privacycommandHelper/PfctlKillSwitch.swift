@@ -34,10 +34,11 @@ final class PfctlKillSwitch {
 
     private let lock = NSLock()
     private var enableToken: String?
+    private var owners: Set<UUID> = []
 
     // MARK: - Public API
 
-    func install(addresses: [String]) throws {
+    func install(addresses: [String], owner: UUID) throws {
         try lock.withLock {
             let cleaned = Self.validatedAddresses(addresses)
             guard !cleaned.isEmpty else {
@@ -86,24 +87,40 @@ final class PfctlKillSwitch {
                     _ = run(Self.pfctlPath, ["-X", token])
                     enableToken = nil
                 }
+                owners.removeAll()
                 try? rollbackPfConfHook()
                 throw KillSwitchError.pfctlFailed("pfctl -T add", add.stderr)
             }
+            owners.insert(owner)
+        }
+    }
+
+    /// Tear down the kill switch only if `owner` was an active owner and no
+    /// other connections still hold the kill switch.
+    func removeIfLastOwner(_ owner: UUID) throws {
+        try lock.withLock {
+            guard owners.remove(owner) != nil, owners.isEmpty else { return }
+            try teardownLocked()
         }
     }
 
     func remove() throws {
         try lock.withLock {
-            // Flush the anchor — drops all rules and the table contents.
-            _ = run(Self.pfctlPath, ["-a", Self.anchorName, "-F", "all"])
-            // Release our pf enable reference token if we acquired one.
-            if let token = enableToken {
-                _ = run(Self.pfctlPath, ["-X", token])
-                enableToken = nil
-            }
-            // Surgically remove only our hook lines from /etc/pf.conf.
-            try rollbackPfConfHook()
+            owners.removeAll()
+            try teardownLocked()
         }
+    }
+
+    private func teardownLocked() throws {
+        // Flush the anchor — drops all rules and the table contents.
+        _ = run(Self.pfctlPath, ["-a", Self.anchorName, "-F", "all"])
+        // Release our pf enable reference token if we acquired one.
+        if let token = enableToken {
+            _ = run(Self.pfctlPath, ["-X", token])
+            enableToken = nil
+        }
+        // Surgically remove only our hook lines from /etc/pf.conf.
+        try rollbackPfConfHook()
     }
 
     // MARK: - Address validation & /etc/pf.conf hook management (delegated to HelperSecurityLogic)

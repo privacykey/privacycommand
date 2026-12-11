@@ -373,22 +373,24 @@ enum PreviewCommand {
                         gated: threshold != nil, brewFailed: brewFailed))
     }
 
-    /// 0 when nothing is left held (and brew succeeded); 1 when a brew upgrade
-    /// failed; 3 when a cask is still held for review after everything ran
-    /// (including any outdated cask whose metadata lookup or app resolution failed).
+    /// 0 when nothing is left held (and brew succeeded, with no discovery
+    /// failures); 1 when a brew upgrade failed; 3 when a cask is still held
+    /// for review or failed discovery after everything ran.
     /// Without --max-risk the command is inform-only and always exits 0.
     static func exitStatus(_ results: [Result],
                            skipped: [HomebrewCaskInventory.SkippedCask] = [],
                            gated: Bool,
                            brewFailed: Bool) -> Int32 {
-        guard gated else { return 0 }
-        if brewFailed { return 1 }
         let stillHeld = results.contains { r in
             guard let d = r.decision, !d.cleared else { return false }
             return r.upgradeStatus != .upgraded
         }
-        let discoveryHeld = skipped.contains(where: \.discoveryFailed)
-        return (stillHeld || discoveryHeld) ? 3 : 0
+        return UpgradeGate.exitStatus(
+            hasHeldCask: stillHeld,
+            skipped: skipped,
+            gated: gated,
+            brewFailed: brewFailed
+        )
     }
 
     /// Restrict a scan to the named casks, with a note for each that isn't

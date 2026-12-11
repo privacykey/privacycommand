@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Downloads an outdated Homebrew cask's **incoming** artifact, hands the `.app`
@@ -485,6 +486,9 @@ public enum CaskArtifactFetcher {
         } catch {
             throw failure(error.localizedDescription)
         }
+        let childPID = proc.processIdentifier
+        FetchCleanupRegistry.shared.registerProcess(childPID)
+        defer { FetchCleanupRegistry.shared.unregisterProcess(childPID) }
         let errData = err.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         guard proc.terminationStatus == 0 else {
@@ -495,17 +499,29 @@ public enum CaskArtifactFetcher {
     }
 }
 
-/// Tracks active mounted DMGs and temporary extraction directories created
-/// during `preview --fetch` / `upgrade`, so `SIGINT` / `SIGTERM` handlers can
-/// detach volumes and remove temp files before exiting.
+/// Tracks active child processes, mounted DMGs, and temporary extraction
+/// directories created during `preview --fetch` / `upgrade`, so `SIGINT` /
+/// `SIGTERM` handlers can terminate subprocesses, detach volumes, and remove
+/// temp files before exiting.
 public final class FetchCleanupRegistry: @unchecked Sendable {
     public static let shared = FetchCleanupRegistry()
 
     private let lock = NSLock()
+    private var childPIDs: Set<pid_t> = []
     private var mountPoints: Set<URL> = []
     private var tempDirectories: Set<URL> = []
 
     public init() {}
+
+    public func registerProcess(_ pid: pid_t) {
+        guard pid > 0 else { return }
+        lock.withLock { _ = childPIDs.insert(pid) }
+    }
+
+    public func unregisterProcess(_ pid: pid_t) {
+        guard pid > 0 else { return }
+        lock.withLock { _ = childPIDs.remove(pid) }
+    }
 
     public func registerMountPoint(_ url: URL) {
         lock.withLock { _ = mountPoints.insert(url) }
@@ -523,15 +539,29 @@ public final class FetchCleanupRegistry: @unchecked Sendable {
         lock.withLock { _ = tempDirectories.remove(url) }
     }
 
-    /// Synchronously detach every tracked mount point and delete every tracked
-    /// temporary directory. Safe to call from a `DispatchSourceSignal` handler.
+    /// Synchronously terminate tracked child processes, detach every tracked
+    /// mount point, and delete every tracked temporary directory. Safe to call
+    /// from a `DispatchSourceSignal` handler.
     public func cleanupAllSynchronously() {
-        let (mounts, dirs) = lock.withLock { () -> ([URL], [URL]) in
+        let (pids, mounts, dirs) = lock.withLock { () -> ([pid_t], [URL], [URL]) in
+            let p = Array(childPIDs)
             let m = Array(mountPoints)
             let d = Array(tempDirectories)
+            childPIDs.removeAll()
             mountPoints.removeAll()
             tempDirectories.removeAll()
-            return (m, d)
+            return (p, m, d)
+        }
+        if !pids.isEmpty {
+            for pid in pids {
+                _ = Darwin.kill(pid, SIGTERM)
+            }
+            usleep(100_000)
+            for pid in pids {
+                if Darwin.kill(pid, 0) == 0 {
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+            }
         }
         for point in mounts {
             _ = ProcessRunner.runSync(

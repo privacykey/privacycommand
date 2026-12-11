@@ -151,6 +151,22 @@ public enum HelperSecurityLogic {
                 let isLoopback = bytes.prefix(15).allSatisfy { $0 == 0 } && bytes[15] == 1
                 let isLinkLocal = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80
                 guard !isUnspecified, !isLoopback, !isLinkLocal else { continue }
+
+                // Reject IPv4-mapped (::ffff:a.b.c.d) and legacy IPv4-compatible
+                // (::a.b.c.d) IPv6 addresses targeting loopback, unspecified, or
+                // link-local IPv4 ranges.
+                let isIPv4Mapped = bytes[0..<10].allSatisfy { $0 == 0 }
+                    && bytes[10] == 0xff && bytes[11] == 0xff
+                let isIPv4Compatible = bytes[0..<12].allSatisfy { $0 == 0 }
+                    && !(bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0 && (bytes[15] == 0 || bytes[15] == 1))
+                if isIPv4Mapped || isIPv4Compatible {
+                    let firstOctet = bytes[12]
+                    let secondOctet = bytes[13]
+                    guard firstOctet != 0,
+                          firstOctet != 127,
+                          !(firstOctet == 169 && secondOctet == 254) else { continue }
+                }
+
                 if seen.insert(trimmed).inserted { out.append(trimmed) }
             }
         }
@@ -226,7 +242,8 @@ public enum HelperSecurityLogic {
     }
 
     /// Parse a single `fs_usage -w -f filesys` output line while preserving
-    /// interior spaces in paths and dotted reverse-DNS process names.
+    /// interior spaces in paths and process names as well as dotted reverse-DNS
+    /// process names.
     public static func parseFsUsageLine(_ line: String) -> ParsedFsUsageLine? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty,
@@ -235,28 +252,71 @@ public enum HelperSecurityLogic {
         let head = trimmed.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
         guard head.count == 3 else { return nil }
         let op = mapFsUsageOp(String(head[1]))
-        let rest = String(head[2])
+        let rest = String(head[2]).trimmingCharacters(in: .whitespaces)
 
-        var tail = rest.trimmingCharacters(in: .whitespaces)
-        guard let lastSpace = tail.lastIndex(where: \.isWhitespace) else { return nil }
-        let procField = String(tail[tail.index(after: lastSpace)...])
+        // Tokenize `rest` into non-whitespace spans so we can anchor from the
+        // right on the elapsed-time column (`\d+\.\d+`, optionally followed by
+        // a standalone `W` wait flag) rather than splitting on the last space,
+        // which would corrupt paths when process names contain spaces.
+        var tokenRanges: [Range<String.Index>] = []
+        var idx = rest.startIndex
+        while idx < rest.endIndex {
+            while idx < rest.endIndex, rest[idx].isWhitespace {
+                idx = rest.index(after: idx)
+            }
+            guard idx < rest.endIndex else { break }
+            let start = idx
+            while idx < rest.endIndex, !rest[idx].isWhitespace {
+                idx = rest.index(after: idx)
+            }
+            tokenRanges.append(start..<idx)
+        }
+
+        func isElapsedToken(_ token: Substring) -> Bool {
+            guard let dot = token.firstIndex(of: "."),
+                  dot > token.startIndex,
+                  token.index(after: dot) < token.endIndex else { return false }
+            let left = token[..<dot]
+            let right = token[token.index(after: dot)...]
+            return left.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 })
+                && right.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 })
+        }
+
+        var elapsedIndex: Int?
+        for i in stride(from: tokenRanges.count - 1, through: 0, by: -1) {
+            guard isElapsedToken(rest[tokenRanges[i]]) else { continue }
+            var procStart = i + 1
+            if procStart < tokenRanges.count, rest[tokenRanges[procStart]] == "W" {
+                procStart += 1
+            }
+            if procStart < tokenRanges.count {
+                elapsedIndex = i
+                break
+            }
+        }
+
+        let tail: String
+        let procField: String
+        if let eIdx = elapsedIndex {
+            tail = String(rest[..<tokenRanges[eIdx].lowerBound]).trimmingCharacters(in: .whitespaces)
+            var procStart = eIdx + 1
+            if procStart < tokenRanges.count, rest[tokenRanges[procStart]] == "W" {
+                procStart += 1
+            }
+            guard procStart < tokenRanges.count else { return nil }
+            procField = String(rest[tokenRanges[procStart].lowerBound...]).trimmingCharacters(in: .whitespaces)
+        } else {
+            guard let lastSpace = rest.lastIndex(where: \.isWhitespace) else { return nil }
+            procField = String(rest[rest.index(after: lastSpace)...])
+            tail = String(rest[..<lastSpace]).trimmingCharacters(in: .whitespaces)
+        }
+
         let processName: String = {
             if let dot = procField.lastIndex(of: "."), dot > procField.startIndex {
                 return String(procField[..<dot])
             }
             return procField.isEmpty ? "?" : procField
         }()
-        tail = String(tail[..<lastSpace]).trimmingCharacters(in: .whitespaces)
-
-        if tail.hasSuffix(" W") {
-            tail = String(tail.dropLast(2)).trimmingCharacters(in: .whitespaces)
-        }
-        if let prevSpace = tail.lastIndex(where: \.isWhitespace) {
-            let elapsedToken = tail[tail.index(after: prevSpace)...]
-            if elapsedToken.contains("."), elapsedToken.allSatisfy({ $0.isNumber || $0 == "." }) {
-                tail = String(tail[..<prevSpace]).trimmingCharacters(in: .whitespaces)
-            }
-        }
 
         let path: String
         if tail.hasPrefix("/") {

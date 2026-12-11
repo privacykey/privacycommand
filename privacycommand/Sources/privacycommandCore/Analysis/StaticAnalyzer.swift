@@ -260,7 +260,7 @@ public struct StaticAnalyzer {
         let privacyManifest = lanes.privacyManifest
         let (notarizationDeep, finalAssessment) = NotarizationDeepDive.analyseWithAssessment(
             bundle: bundle, assessment: initialAssessment, scannedDigest: mainDigest, stapler: lanes.stapler)
-        let notarization = CodesignWrapper.notarization(from: finalAssessment)
+        let notarization = CodesignWrapper.notarization(from: finalAssessment, bundlePath: bundle.url.path)
         let flagFindings = lanes.flagFindings
         let embeddedScan = lanes.embeddedScan ?? BinaryStringScanner.Result()
         let resourceScan = lanes.resourceScan ?? EmbeddedResourceScanner.Result()

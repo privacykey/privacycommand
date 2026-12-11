@@ -857,13 +857,16 @@ public enum BinaryStringScanner {
 
 /// Private cache for the upgrade CLI's deterministic string scan of digest-verified executables.
 /// Signing, policy, resources, component names, provenance and file identities stay live.
-/// One slot per leading 3 hex characters (4,096 slots, max 512 KiB each) bounds retained entries and avoids self-eviction across multi-binary apps.
+/// One slot per leading 3 hex characters (4,096 slots, max 512 KiB each), bounded to 128 MiB
+/// total on disk via LRU/mtime eviction.
 public final class UpgradeScanCache: @unchecked Sendable {
     fileprivate static let maxRuns = 8192
     private static let maxEntry = 512 * 1024
+    static let defaultMaxTotalBytes = 128 * 1024 * 1024
     private let directoryHandle: FileHandle
     private let revision: String
     private let allowRead: Bool
+    private let maxTotalBytes: Int
     fileprivate let onHit: ((URL) -> Void)?
 
     fileprivate struct Run: Codable, Hashable, Sendable {
@@ -910,7 +913,9 @@ public final class UpgradeScanCache: @unchecked Sendable {
         return nil
     }()
 
-    init?(directory: URL, revision: String, allowRead: Bool = true, onHit: ((URL) -> Void)? = nil) {
+    init?(directory: URL, revision: String, allowRead: Bool = true,
+          maxTotalBytes: Int = UpgradeScanCache.defaultMaxTotalBytes,
+          onHit: ((URL) -> Void)? = nil) {
         let parent = directory.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let parentFD = open(parent.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
@@ -929,6 +934,7 @@ public final class UpgradeScanCache: @unchecked Sendable {
         self.directoryHandle = handle
         self.revision = revision
         self.allowRead = allowRead
+        self.maxTotalBytes = max(0, maxTotalBytes)
         self.onHit = onHit
     }
 
@@ -985,6 +991,77 @@ public final class UpgradeScanCache: @unchecked Sendable {
             try handle.write(contentsOf: payload)
             try handle.close()
             _ = renameat(dirFD, temporary, dirFD, target)
+            pruneDirectory(dirFD: dirFD, keeping: target)
         } catch { return }
+    }
+
+    /// Enforce the total disk budget (128 MiB by default) under the directory
+    /// `flock`, cleaning up legacy 2-hex-char slot files and evicting the oldest
+    /// `.scan` files by `st_mtimespec` until within budget.
+    private func pruneDirectory(dirFD: Int32, keeping target: String) {
+        let scanFD = dup(dirFD)
+        guard scanFD >= 0 else { return }
+        _ = fcntl(scanFD, F_SETFD, FD_CLOEXEC)
+        guard let dir = fdopendir(scanFD) else {
+            close(scanFD)
+            return
+        }
+        defer { closedir(dir) }
+
+        let prefix = "privacycommand-upgrade-"
+        let suffix = ".scan"
+        struct Entry {
+            let name: String
+            let size: Int
+            let mtimeSec: Int
+            let mtimeNsec: Int
+        }
+        var entries: [Entry] = []
+        var totalBytes = 0
+
+        while let ent = readdir(dir) {
+            let name = withUnsafePointer(to: ent.pointee.d_name) { ptr -> String in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            guard name.hasPrefix(prefix), name.hasSuffix(suffix) else { continue }
+            let middleCount = name.count - prefix.count - suffix.count
+            if middleCount == 2 {
+                let start = name.index(name.startIndex, offsetBy: prefix.count)
+                let end = name.index(start, offsetBy: 2)
+                let hex = name[start..<end]
+                if hex.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) || (65...70).contains($0) }) {
+                    unlinkat(dirFD, name, 0)
+                    continue
+                }
+            }
+            var st = stat()
+            guard fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+                  st.st_mode & S_IFMT == S_IFREG else { continue }
+            let size = Int(max(0, st.st_size))
+            totalBytes += size
+            entries.append(Entry(
+                name: name,
+                size: size,
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec
+            ))
+        }
+
+        guard totalBytes > maxTotalBytes else { return }
+        let candidates = entries
+            .filter { $0.name != target }
+            .sorted { a, b in
+                if a.mtimeSec != b.mtimeSec { return a.mtimeSec < b.mtimeSec }
+                if a.mtimeNsec != b.mtimeNsec { return a.mtimeNsec < b.mtimeNsec }
+                return a.name < b.name
+            }
+        for entry in candidates {
+            guard totalBytes > maxTotalBytes else { break }
+            if unlinkat(dirFD, entry.name, 0) == 0 {
+                totalBytes -= entry.size
+            }
+        }
     }
 }
