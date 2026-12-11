@@ -22,20 +22,31 @@ public enum NotarizationDeepDive {
     }
 
     static func analyse(bundle: AppBundle, assessment: ProcessRunner.SyncResult?,
-                        scannedDigest: (ExecutableIdentity, String)?) -> NotarizationDeepDiveReport {
-        let stapler = staplerValidate(bundleURL: bundle.url)
-        let spctl = deepAssessment(reusing: assessment) {
+                        scannedDigest: (ExecutableIdentity, String)?,
+                        stapler: NotarizationDeepDiveReport.ToolOutput? = nil) -> NotarizationDeepDiveReport {
+        analyseWithAssessment(bundle: bundle, assessment: assessment, scannedDigest: scannedDigest, stapler: stapler).report
+    }
+
+    static func analyseWithAssessment(
+        bundle: AppBundle,
+        assessment: ProcessRunner.SyncResult?,
+        scannedDigest: (ExecutableIdentity, String)?,
+        stapler: NotarizationDeepDiveReport.ToolOutput? = nil
+    ) -> (report: NotarizationDeepDiveReport, finalAssessment: ProcessRunner.SyncResult) {
+        let staplerResult = stapler ?? staplerValidate(bundleURL: bundle.url)
+        let (spctl, finalAssessment) = deepAssessmentWithResult(reusing: assessment) {
             CodesignWrapper.assessGatekeeper(bundleURL: bundle.url)
         }
         let sha = executableSHA256(at: bundle.executableURL, scannedDigest: scannedDigest)
-        return NotarizationDeepDiveReport(
-            staplerOutput: stapler,
+        let report = NotarizationDeepDiveReport(
+            staplerOutput: staplerResult,
             spctlOutput: spctl,
             executableSHA256: sha,
             executableURL: bundle.executableURL)
+        return (report, finalAssessment)
     }
 
-    private static func staplerValidate(bundleURL: URL) -> NotarizationDeepDiveReport.ToolOutput {
+    static func staplerValidate(bundleURL: URL) -> NotarizationDeepDiveReport.ToolOutput {
         let path = "/usr/bin/xcrun"
         guard FileManager.default.isExecutableFile(atPath: path) else {
             return .init(rawText: "(xcrun unavailable)", verdict: .unknown)
@@ -64,21 +75,45 @@ public enum NotarizationDeepDive {
     }
 
     /// A timeout or an inconclusive first assessment leaves the deep check its own attempt.
-    static func deepAssessment(reusing assessment: ProcessRunner.SyncResult?,
-                               assess: () -> ProcessRunner.SyncResult) -> NotarizationDeepDiveReport.ToolOutput {
+    static func deepAssessmentWithResult(
+        reusing assessment: ProcessRunner.SyncResult?,
+        assess: () -> ProcessRunner.SyncResult
+    ) -> (output: NotarizationDeepDiveReport.ToolOutput, result: ProcessRunner.SyncResult) {
         if let assessment {
             let output = spctlOutput(from: assessment)
-            if output.verdict != .unknown { return output }
+            if output.verdict != .unknown { return (output, assessment) }
         }
-        return spctlOutput(from: assess())
+        let retried = assess()
+        return (spctlOutput(from: retried), retried)
+    }
+
+    static func deepAssessment(reusing assessment: ProcessRunner.SyncResult?,
+                               assess: () -> ProcessRunner.SyncResult) -> NotarizationDeepDiveReport.ToolOutput {
+        deepAssessmentWithResult(reusing: assessment, assess: assess).output
     }
 
     static func spctlOutput(from result: ProcessRunner.SyncResult) -> NotarizationDeepDiveReport.ToolOutput {
-        let combined = (result.stdout + "\n" + result.stderr).lowercased()
+        let lines = (result.stdout + "\n" + result.stderr)
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        // Ignore `origin=`, `source=`, `override=` metadata lines (a developer cert
+        // name such as `origin=Developer ID Application: Unsigned Rejected LLC` must
+        // never trigger `.failed`) and inspect only status lines from the final
+        // `<path>: accepted|rejected` line onward so newline-injected paths cannot spoof.
+        let lastPathStatusIdx = CodesignWrapper.lastSpctlPathStatusIndex(in: lines)
+        let statusSlice: ArraySlice<String> = lastPathStatusIdx.map { lines[$0...] } ?? lines[...]
+        let statuses = statusSlice.compactMap { line -> String? in
+            guard !CodesignWrapper.isSpctlMetadataLine(line) else { return nil }
+            return CodesignWrapper.spctlStatusText(of: line)
+        }
         let verdict: NotarizationDeepDiveReport.Verdict
-        if combined.contains("accepted") { verdict = .ok }
-        else if combined.contains("rejected") || combined.contains("unsigned") { verdict = .failed }
-        else { verdict = .unknown }
+        if statuses.contains(where: { $0.hasPrefix("rejected") || $0.contains("rejected") || $0.contains("unsigned") || $0.contains("not signed") }) {
+            verdict = .failed
+        } else if result.exitCode == 0, statuses.contains(where: { $0.hasPrefix("accepted") || $0 == "accepted" }) {
+            verdict = .ok
+        } else {
+            verdict = .unknown
+        }
         let raw = (result.stdout + "\n" + result.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
         return .init(rawText: raw.isEmpty ? "(no output)" : raw, verdict: verdict)
     }

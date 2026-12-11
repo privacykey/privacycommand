@@ -88,8 +88,11 @@ public enum UpgradeGate {
         }
     }
 
-    /// Clear when the judged build's score is at or below the threshold.
-    public static func decide(_ evidence: Evidence, threshold: Threshold) -> Decision {
+    /// Clear when the judged build's score is at or below the threshold and
+    /// no mandatory security hold fired.
+    public static func decide(_ evidence: Evidence,
+                              threshold: Threshold,
+                              hardHoldReasons: [String] = []) -> Decision {
         let summary: NoteworthySummary
         let basis: Basis
         switch evidence {
@@ -97,6 +100,12 @@ public enum UpgradeGate {
         case .installedOnly(let s): summary = s; basis = .installed
         case .unavailable(let why):
             return Decision(cleared: false, reason: why, score: nil, tier: nil, basis: nil)
+        }
+        if !hardHoldReasons.isEmpty {
+            return Decision(
+                cleared: false,
+                reason: "security hold: " + hardHoldReasons.joined(separator: "; "),
+                score: summary.riskScore, tier: summary.tier, basis: basis)
         }
         if summary.riskScore <= threshold.maxScore {
             return Decision(cleared: true, reason: nil,

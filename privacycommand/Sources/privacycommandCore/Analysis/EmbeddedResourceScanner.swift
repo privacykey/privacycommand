@@ -35,6 +35,7 @@ public enum EmbeddedResourceScanner {
     private static let xmlParts = try! NSRegularExpression(pattern:
         #"(?s)<!--(.*?)(?:-->|\z)|<!\[CDATA\[(.*?)(?:\]\]>|\z)|(<!DOCTYPE\b(?:[^<>"'\[]++|"[^"]*+"|'[^']*+'|\[(?:[^\]"']++|"[^"]*+"|'[^']*+')*+\])*+>)|(<(?:[^<>"']++|"[^"<]*+"|'[^'<]*+')*+>)|([^<]++)"#)
     private static let xmlAttributes = try! NSRegularExpression(pattern: #""([^"]*)"|'([^']*)'"#)
+    private static let legacyURLRegex = try! NSRegularExpression(pattern: #"https?://[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+"#)
 
     public static func scan(bundle: AppBundle,
                             maxFiles: Int = 400,
@@ -50,7 +51,7 @@ public enum EmbeddedResourceScanner {
         let fm = FileManager.default
         var enumerationFailed = false
         guard let walker = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey],
-                                         options: [.skipsHiddenFiles], errorHandler: { _, _ in
+                                         options: [], errorHandler: { _, _ in
             enumerationFailed = true
             return true
         }) else {
@@ -89,15 +90,17 @@ public enum EmbeddedResourceScanner {
             guard scanned < maxFiles else { result.evidence.limit("Resource count limit"); break }
             scanned += 1
             var sample = HostnameSample()
-            do {
-                let handle = try FileHandle(forReadingFrom: resolved)
-                defer { try? handle.close() }
-                let size = try handle.seekToEnd()
-                try handle.seek(toOffset: 0)
-                let data = try handle.read(upToCount: maxBytesPerFile) ?? Data()
-                ingest(data: data, ext: ext, manifest: url.lastPathComponent == "Info.plist", truncated: UInt64(data.count) < size, into: &result, sample: &sample)
-                sample.finish(data: data, fileSize: Int(clamping: size))
-            } catch { sample.limits.insert("Unreadable resource") }
+            autoreleasepool {
+                do {
+                    let handle = try FileHandle(forReadingFrom: resolved)
+                    defer { try? handle.close() }
+                    let size = try handle.seekToEnd()
+                    try handle.seek(toOffset: 0)
+                    let data = try handle.read(upToCount: maxBytesPerFile) ?? Data()
+                    ingest(data: data, ext: ext, manifest: url.lastPathComponent == "Info.plist", truncated: UInt64(data.count) < size, into: &result, sample: &sample)
+                    sample.finish(data: data, fileSize: Int(clamping: size))
+                } catch { sample.limits.insert("Unreadable resource") }
+            }
             result.evidence.record(url, in: root, executable: false, sample: sample)
         }
         if enumerationFailed { result.evidence.limit("Incomplete resource inventory") }
@@ -230,26 +233,30 @@ public enum EmbeddedResourceScanner {
     /// host-like tokens that pass `DomainValidator` (which already rejects the
     /// reverse-DNS / cert-field / filename look-alikes).
     static func extractText(_ text: String, into r: inout Result) {
-        // URLs — find ALL matches, not just the first.
-        let urlPattern = #"https?://[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+"#
-        var search = text.startIndex
-        while let m = text.range(of: urlPattern, options: .regularExpression,
-                                 range: search..<text.endIndex) {
-            let url = String(text[m])
-            r.urls.insert(url)
-            // Gate the URL's host through DomainValidator too: a URL followed by
-            // in-charclass punctuation (",", ";", ")") yields a polluted host
-            // like "a.example.com)" that must not leak into the domain list.
-            if let host = URLComponents(string: url)?.host?.lowercased(),
-               DomainValidator.isLikelyDomain(host) { r.domains.insert(host) }
-            search = m.upperBound
+        // Quick byte pre-check: neither http(s) URLs nor bare domains can exist
+        // without at least a dot or a colon.
+        let hasDot = text.utf8.contains(46)
+        let hasColon = text.utf8.contains(58)
+        guard hasDot || hasColon else { return }
+
+        // URLs — find ALL matches, not just the first, using a precompiled regex
+        // gated on `:` + `/`.
+        if hasColon && text.utf8.contains(47) {
+            let ns = text as NSString
+            legacyURLRegex.enumerateMatches(in: text, range: NSRange(location: 0, length: ns.length)) { m, _, _ in
+                guard let m, let range = Range(m.range, in: text) else { return }
+                let url = String(text[range])
+                r.urls.insert(url)
+                if let host = URLComponents(string: url)?.host?.lowercased(),
+                   DomainValidator.isLikelyDomain(host) { r.domains.insert(host) }
+            }
         }
         // Bare domains — tokenize on non-host characters, validate strictly.
-        // Bounded to smaller files: the split is the only expensive step and
-        // large resource files are usually data, not config.
-        guard text.utf8.count <= 256 * 1024 else { return }
+        // Bounded to smaller files and gated on `.` so ordinary prose words
+        // never invoke domain validation.
+        guard hasDot, text.utf8.count <= 256 * 1024 else { return }
         let tokens = text.split { !($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }
-        for t in tokens {
+        for t in tokens where t.utf8.contains(46) {
             let tok = String(t)
             if DomainValidator.isLikelyDomain(tok) { r.domains.insert(tok.lowercased()) }
         }

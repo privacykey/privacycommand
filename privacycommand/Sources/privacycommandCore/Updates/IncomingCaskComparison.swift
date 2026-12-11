@@ -16,13 +16,22 @@ public enum IncomingCaskComparison {
 
         public let installedHostnameEvidence: HostnameEvidence?
         public let incomingHostnameEvidence: HostnameEvidence?
+        /// Mandatory security holds independent of numeric risk score
+        /// (invalid code signature, unsigned build, Gatekeeper rejection or
+        /// assessment failure/timeout, Team ID change, or inner signature
+        /// validation failure). Hard-coded credentials contribute to the
+        /// numeric risk score rather than triggering an unconditional hold.
+        public let hardHoldReasons: [String]
 
         public init(incomingSummary: NoteworthySummary, diff: ReportDiff,
-                    installedHostnameEvidence: HostnameEvidence? = nil, incomingHostnameEvidence: HostnameEvidence? = nil) {
+                    installedHostnameEvidence: HostnameEvidence? = nil,
+                    incomingHostnameEvidence: HostnameEvidence? = nil,
+                    hardHoldReasons: [String] = []) {
             self.installedHostnameEvidence = installedHostnameEvidence
             self.incomingHostnameEvidence = incomingHostnameEvidence
             self.incomingSummary = incomingSummary
             self.diff = diff
+            self.hardHoldReasons = hardHoldReasons
         }
 
         /// The incoming build's version (its `CFBundleShortVersionString`), as
@@ -40,7 +49,39 @@ public enum IncomingCaskComparison {
         return IncomingDiff(
             incomingSummary: NoteworthySummary.summarize(incoming),
             diff: ReportDiffer().diff(left: left, right: right),
-            installedHostnameEvidence: installed.hostnameEvidence, incomingHostnameEvidence: incoming.hostnameEvidence)
+            installedHostnameEvidence: installed.hostnameEvidence,
+            incomingHostnameEvidence: incoming.hostnameEvidence,
+            hardHoldReasons: Self.hardHoldReasons(installed: installed, incoming: incoming))
+    }
+
+    static func hardHoldReasons(installed: StaticReport, incoming: StaticReport) -> [String] {
+        var reasons: [String] = []
+        let cs = incoming.codeSigning
+        if !cs.validates {
+            reasons.append("incoming code signature does not validate")
+        }
+        switch incoming.notarization {
+        case .unsigned:
+            reasons.append("incoming build is unsigned")
+        case .rejected:
+            reasons.append("incoming build was rejected by Gatekeeper")
+        case .unknown(let detail) where !cs.isPlatformBinary && detail.contains("spctl exit="):
+            let exitTag = detail
+                .split(whereSeparator: \.isWhitespace)
+                .prefix(2)
+                .joined(separator: " ")
+            reasons.append("Gatekeeper assessment timed out or failed (\(exitTag))")
+        default:
+            break
+        }
+        if let oldTeam = installed.codeSigning.teamIdentifier, !oldTeam.isEmpty,
+           cs.teamIdentifier != oldTeam {
+            reasons.append("signing Team ID changed (\(oldTeam) → \(cs.teamIdentifier ?? "none"))")
+        }
+        for verdict in incoming.bundleSigning.verdicts where verdict.severity == .error {
+            reasons.append(verdict.summary)
+        }
+        return reasons
     }
 
     /// Static-only `RunReport` wrapper. Kept consistent with the GUI's

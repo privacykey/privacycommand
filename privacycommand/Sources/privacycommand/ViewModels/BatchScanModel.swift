@@ -104,15 +104,17 @@ final class BatchScanModel: ObservableObject {
 
     // MARK: - Scanning
 
-    /// Scan the default user-app locations.
+    /// Scan the default user-app locations (enumerated off the main actor).
     func scanDefault() {
-        let roots = InstalledAppEnumerator.defaultRoots(includeSystem: includeSystemApps)
-        let urls = InstalledAppEnumerator.appBundles(in: roots)
+        let includeSystem = includeSystemApps
+        let roots = InstalledAppEnumerator.defaultRoots(includeSystem: includeSystem)
         let label = roots.map { $0.path }.joined(separator: ", ")
-        start(urls: urls, scopeLabel: label)
+        startDiscovery(scopeLabel: label) {
+            InstalledAppEnumerator.appBundles(in: roots)
+        }
     }
 
-    /// Present an open panel for a folder, then scan it recursively.
+    /// Present an open panel for a folder, then scan it recursively off the main actor.
     func pickFolderAndScan() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -121,8 +123,9 @@ final class BatchScanModel: ObservableObject {
         panel.prompt = "Scan"
         panel.message = "Choose a folder to scan for apps"
         guard panel.runModal() == .OK, let folder = panel.url else { return }
-        let urls = InstalledAppEnumerator.appBundles(inFolder: folder)
-        start(urls: urls, scopeLabel: folder.path)
+        startDiscovery(scopeLabel: folder.path) {
+            InstalledAppEnumerator.appBundles(inFolder: folder)
+        }
     }
 
     func cancel() {
@@ -131,21 +134,25 @@ final class BatchScanModel: ObservableObject {
         if phase == .scanning { phase = .cancelled }
     }
 
-    private func start(urls: [URL], scopeLabel: String) {
+    private func startDiscovery(scopeLabel: String, discover: @escaping @Sendable () -> [URL]) {
         scanTask?.cancel()
         results = []
         completed = 0
-        total = urls.count
-        currentName = ""
+        total = 0
+        currentName = "Finding apps…"
         self.scopeLabel = scopeLabel
         phase = .scanning
 
-        guard !urls.isEmpty else { phase = .done; return }
-
-        let stream = BatchAnalyzer().stream(urls: urls)
         scanTask = Task { [weak self] in
+            let urls = await Task.detached(priority: .userInitiated) { discover() }.value
+            guard let self, !Task.isCancelled else { return }
+            self.total = urls.count
+            self.currentName = ""
+            guard !urls.isEmpty else { self.phase = .done; return }
+
+            let stream = BatchAnalyzer().stream(urls: urls)
             for await event in stream {
-                guard let self else { return }
+                if Task.isCancelled { return }
                 switch event {
                 case .started(let t):
                     self.total = t

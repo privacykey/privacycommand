@@ -308,17 +308,8 @@ public enum DisassemblyAnalyzer {
         let stubRE = try? NSRegularExpression(
             pattern: #"(?:;|#)+\s*symbol stub for:\s*([A-Za-z0-9_\$\.@:]+)"#,
             options: [])
-        let funcRE = try? NSRegularExpression(
-            pattern: #"^[_A-Za-z][A-Za-z0-9_\.\$]*:\s*$"#,
-            options: [])
         let archRE = try? NSRegularExpression(
             pattern: #"(?:file format|architecture)\s+\(?([A-Za-z0-9_.\-]+)"#,
-            options: [])
-        // Match a disassembly line. Two shapes:
-        //   objdump --no-show-raw-insn:  "<addr>:\t<mnemonic> …"
-        //   with raw bytes / otool:      "<addr>: <hex bytes>\t<mnemonic> …"
-        let instrRE = try? NSRegularExpression(
-            pattern: #"^\s*[0-9a-fA-F]+:?\s+(?:[0-9a-fA-F]{2} )*[a-z]"#,
             options: [])
         // Leading address on an instruction line: objdump's "100003abc:" or
         // otool's "0000000100003abc" (then a colon, tab, or space).
@@ -327,23 +318,33 @@ public enum DisassemblyAnalyzer {
             options: [])
 
         for line in cappedLines {
+            guard !line.isEmpty else { continue }
             let s = String(line)
-            let r = NSRange(s.startIndex..<s.endIndex, in: s)
+            var cachedRange: NSRange?
+            func fullRange() -> NSRange {
+                if let r = cachedRange { return r }
+                let r = NSRange(s.startIndex..<s.endIndex, in: s)
+                cachedRange = r
+                return r
+            }
 
             // First instruction line after a function label carries the
             // function's start address.
             if let fn = awaitingAddressFor,
-               let m = addrRE?.firstMatch(in: s, range: r),
+               let m = addrRE?.firstMatch(in: s, range: fullRange()),
                m.numberOfRanges > 1, let rg = Range(m.range(at: 1), in: s) {
                 fnAddress[fn] = String(s[rg])
                 awaitingAddressFor = nil
             }
 
-            if arch == nil, let m = archRE?.firstMatch(in: s, range: r),
+            if arch == nil, (s.utf8.contains(102) || s.utf8.contains(97)),
+               (s.contains("file format") || s.contains("architecture")),
+               let m = archRE?.firstMatch(in: s, range: fullRange()),
                m.numberOfRanges > 1, let rg = Range(m.range(at: 1), in: s) {
                 arch = String(s[rg])
             }
-            if let m = stubRE?.firstMatch(in: s, range: r),
+            if s.utf8.contains(58), s.contains("symbol stub for:"),
+               let m = stubRE?.firstMatch(in: s, range: fullRange()),
                m.numberOfRanges > 1, let rg = Range(m.range(at: 1), in: s) {
                 let sym = String(s[rg])
                 stubCounts[sym, default: 0] += 1
@@ -354,7 +355,7 @@ public enum DisassemblyAnalyzer {
                     fnNetCalls[fn, default: [:]][sym, default: 0] += 1
                 }
             }
-            if let annotation = instructionLiteral(in: s) {
+            if s.utf8.contains(58), let annotation = instructionLiteral(in: s) {
                 // Keep the disassembly summary's existing displayed C literals.
                 if !annotation.objc, !annotation.display.isEmpty, annotation.display.count <= 240,
                    seenLiterals.insert(annotation.display).inserted {
@@ -370,15 +371,16 @@ public enum DisassemblyAnalyzer {
                     }
                 }
             }
-            if funcRE?.firstMatch(in: s, range: r) != nil {
+            if Self.isFunctionLabel(s) {
                 totalFns += 1
                 // `s` is a bare `label:` line; drop the trailing colon.
                 let name = String(s.trimmingCharacters(in: .whitespaces).dropLast())
                 if !seenFunctions.insert(name).inserted { repeatedFunctions.insert(name) }
                 currentFunction = name
                 awaitingAddressFor = name
+            } else if Self.isInstructionLine(s) {
+                totalInstr += 1
             }
-            if instrRE?.firstMatch(in: s, range: r) != nil { totalInstr += 1 }
         }
 
         // Resolve external calls into the rich form, sorted by frequency.
@@ -444,6 +446,44 @@ public enum DisassemblyAnalyzer {
             networkCallSites: netSites,
             narrative: narrative
         )
+    }
+
+    private static func isFunctionLabel(_ s: String) -> Bool {
+        let bytes = Array(s.utf8)
+        guard !bytes.isEmpty else { return false }
+        let first = bytes[0]
+        guard first == 95 || (65...90).contains(first) || (97...122).contains(first) else { return false }
+        var end = bytes.count
+        while end > 0, bytes[end - 1] == 32 || bytes[end - 1] == 9 || bytes[end - 1] == 13 { end -= 1 }
+        guard end >= 2, bytes[end - 1] == 58 else { return false }
+        for i in 1..<(end - 1) {
+            let b = bytes[i]
+            guard (65...90).contains(b) || (97...122).contains(b) || (48...57).contains(b)
+                    || b == 95 || b == 46 || b == 36 else { return false }
+        }
+        return true
+    }
+
+    private static func isInstructionLine(_ s: String) -> Bool {
+        let bytes = Array(s.utf8)
+        var i = 0
+        while i < bytes.count, bytes[i] == 32 || bytes[i] == 9 { i += 1 }
+        let hexStart = i
+        @inline(__always) func isHex(_ b: UInt8) -> Bool {
+            (48...57).contains(b) || (65...70).contains(b) || (97...102).contains(b)
+        }
+        while i < bytes.count, isHex(bytes[i]) { i += 1 }
+        guard i > hexStart else { return false }
+        if i < bytes.count, bytes[i] == 58 { i += 1 }
+        let wsStart = i
+        while i < bytes.count, bytes[i] == 32 || bytes[i] == 9 { i += 1 }
+        guard i > wsStart else { return false }
+        // Optional raw instruction hex bytes ("aa bb cc dd ").
+        while i + 2 < bytes.count, isHex(bytes[i]), isHex(bytes[i + 1]), bytes[i + 2] == 32 {
+            i += 3
+        }
+        while i < bytes.count, bytes[i] == 32 || bytes[i] == 9 { i += 1 }
+        return i < bytes.count && (97...122).contains(bytes[i])
     }
 
     // MARK: - Disassembling (Core-side tool runner)
@@ -599,11 +639,11 @@ public enum DisassemblyAnalyzer {
             if s.hasPrefix("EK")                      { return .init(category: .privacy, label: "Calendar / reminders", kbArticleID: "privacy-NSCalendarsUsageDescription") }
             if s.hasPrefix("PH")                      { return .init(category: .privacy, label: "Photos library", kbArticleID: "privacy-NSPhotoLibraryUsageDescription") }
             if s.hasPrefix("HM")                      { return .init(category: .privacy, label: "HomeKit", kbArticleID: nil) }
-            if s.hasPrefix("Sec") || s.hasPrefix("SSL") {
-                return .init(category: .crypto, label: "Security framework", kbArticleID: nil)
-            }
             if s.hasPrefix("SecKeychain") || s.hasPrefix("kSecClass") {
                 return .init(category: .keychain, label: "Keychain access", kbArticleID: nil)
+            }
+            if s.hasPrefix("Sec") || s.hasPrefix("SSL") {
+                return .init(category: .crypto, label: "Security framework", kbArticleID: nil)
             }
             if s.hasPrefix("__cxa") || s.hasPrefix("_Unwind") || s.hasPrefix("Unwind") {
                 return .init(category: .cppRuntime, label: "C++ exception machinery", kbArticleID: "asm-cpp-exceptions")

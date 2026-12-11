@@ -1,12 +1,12 @@
 import Foundation
+import Darwin
 
 final class HelperToolListenerDelegate: NSObject, NSXPCListenerDelegate {
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
-        // 1. Validate the connecting process — must be signed by the same
-        // Team ID as us. SMAppService daemons are *typically* only reachable
-        // from the main app, but we belt-and-suspenders this anyway.
-        guard CodeSignValidator.validateConnection(newConnection) else {
-            NSLog("[privacycommandHelper] Rejecting connection: signature mismatch")
+        // 1. Bind an audit-token-backed code-signing requirement to the
+        // connection before resuming. Fail-closed in Release builds.
+        guard CodeSignValidator.configureConnection(newConnection) else {
+            NSLog("[privacycommandHelper] Rejecting connection: signature requirement failed")
             return false
         }
 
@@ -26,10 +26,11 @@ final class HelperToolListenerDelegate: NSObject, NSXPCListenerDelegate {
 
 final class HelperToolService: NSObject, HelperToolProtocol {
     private let connection: NSXPCConnection
+    private let stateLock = NSLock()
     private var fsUsageRunner: FsUsageRunner?
+    private var installedKillSwitch = false
     /// Shared across the helper's lifetime — a single instance owns
-    /// the pf anchor file and tracks whether /etc/pf.conf has been
-    /// modified, so install/remove from any client are safe.
+    /// the pf anchor file and synchronizes install/remove across clients.
     private static let killSwitch = PfctlKillSwitch()
 
     init(connection: NSXPCConnection) {
@@ -38,8 +39,17 @@ final class HelperToolService: NSObject, HelperToolProtocol {
     }
 
     func invalidate() {
-        fsUsageRunner?.stop()
-        fsUsageRunner = nil
+        let (runner, shouldRemoveKillSwitch) = stateLock.withLock { () -> (FsUsageRunner?, Bool) in
+            let r = fsUsageRunner
+            fsUsageRunner = nil
+            let ks = installedKillSwitch
+            installedKillSwitch = false
+            return (r, ks)
+        }
+        runner?.stop()
+        if shouldRemoveKillSwitch {
+            try? Self.killSwitch.remove()
+        }
     }
 
     private var remoteReceiver: HelperToolEventReceiver? {
@@ -49,11 +59,29 @@ final class HelperToolService: NSObject, HelperToolProtocol {
     // MARK: - HelperToolProtocol
 
     func helperVersion(reply: @escaping (String, Int) -> Void) {
-        reply("privacycommandHelper 0.1.0", HelperToolID.protocolVersion)
+        reply("privacycommandHelper 0.3.0", HelperToolID.protocolVersion)
     }
 
     func startFileMonitor(forPID pid: Int32, reply: @escaping (Bool, String?) -> Void) {
-        guard fsUsageRunner == nil else {
+        guard pid > 0 else {
+            reply(false, "Invalid PID")
+            return
+        }
+        // Only allow monitoring processes owned by the connecting client's user.
+        // Fail closed when the target process cannot be verified.
+        var info = proc_bsdinfo()
+        let infoSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, infoSize) == infoSize else {
+            reply(false, "Target process \(pid) could not be verified.")
+            return
+        }
+        if info.pbi_uid != connection.effectiveUserIdentifier {
+            reply(false, "Cannot monitor a process owned by another user")
+            return
+        }
+
+        let alreadyRunning = stateLock.withLock { fsUsageRunner != nil }
+        guard !alreadyRunning else {
             reply(false, "Already monitoring")
             return
         }
@@ -70,20 +98,33 @@ final class HelperToolService: NSObject, HelperToolProtocol {
             }
         }, onLog: { [weak self] msg in
             self?.remoteReceiver?.helperDidEmitLog(msg)
+        }, onExit: { [weak self] exitedRunner in
+            guard let self else { return }
+            self.stateLock.withLock {
+                if self.fsUsageRunner === exitedRunner {
+                    self.fsUsageRunner = nil
+                }
+            }
         })
-        fsUsageRunner = runner
+        stateLock.withLock { fsUsageRunner = runner }
         do {
             try runner.start()
             reply(true, nil)
         } catch {
-            fsUsageRunner = nil
+            stateLock.withLock {
+                if fsUsageRunner === runner { fsUsageRunner = nil }
+            }
             reply(false, error.localizedDescription)
         }
     }
 
     func stopFileMonitor(reply: @escaping () -> Void) {
-        fsUsageRunner?.stop()
-        fsUsageRunner = nil
+        let runner = stateLock.withLock { () -> FsUsageRunner? in
+            let r = fsUsageRunner
+            fsUsageRunner = nil
+            return r
+        }
+        runner?.stop()
         reply()
     }
 
@@ -91,6 +132,7 @@ final class HelperToolService: NSObject, HelperToolProtocol {
                                   reply: @escaping (Bool, String?) -> Void) {
         do {
             try Self.killSwitch.install(addresses: addresses)
+            stateLock.withLock { installedKillSwitch = true }
             reply(true, nil)
         } catch {
             reply(false, error.localizedDescription)
@@ -100,6 +142,7 @@ final class HelperToolService: NSObject, HelperToolProtocol {
     func removeNetworkKillSwitch(reply: @escaping (Bool, String?) -> Void) {
         do {
             try Self.killSwitch.remove()
+            stateLock.withLock { installedKillSwitch = false }
             reply(true, nil)
         } catch {
             reply(false, error.localizedDescription)
@@ -111,6 +154,7 @@ final class HelperToolService: NSObject, HelperToolProtocol {
         // Best-effort tear-down of any kill-switch we installed so we
         // don't leave the user with a half-blocked machine.
         try? Self.killSwitch.remove()
+        stateLock.withLock { installedKillSwitch = false }
         invalidate()
         reply()
     }
@@ -130,26 +174,52 @@ final class HelperToolService: NSObject, HelperToolProtocol {
         let errPipe = Pipe()
         task.standardOutput = outPipe
         task.standardError = errPipe
+
+        let exited = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in exited.signal() }
         do {
             try task.run()
         } catch {
             reply(nil, "sfltool launch failed: \(error.localizedDescription)")
             return
         }
-        // sfltool dumpbtm normally finishes in well under a second.
-        // Cap at 8 seconds in case the BTM database is huge or
-        // misbehaving — the GUI side has its own deadline too.
-        let deadline = Date().addingTimeInterval(8)
-        while task.isRunning {
-            if Date() > deadline { task.terminate(); break }
-            Thread.sleep(forTimeInterval: 0.05)
+
+        // Drain stdout and stderr concurrently while sfltool runs so large
+        // BTM databases (>64 KB) cannot fill the pipe buffer and deadlock.
+        let drainQueue = DispatchQueue(label: "privacycommand.sfltool.drain", attributes: .concurrent)
+        let group = DispatchGroup()
+        var outData = Data()
+        var errData = Data()
+        group.enter()
+        drainQueue.async {
+            outData = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+            group.leave()
         }
-        let outData = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
-        if let s = String(data: outData, encoding: .utf8), !s.isEmpty {
-            reply(s, nil)
+        group.enter()
+        drainQueue.async {
+            errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+            group.leave()
+        }
+
+        var timedOut = false
+        if exited.wait(timeout: .now() + 8) == .timedOut, task.isRunning {
+            timedOut = true
+            task.terminate()
+            if exited.wait(timeout: .now() + .milliseconds(200)) == .timedOut, task.isRunning {
+                kill(task.processIdentifier, SIGKILL)
+            }
+            task.waitUntilExit()
+        }
+        _ = group.wait(timeout: .now() + 2)
+
+        if timedOut {
+            reply(nil, "sfltool dumpbtm timed out after 8s")
+            return
+        }
+        if !outData.isEmpty {
+            reply(String(decoding: outData, as: UTF8.self), nil)
         } else {
-            let errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
-            let errStr = String(data: errData, encoding: .utf8) ?? ""
+            let errStr = String(decoding: errData, as: UTF8.self)
             reply(nil, errStr.isEmpty
                   ? "sfltool produced no output (status \(task.terminationStatus))"
                   : "sfltool failed: \(errStr)")

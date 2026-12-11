@@ -45,7 +45,17 @@ public enum CodesignWrapper {
         // 0x00000002 kSecCodeSignatureAdhoc
         let hardened = (flags & 0x00010000) != 0
         let adhoc    = (flags & 0x00000002) != 0
-        let platform = (dict[kSecCodeInfoPlatformIdentifier as String] != nil)
+        // Require Apple anchor validation before treating a binary as an Apple
+        // platform binary — kSecCodeInfoPlatformIdentifier mirrors the
+        // CodeDirectory platform byte, which must not be trusted unverified.
+        let hasPlatformByte = (dict[kSecCodeInfoPlatformIdentifier as String] != nil)
+        let platform: Bool = {
+            guard hasPlatformByte else { return false }
+            var appleReq: SecRequirement?
+            guard SecRequirementCreateWithString("anchor apple" as CFString, [], &appleReq) == errSecSuccess,
+                  let appleReq else { return false }
+            return SecStaticCodeCheckValidity(code, [], appleReq) == errSecSuccess
+        }()
 
         var requirement: SecRequirement?
         var requirementText: String?
@@ -58,7 +68,8 @@ public enum CodesignWrapper {
         }
 
         var validateError: Unmanaged<CFError>?
-        let validateStatus = SecStaticCodeCheckValidityWithErrors(code, [], nil, &validateError)
+        let validateFlags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate)
+        let validateStatus = SecStaticCodeCheckValidityWithErrors(code, validateFlags, nil, &validateError)
         let validates = validateStatus == errSecSuccess
         let validateMessage: String? = validates ? nil : (validateError?.takeRetainedValue() as Error?)?.localizedDescription
             ?? "SecStaticCodeCheckValidityWithErrors=\(validateStatus)"
@@ -125,31 +136,87 @@ public enum CodesignWrapper {
         notarization(from: assessGatekeeper(bundleURL: bundle.url))
     }
 
+    private static let gatekeeperSemaphore = DispatchSemaphore(value: 2)
+
     static func assessGatekeeper(bundleURL: URL) -> ProcessRunner.SyncResult {
         // `spctl --assess -vvv <app>` is the documented way to query Gatekeeper assessment.
         // Output is parsed conservatively; spctl can require network on first lookup.
-        ProcessRunner.runSync(
+        // Cap concurrent invocations process-wide so parallel app scans do not overload
+        // `syspolicyd` and trigger spurious 15 s timeouts.
+        gatekeeperSemaphore.wait()
+        defer { gatekeeperSemaphore.signal() }
+        return ProcessRunner.runSync(
             launchPath: "/usr/sbin/spctl",
             arguments: ["--assess", "-vvv", bundleURL.path],
             timeout: 15
         )
     }
 
-    static func notarization(from result: ProcessRunner.SyncResult) -> NotarizationStatus {
-        let combined = (result.stdout + "\n" + result.stderr).lowercased()
-        if combined.contains("source=notarized developer id") {
-            return .notarized
+    static func isSpctlMetadataLine(_ lowercasedLine: String) -> Bool {
+        lowercasedLine.hasPrefix("source=")
+            || lowercasedLine.hasPrefix("origin=")
+            || lowercasedLine.hasPrefix("override=")
+    }
+
+    static func spctlStatusText(of lowercasedLine: String) -> String {
+        if let colon = lowercasedLine.range(of: ": ", options: .backwards) {
+            return String(lowercasedLine[colon.upperBound...])
         }
-        if combined.contains("source=developer id") {
+        return lowercasedLine
+    }
+
+    /// Index of the final `<path>: accepted|rejected...` line emitted by `spctl`,
+    /// if present. Everything before it can be attacker-controlled path fragments
+    /// (including embedded newlines).
+    static func lastSpctlPathStatusIndex(in lowercasedLines: [String]) -> Int? {
+        lowercasedLines.lastIndex { line in
+            guard !isSpctlMetadataLine(line),
+                  let colon = line.range(of: ": ", options: .backwards) else { return false }
+            let tail = line[colon.upperBound...]
+            return tail.hasPrefix("accepted") || tail.hasPrefix("rejected")
+        }
+    }
+
+    static func notarization(from result: ProcessRunner.SyncResult) -> NotarizationStatus {
+        let lines = (result.stdout + "\n" + result.stderr)
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+
+        let lastPathStatusIdx = lastSpctlPathStatusIndex(in: lines)
+        let statusSlice: ArraySlice<String> = lastPathStatusIdx.map { lines[$0...] } ?? lines[...]
+        let statuses = statusSlice.compactMap { line -> String? in
+            guard !isSpctlMetadataLine(line) else { return nil }
+            return spctlStatusText(of: line)
+        }
+        let isRejected = statuses.contains(where: { $0.hasPrefix("rejected") || $0.contains("rejected") })
+        let isUnsigned = statuses.contains(where: { $0.contains("unsigned") || $0.contains("not signed") })
+
+        // Parse only `source=` lines after the final `<path>: accepted|rejected` line
+        // (falling back to the last `source=` line when no path prefix exists) so a
+        // bundle name containing newlines + `source=Notarized Developer ID` cannot spoof
+        // the Gatekeeper verdict.
+        let sourceSlice: ArraySlice<String> = lastPathStatusIdx.map { lines[lines.index(after: $0)...] } ?? lines[...]
+        let effectiveSource: String? = sourceSlice.last(where: { $0.hasPrefix("source=") }).map {
+            String($0.dropFirst("source=".count)).trimmingCharacters(in: .whitespaces)
+        }
+
+        // Never return `.notarized` when `spctl` exited non-zero or rejected the app.
+        if result.exitCode == 0 && !isRejected && !isUnsigned, let source = effectiveSource {
+            if source == "notarized developer id"
+                || source == "mac app store"
+                || source == "apple system"
+                || source == "apple" {
+                return .notarized
+            }
+        }
+        if let source = effectiveSource,
+           (source == "developer id" || source == "unnotarized developer id") {
             return .developerIDOnly
         }
-        if combined.contains("source=apple system") || combined.contains("source=apple") {
-            return .notarized
-        }
-        if combined.contains("rejected") {
+        if isRejected {
             return .rejected(result.stderr.isEmpty ? result.stdout : result.stderr)
         }
-        if combined.contains("unsigned") || combined.contains("not signed") {
+        if isUnsigned {
             return .unsigned
         }
         if !result.success {

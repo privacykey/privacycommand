@@ -304,21 +304,47 @@ public struct HomebrewCaskInventory: Sendable {
         let outdated = try Self.parseOutdated(outdatedJSON)
         let formulae = Self.parseOutdatedFormulae(outdatedJSON)
 
-        var greedyOnly: [String] = []
-        if !greedy { progress?("Checking for casks that only update with --greedy") }
-        if !greedy, let greedyJSON = try? Self.run(brew, ["outdated", "--cask", "--greedy", "--json=v2"]),
-           let all = try? Self.parseOutdated(greedyJSON) {
-            let regular = Set(outdated.map(\.token))
-            greedyOnly = all.map(\.token).filter { !regular.contains($0) }
-        }
-
-        guard !outdated.isEmpty else {
+        if outdated.isEmpty {
+            var greedyOnly: [String] = []
+            if !greedy { progress?("Checking for casks that only update with --greedy") }
+            if !greedy, let greedyJSON = try? Self.run(brew, ["outdated", "--cask", "--greedy", "--json=v2"]),
+               let all = try? Self.parseOutdated(greedyJSON) {
+                greedyOnly = all.map(\.token)
+            }
             return OutdatedScan(targets: [], skipped: [], outdatedFormulae: formulae, greedyOnlyCasks: greedyOnly)
         }
 
-        // One batched `info` call resolves every install path at once.
+        // Run the `--greedy` probe and the batched `brew info` concurrently so
+        // they don't pay two sequential Ruby/Homebrew startup costs.
         progress?("Finding the installed apps for \(outdated.count) outdated cask\(outdated.count == 1 ? "" : "s")")
-        let infoJSON = (try? Self.run(brew, ["info", "--cask", "--json=v2"] + outdated.map(\.token))) ?? Data()
+        final class BrewBox: @unchecked Sendable {
+            var greedyOnly: [String] = []
+            var infoJSON = Data()
+        }
+        let brewBox = BrewBox()
+        let tokens = outdated.map(\.token)
+        let regularTokens = Set(tokens)
+        let brewGroup = DispatchGroup()
+        let brewQueue = DispatchQueue(label: "privacycommand.brew.inventory", qos: .userInitiated, attributes: .concurrent)
+        if !greedy {
+            brewGroup.enter()
+            brewQueue.async {
+                defer { brewGroup.leave() }
+                if let greedyJSON = try? Self.run(brew, ["outdated", "--cask", "--greedy", "--json=v2"]),
+                   let all = try? Self.parseOutdated(greedyJSON) {
+                    brewBox.greedyOnly = all.map(\.token).filter { !regularTokens.contains($0) }
+                }
+            }
+        }
+        brewGroup.enter()
+        brewQueue.async {
+            defer { brewGroup.leave() }
+            brewBox.infoJSON = (try? Self.run(brew, ["info", "--cask", "--json=v2"] + tokens)) ?? Data()
+        }
+        brewGroup.wait()
+
+        let greedyOnly = brewBox.greedyOnly
+        let infoJSON = brewBox.infoJSON
         let installs = Self.parseInstallKinds(infoJSON, appDir: appDir)
         let info = (try? JSONSerialization.jsonObject(with: infoJSON)) as? [String: Any]
         var digests = [String: String]()
@@ -464,29 +490,56 @@ public struct HomebrewCaskInventory: Sendable {
     /// progress/warnings there that would only muddy the JSON). Best-effort:
     /// a non-zero exit is NOT an error here — callers that need the data even
     /// when brew grumbles (the `outdated`/`info` JSON parsers) use this.
-    static func run(_ executable: URL, _ args: [String]) throws -> Data {
+    static func run(_ executable: URL, _ args: [String], timeout: TimeInterval = 120) throws -> Data {
         let proc = Process()
         proc.executableURL = executable
         proc.arguments = args
         let stdout = Pipe()
         proc.standardOutput = stdout
-        proc.standardError = Pipe()
+        proc.standardError = FileHandle.nullDevice
+        let exited = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exited.signal() }
         try proc.run()
-        let data = stdout.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        return data
+        let outReader = ProcessRunner.PipeReader(stdout, label: "privacycommand.brew.stdout")
+        if exited.wait(timeout: .now() + timeout) == .timedOut, proc.isRunning {
+            proc.terminate()
+            if exited.wait(timeout: .now() + .milliseconds(200)) == .timedOut, proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+            }
+            proc.waitUntilExit()
+        }
+        return outReader.finish(timeout: 2).data
+    }
+
+    /// Lightweight thread-safe cancellation flag shared with long-running
+    /// synchronous download subprocesses (`brew fetch`).
+    public final class CancelFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        public init() {}
+
+        public var isCancelled: Bool {
+            lock.withLock { cancelled }
+        }
+
+        public func cancel() {
+            lock.withLock { cancelled = true }
+        }
     }
 
     public enum RunError: LocalizedError {
         case launchFailed(String)
         case nonzeroExit(code: Int32, stderr: String)
         case timedOut(seconds: TimeInterval)
+        case cancelled
 
         public var errorDescription: String? {
             switch self {
             case .launchFailed(let m):     return "Couldn't run brew: \(m)"
             case .nonzeroExit(_, let e):   return e.isEmpty ? "brew exited with an error." : e
             case .timedOut(let s):         return "brew timed out after \(Int(s))s."
+            case .cancelled:               return "brew command cancelled."
             }
         }
     }
@@ -503,28 +556,120 @@ public struct HomebrewCaskInventory: Sendable {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
-        do { try proc.run() } catch { throw RunError.launchFailed(error.localizedDescription) }
-
-        // Drain both pipes to EOF on a background queue, concurrently with the
-        // running process, so neither buffer can fill and wedge the child.
-        let queue = DispatchQueue(label: "brew.pipe.drain", attributes: .concurrent)
-        let reads = DispatchGroup()
-        var outData = Data(), errData = Data()
-        reads.enter(); queue.async { outData = outPipe.fileHandleForReading.readDataToEndOfFile(); reads.leave() }
-        reads.enter(); queue.async { errData = errPipe.fileHandleForReading.readDataToEndOfFile(); reads.leave() }
-
-        // Wall-clock watchdog: terminate a wedged brew so the CLI can't hang.
+        // Register terminationHandler BEFORE proc.run() so a fast exit can never
+        // race ahead of registration and masquerade as a timeout.
         let exited = DispatchSemaphore(value: 0)
         proc.terminationHandler = { _ in exited.signal() }
+        do { try proc.run() } catch { throw RunError.launchFailed(error.localizedDescription) }
+
+        // Drain both pipes concurrently on dedicated private serial queues so
+        // neither buffer can fill and wedge the child.
+        let outReader = ProcessRunner.PipeReader(outPipe, label: "privacycommand.brew.checked.stdout")
+        let errReader = ProcessRunner.PipeReader(errPipe, label: "privacycommand.brew.checked.stderr")
+
+        // Wall-clock watchdog: terminate a wedged brew so the CLI can't hang.
         if exited.wait(timeout: .now() + timeout) == .timedOut {
             proc.terminate()
+            if exited.wait(timeout: .now() + .milliseconds(200)) == .timedOut, proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+            }
+            proc.waitUntilExit()
+            outReader.cancel()
+            errReader.cancel()
             throw RunError.timedOut(seconds: timeout)
         }
 
-        reads.wait()   // both EOF after the process exits; reads.wait() orders the writes before us
+        let outData = outReader.finish(timeout: 2).data
+        let errData = errReader.finish(timeout: 2).data
         guard proc.terminationStatus == 0 else {
-            let msg = String(data: errData, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let msg = String(decoding: errData, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            throw RunError.nonzeroExit(code: proc.terminationStatus, stderr: msg)
+        }
+        return outData
+    }
+
+    /// Run `brew` (typically `brew fetch`) with a stall-based watchdog instead
+    /// of a tight fixed wall-clock cap: while `progressProbe()` continues to
+    /// change (bytes arriving on disk), the download is allowed to continue up
+    /// to `maxWallTimeout`; if no progress occurs for `stallTimeout`, it is
+    /// terminated cleanly.
+    static func runCheckedWithStallTimeout(
+        _ executable: URL,
+        _ args: [String],
+        stallTimeout: TimeInterval = 180,
+        maxWallTimeout: TimeInterval = 3600,
+        pollInterval: TimeInterval = 2,
+        cancelFlag: CancelFlag? = nil,
+        progressProbe: @escaping @Sendable () -> Int64
+    ) throws -> Data {
+        if cancelFlag?.isCancelled == true {
+            throw RunError.cancelled
+        }
+        let proc = Process()
+        proc.executableURL = executable
+        proc.arguments = args
+        let outPipe = Pipe(), errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        let exited = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exited.signal() }
+        do { try proc.run() } catch { throw RunError.launchFailed(error.localizedDescription) }
+
+        let outReader = ProcessRunner.PipeReader(outPipe, label: "privacycommand.brew.stall.stdout")
+        let errReader = ProcessRunner.PipeReader(errPipe, label: "privacycommand.brew.stall.stderr")
+
+        let startedAt = Date()
+        var lastProgressAt = startedAt
+        var lastProbeAt = startedAt
+        var lastProbe = progressProbe()
+        let probeStep = max(0.05, pollInterval)
+        let waitStep = min(probeStep, 0.2)
+        var timedOutSeconds: TimeInterval?
+        var wasCancelled = false
+
+        while exited.wait(timeout: .now() + waitStep) == .timedOut {
+            if cancelFlag?.isCancelled == true {
+                wasCancelled = true
+                break
+            }
+            let now = Date()
+            if now.timeIntervalSince(lastProbeAt) >= probeStep {
+                lastProbeAt = now
+                let current = progressProbe()
+                if current != lastProbe {
+                    lastProbe = current
+                    lastProgressAt = now
+                }
+            }
+            if now.timeIntervalSince(lastProgressAt) >= stallTimeout {
+                timedOutSeconds = stallTimeout
+                break
+            }
+            if now.timeIntervalSince(startedAt) >= maxWallTimeout {
+                timedOutSeconds = maxWallTimeout
+                break
+            }
+        }
+
+        if wasCancelled || timedOutSeconds != nil {
+            proc.terminate()
+            if exited.wait(timeout: .now() + .milliseconds(200)) == .timedOut, proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+            }
+            proc.waitUntilExit()
+            outReader.cancel()
+            errReader.cancel()
+            if wasCancelled { throw RunError.cancelled }
+            throw RunError.timedOut(seconds: timedOutSeconds ?? stallTimeout)
+        }
+
+        let outData = outReader.finish(timeout: 2).data
+        let errData = errReader.finish(timeout: 2).data
+        guard proc.terminationStatus == 0 else {
+            let msg = String(decoding: errData, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             throw RunError.nonzeroExit(code: proc.terminationStatus, stderr: msg)
         }
         return outData

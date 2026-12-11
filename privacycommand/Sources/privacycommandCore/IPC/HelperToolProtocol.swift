@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Constants shared between the main app and the privileged helper.
 ///
@@ -86,4 +87,228 @@ public enum HelperToolID {
 @objc public protocol HelperToolEventReceiver {
     func helperDidEmitFileEvent(_ data: Data)
     func helperDidEmitLog(_ message: String)
+}
+
+// MARK: - Shared pure helper logic (compiled into both Core and privacycommandHelper)
+
+/// Pure validation, pf.conf manipulation, code-signing requirement formatting,
+/// and `fs_usage` parsing shared by the privileged helper and unit tests.
+public enum HelperSecurityLogic {
+
+    public static let defaultClientIdentifier = "org.privacykey.privacycommand"
+
+    /// Build an audit-token code-signing requirement string pinning the Apple
+    /// anchor, exact client bundle identifier, and 10-character uppercase
+    /// alphanumeric Team ID. Returns `nil` if the Team ID or identifier is
+    /// invalid (fail-closed).
+    public static func codeSigningRequirement(
+        clientIdentifier: String = defaultClientIdentifier,
+        teamID: String?
+    ) -> String? {
+        guard let teamID,
+              teamID.utf8.count == 10,
+              teamID.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) }),
+              !clientIdentifier.isEmpty,
+              clientIdentifier.utf8.allSatisfy({
+                  (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 46 || $0 == 45
+              }) else {
+            return nil
+        }
+        return "anchor apple generic and identifier \"\(clientIdentifier)\"" +
+               " and certificate leaf[subject.OU] = \"\(teamID)\""
+    }
+
+    /// Accept only canonical, non-local IPv4 or IPv6 host literals (never CLI
+    /// flags, CIDR prefixes, zone IDs, hostnames, loopback, unspecified, or
+    /// link-local addresses). Preserves order and deduplicates.
+    public static func validatedKillSwitchAddresses(_ addresses: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in addresses {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !trimmed.hasPrefix("-"),
+                  !trimmed.contains("/"),
+                  !trimmed.contains("%"),
+                  trimmed.utf8.allSatisfy({ $0 >= 0x21 && $0 < 0x7f }) else { continue }
+
+            var v4 = in_addr()
+            if trimmed.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+                let ip = UInt32(bigEndian: v4.s_addr)
+                let firstOctet = (ip >> 24) & 0xff
+                let secondOctet = (ip >> 16) & 0xff
+                guard firstOctet != 0,
+                      firstOctet != 127,
+                      !(firstOctet == 169 && secondOctet == 254) else { continue }
+                if seen.insert(trimmed).inserted { out.append(trimmed) }
+                continue
+            }
+
+            var v6 = in6_addr()
+            if trimmed.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
+                let bytes = withUnsafeBytes(of: v6) { Array($0) }
+                let isUnspecified = bytes.allSatisfy { $0 == 0 }
+                let isLoopback = bytes.prefix(15).allSatisfy { $0 == 0 } && bytes[15] == 1
+                let isLinkLocal = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80
+                guard !isUnspecified, !isLoopback, !isLinkLocal else { continue }
+                if seen.insert(trimmed).inserted { out.append(trimmed) }
+            }
+        }
+        return out
+    }
+
+    /// Extract the numeric reference token emitted by `pfctl -E`
+    /// (`Token : 1234567890`).
+    public static func parsePfEnableToken(_ output: String) -> String? {
+        for line in output.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if let range = trimmed.range(of: "Token :") {
+                let token = trimmed[range.upperBound...].trimmingCharacters(in: .whitespaces)
+                if !token.isEmpty, token.allSatisfy(\.isNumber) { return token }
+            }
+        }
+        return nil
+    }
+
+    /// Ensure `/etc/pf.conf` contains the two valid anchor hook lines (migrating
+    /// any legacy single-line hook) without clobbering unrelated lines.
+    public static func insertPfAnchorHooks(
+        in existing: String,
+        anchorName: String,
+        anchorFile: String
+    ) -> (updated: String, changed: Bool) {
+        let anchorLine = "anchor \"\(anchorName)\""
+        let loadAnchorLine = "load anchor \"\(anchorName)\" from \"\(anchorFile)\""
+        let legacyCombinedLine = "anchor \"\(anchorName)\" load anchor \"\(anchorName)\" from \"\(anchorFile)\""
+
+        let lines = existing.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        let cleanedLines = lines.filter { $0.trimmingCharacters(in: .whitespacesAndNewlines) != legacyCombinedLine }
+        let hasAnchor = cleanedLines.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == anchorLine }
+        let hasLoad = cleanedLines.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == loadAnchorLine }
+        if hasAnchor && hasLoad && cleanedLines.count == lines.count {
+            return (existing, false)
+        }
+
+        var updated = cleanedLines
+        while let last = updated.last, last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            updated.removeLast()
+        }
+        if !hasAnchor { updated.append(anchorLine) }
+        if !hasLoad { updated.append(loadAnchorLine) }
+        return (updated.joined(separator: "\n") + "\n", true)
+    }
+
+    /// Surgically remove only our anchor hook lines from `/etc/pf.conf`.
+    public static func removePfAnchorHooks(
+        in existing: String,
+        anchorName: String,
+        anchorFile: String
+    ) -> (updated: String, changed: Bool) {
+        let anchorLine = "anchor \"\(anchorName)\""
+        let loadAnchorLine = "load anchor \"\(anchorName)\" from \"\(anchorFile)\""
+        let legacyCombinedLine = "anchor \"\(anchorName)\" load anchor \"\(anchorName)\" from \"\(anchorFile)\""
+
+        let lines = existing.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        let filtered = lines.filter { line in
+            let norm = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            return norm != anchorLine && norm != loadAnchorLine && norm != legacyCombinedLine
+        }
+        guard filtered.count != lines.count else { return (existing, false) }
+        let text = filtered.joined(separator: "\n")
+        let normalized = text.hasSuffix("\n") || text.isEmpty ? text : text + "\n"
+        return (normalized, true)
+    }
+
+    public struct ParsedFsUsageLine: Equatable, Sendable {
+        public let op: String
+        public let path: String
+        public let processName: String
+    }
+
+    /// Parse a single `fs_usage -w -f filesys` output line while preserving
+    /// interior spaces in paths and dotted reverse-DNS process names.
+    public static func parseFsUsageLine(_ line: String) -> ParsedFsUsageLine? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty,
+              trimmed.first.map({ $0.isNumber }) == true else { return nil }
+
+        let head = trimmed.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+        guard head.count == 3 else { return nil }
+        let op = mapFsUsageOp(String(head[1]))
+        let rest = String(head[2])
+
+        var tail = rest.trimmingCharacters(in: .whitespaces)
+        guard let lastSpace = tail.lastIndex(where: \.isWhitespace) else { return nil }
+        let procField = String(tail[tail.index(after: lastSpace)...])
+        let processName: String = {
+            if let dot = procField.lastIndex(of: "."), dot > procField.startIndex {
+                return String(procField[..<dot])
+            }
+            return procField.isEmpty ? "?" : procField
+        }()
+        tail = String(tail[..<lastSpace]).trimmingCharacters(in: .whitespaces)
+
+        if tail.hasSuffix(" W") {
+            tail = String(tail.dropLast(2)).trimmingCharacters(in: .whitespaces)
+        }
+        if let prevSpace = tail.lastIndex(where: \.isWhitespace) {
+            let elapsedToken = tail[tail.index(after: prevSpace)...]
+            if elapsedToken.contains("."), elapsedToken.allSatisfy({ $0.isNumber || $0 == "." }) {
+                tail = String(tail[..<prevSpace]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+
+        let path: String
+        if tail.hasPrefix("/") {
+            path = tail
+        } else if let range = tail.range(of: " /") {
+            path = String(tail[tail.index(after: range.lowerBound)...]).trimmingCharacters(in: .whitespaces)
+        } else {
+            return nil
+        }
+        guard path.hasPrefix("/") else { return nil }
+        return ParsedFsUsageLine(op: op, path: path, processName: processName)
+    }
+
+    public static func mapFsUsageOp(_ raw: String) -> String {
+        switch raw {
+        case "open", "open_nocancel", "open_dprotected_np", "openat", "openat_nocancel": return "open"
+        case "creat":                       return "create"
+        case "mkdir":                       return "mkdir"
+        case "rmdir":                       return "rmdir"
+        case "rename", "renameat", "renameatx_np": return "rename"
+        case "unlink", "unlinkat":          return "unlink"
+        case "symlink", "symlinkat":        return "symlink"
+        case "link", "linkat":              return "link"
+        case "chmod", "fchmod", "fchmodat": return "chmod"
+        case "chown", "fchown", "fchownat": return "chown"
+        case "truncate", "ftruncate":       return "truncate"
+        case "write", "writev", "pwrite":   return "write"
+        case "read", "readv", "pread":      return "read"
+        default:                            return "other"
+        }
+    }
+}
+
+/// O(N) newline-delimited line accumulator shared between the helper and tests.
+public final class HelperLineBuffer: @unchecked Sendable {
+    private var pending = Data()
+    private let lock = NSLock()
+
+    public init() {}
+
+    public func append(_ data: Data) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        pending.append(data)
+        var lines: [String] = []
+        var cursor = pending.startIndex
+        while let nl = pending[cursor...].firstIndex(of: 0x0A) {
+            lines.append(String(decoding: pending[cursor..<nl], as: UTF8.self))
+            cursor = pending.index(after: nl)
+        }
+        if cursor > pending.startIndex {
+            pending.removeSubrange(pending.startIndex..<cursor)
+        }
+        return lines
+    }
 }

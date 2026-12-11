@@ -163,14 +163,19 @@ public enum ProvenanceReader {
 }
 
 /// Private, stable input shared by archive extraction and the reported digest.
+/// Clones the source into a `0700` private directory (zero-copy on APFS while
+/// preserving extended attributes such as quarantine) and hashes the private
+/// copy with a chunked SHA-256 read.
 public final class ArtifactSnapshot: Sendable {
     public let url: URL
+    public let sha256: String
     private let directory: URL
 
     public init(copying source: URL) throws {
         let fm = FileManager.default
         directory = fm.temporaryDirectory.appendingPathComponent("privacycommand-artifact-" + UUID().uuidString)
         try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        FetchCleanupRegistry.shared.registerTempDirectory(directory)
         url = directory.appendingPathComponent(source.lastPathComponent)
         do {
             let resolved = source.resolvingSymlinksInPath()
@@ -180,11 +185,16 @@ public final class ArtifactSnapshot: Sendable {
             try fm.copyItem(at: resolved, to: url)
             let type = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             guard type.isRegularFile == true, type.isSymbolicLink != true else { throw CocoaError(.fileReadUnknown) }
+            self.sha256 = try ProvenanceReader.sha256(of: url)
         } catch {
+            FetchCleanupRegistry.shared.unregisterTempDirectory(directory)
             try? fm.removeItem(at: directory)
             throw error
         }
     }
 
-    deinit { try? FileManager.default.removeItem(at: directory) }
+    deinit {
+        FetchCleanupRegistry.shared.unregisterTempDirectory(directory)
+        try? FileManager.default.removeItem(at: directory)
+    }
 }

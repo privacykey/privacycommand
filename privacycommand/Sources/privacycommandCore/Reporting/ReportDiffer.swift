@@ -180,6 +180,7 @@ public struct ReportDiffer: Sendable {
         let sources = hostnameComparison(left.staticReport, right.staticReport)
         let hints = compareHostHints(left.staticReport, right.staticReport)
         var sections: [ReportDiff.DiffSection] = [
+            diffCodeSigning(left, right),
             diffPrivacyKeys(left, right),
             diffEntitlements(left, right),
             diffStringSet(associatedDomains(left.staticReport), associatedDomains(right.staticReport), title: "Associated domains"),
@@ -705,10 +706,58 @@ public struct ReportDiffer: Sendable {
         })
     }
 
+    private func diffCodeSigning(_ left: RunReport, _ right: RunReport) -> ReportDiff.DiffSection {
+        let l = left.staticReport.codeSigning
+        let r = right.staticReport.codeSigning
+        var added: [String] = []
+        var removed: [String] = []
+        if l.teamIdentifier != r.teamIdentifier {
+            if let old = l.teamIdentifier { removed.append("Team ID: \(old)") }
+            if let new = r.teamIdentifier { added.append("Team ID: \(new)") }
+        }
+        if l.signingIdentifier != r.signingIdentifier {
+            if let old = l.signingIdentifier { removed.append("Signing ID: \(old)") }
+            if let new = r.signingIdentifier { added.append("Signing ID: \(new)") }
+        }
+        if l.validates != r.validates {
+            if r.validates { added.append("Code signature validates") }
+            else { removed.append("Code signature validates") }
+        }
+        return ReportDiff.DiffSection(title: "Code signing", added: added, removed: removed)
+    }
+
     private func diffEntitlements(_ left: RunReport, _ right: RunReport) -> ReportDiff.DiffSection {
-        let leftEnt  = Set(left.staticReport.entitlements.raw.keys)
-        let rightEnt = Set(right.staticReport.entitlements.raw.keys)
-        return diffStringSet(leftEnt, rightEnt, title: "Entitlements")
+        let leftRaw  = left.staticReport.entitlements.raw
+        let rightRaw = right.staticReport.entitlements.raw
+        let leftEnt  = Set(leftRaw.keys)
+        let rightEnt = Set(rightRaw.keys)
+        let added    = rightEnt.subtracting(leftEnt).sorted()
+        let removed  = leftEnt.subtracting(rightEnt).sorted()
+        var modified: [ReportDiff.DiffSection.Change] = []
+        for key in leftEnt.intersection(rightEnt).sorted() {
+            guard let lv = leftRaw[key], let rv = rightRaw[key], lv != rv else { continue }
+            let prev = Self.entitlementPreview(lv)
+            let next = Self.entitlementPreview(rv)
+            let before = "\(key) = \(prev)"
+            let after  = "\(key) = \(next)"
+            modified.append(.init(before: before, after: after, display: "\(key): \(prev) → \(next)", tokens: []))
+        }
+        return ReportDiff.DiffSection(title: "Entitlements", added: added, removed: removed, modified: modified)
+    }
+
+    private static func entitlementPreview(_ value: PlistValue) -> String {
+        let text: String
+        switch value {
+        case .string(let s): text = "\"\(s)\""
+        case .bool(let b):   text = b ? "true" : "false"
+        case .int(let i):    text = "\(i)"
+        case .double(let d): text = "\(d)"
+        case .date(let dt):  text = ISO8601DateFormatter().string(from: dt)
+        case .data(let d):   text = "<\(d.count) bytes>"
+        case .array(let a):  text = "[" + a.prefix(6).map(entitlementPreview).joined(separator: ", ") + (a.count > 6 ? ", …" : "") + "]"
+        case .dict(let d):   text = "{" + d.keys.sorted().prefix(6).map { "\($0): \(entitlementPreview(d[$0]!))" }.joined(separator: ", ") + (d.count > 6 ? ", …" : "") + "}"
+        }
+        return text.count > 120 ? String(text.prefix(119)) + "…" : text
     }
 
     private func diffFrameworks(_ left: RunReport, _ right: RunReport) -> ReportDiff.DiffSection {

@@ -21,8 +21,12 @@ import privacycommandCore
 // (see `GuestMonitorSession`). File-system events need `fs_usage`
 // (root) and are out of scope, matching the host's Tier A.
 
+// Ignore SIGPIPE so a disconnected host never terminates the daemon mid-stream.
+signal(SIGPIPE, SIG_IGN)
+
 let port = parsePort(CommandLine.arguments) ?? 49374
-let agent = GuestAgent(listenPort: UInt16(port))
+let bindHost = parseBind(CommandLine.arguments)
+let agent = GuestAgent(listenPort: UInt16(port), bindAddress: bindHost)
 // Run the blocking accept/read loop off the main thread so the main
 // run loop stays free to service AppKit work — `NSWorkspace` launching
 // the target app and the live-probe pollers both expect one.
@@ -39,10 +43,19 @@ private func parsePort(_ args: [String]) -> Int? {
     return nil
 }
 
+private func parseBind(_ args: [String]) -> String? {
+    var iter = args.makeIterator()
+    while let a = iter.next() {
+        if a == "--bind", let next = iter.next(), !next.isEmpty { return next }
+    }
+    return nil
+}
+
 // MARK: - GuestAgent
 
 final class GuestAgent: @unchecked Sendable {
     let listenPort: UInt16
+    let bindAddress: String?
 
     /// The in-flight monitored run, if any. Set/cleared on the read thread;
     /// driven asynchronously.
@@ -71,8 +84,12 @@ final class GuestAgent: @unchecked Sendable {
     /// Bound only on the read thread.
     private var monitoring = false
 
-    init(listenPort: UInt16) {
+    /// Whether the current client has completed a compatible `.handshake`.
+    private var handshakeComplete = false
+
+    init(listenPort: UInt16, bindAddress: String? = nil) {
         self.listenPort = listenPort
+        self.bindAddress = bindAddress
     }
 
     func runForever() -> Never {
@@ -115,7 +132,30 @@ final class GuestAgent: @unchecked Sendable {
         addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
         addr.sin6_family = sa_family_t(AF_INET6)
         addr.sin6_port = UInt16(listenPort).bigEndian
-        addr.sin6_addr = in6addr_any
+        if let bindAddress {
+            var parsed = in6_addr()
+            if bindAddress.withCString({ inet_pton(AF_INET6, $0, &parsed) }) == 1 {
+                addr.sin6_addr = parsed
+            } else {
+                var v4 = in_addr()
+                guard bindAddress.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 else {
+                    close(fd)
+                    return -1
+                }
+                // Bind as IPv4-mapped IPv6 address (::ffff:a.b.c.d).
+                var mapped = in6_addr()
+                withUnsafeMutableBytes(of: &mapped) { raw in
+                    raw[10] = 0xff
+                    raw[11] = 0xff
+                    withUnsafeBytes(of: v4.s_addr) { src in
+                        for i in 0..<4 { raw[12 + i] = src[i] }
+                    }
+                }
+                addr.sin6_addr = mapped
+            }
+        } else {
+            addr.sin6_addr = in6addr_any
+        }
         let rc = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
@@ -142,16 +182,22 @@ final class GuestAgent: @unchecked Sendable {
 
     private func handleClient(_ fd: Int32) {
         var buffer = Data()
+        handshakeComplete = false
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout.size(ofValue: noSigPipe)))
+        defer {
+            close(fd)
+            clientLock.lock()
+            if clientSocket == fd { clientSocket = -1 }
+            clientLock.unlock()
+            handshakeComplete = false
+        }
         let chunkSize = 4096
         var chunk = [UInt8](repeating: 0, count: chunkSize)
 
         while true {
             let n = chunk.withUnsafeMutableBufferPointer { read(fd, $0.baseAddress, chunkSize) }
             if n <= 0 {
-                close(fd)
-                clientLock.lock()
-                if clientSocket == fd { clientSocket = -1 }
-                clientLock.unlock()
                 return
             }
             buffer.append(contentsOf: chunk.prefix(n))
@@ -161,11 +207,11 @@ final class GuestAgent: @unchecked Sendable {
                 do {
                     guard let result = try GuestWireCodec.decodeOne(
                         from: buffer, decoder: decoder) else { break }
-                    buffer.removeSubrange(0..<result.bytesConsumed)
+                    buffer.removeSubrange(buffer.startIndex..<(buffer.startIndex + result.bytesConsumed))
+                    if buffer.isEmpty { buffer = Data() }
                     handleEnvelope(result.envelope)
                 } catch {
                     log(.error, "decode failure: \(error.localizedDescription)")
-                    close(fd)
                     return
                 }
             }
@@ -185,12 +231,17 @@ final class GuestAgent: @unchecked Sendable {
                 send(.agentError(message: "Protocol version mismatch — host=\(hostVersion) guest=\(GuestProtocolVersion.current)"))
                 return
             }
+            handshakeComplete = true
             send(.agentReady(
                 guestVersion: GuestProtocolVersion.current,
-                agentBuild: "privacycommand-guest 0.1.0",
+                agentBuild: "privacycommand-guest 0.3.0",
                 hostName: ProcessInfo.processInfo.hostName,
                 macOSVersion: ProcessInfo.processInfo.operatingSystemVersionString))
         case .launchAndMonitor(let path):
+            guard handshakeComplete else {
+                send(.agentError(message: "Handshake required before issuing commands"))
+                return
+            }
             send(.acknowledge(commandID: env.id))
             // Replace any previous run, then launch + monitor the target
             // using the same Core monitors the host uses (see
@@ -220,9 +271,17 @@ final class GuestAgent: @unchecked Sendable {
         case .stopLiveProbes:
             send(.acknowledge(commandID: env.id))
         case .decompileBundle(let path, let scopeKind, let cap):
+            guard handshakeComplete else {
+                send(.agentError(message: "Handshake required before issuing commands"))
+                return
+            }
             send(.acknowledge(commandID: env.id))
             Task { await self.runDecompile(path: path, scopeKind: scopeKind, cap: cap) }
         case .shutdown:
+            guard handshakeComplete else {
+                send(.agentError(message: "Handshake required before issuing commands"))
+                return
+            }
             send(.acknowledge(commandID: env.id))
             log(.info, "shutdown requested; exiting")
             exit(0)
@@ -275,7 +334,18 @@ final class GuestAgent: @unchecked Sendable {
                 let fd = self.clientSocket
                 self.clientLock.unlock()
                 guard fd >= 0 else { return }
-                _ = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+                data.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    var written = 0
+                    while written < raw.count {
+                        let rc = write(fd, base.advanced(by: written), raw.count - written)
+                        if rc <= 0 {
+                            if rc < 0 && errno == EINTR { continue }
+                            break
+                        }
+                        written += rc
+                    }
+                }
             }
         } catch {
             log(.error, "encode failure: \(error)")

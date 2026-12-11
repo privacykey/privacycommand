@@ -256,8 +256,8 @@ public enum UpdateMechanismDetector {
             }
         }
 
-        // URLs that look like update endpoints.
-        let urls = scan?.urls ?? BinaryStringScanner.scan(executable: bundle.executableURL).urls
+        // URLs that look like update endpoints (sorted for deterministic selection).
+        let urls = (scan?.urls ?? BinaryStringScanner.scan(executable: bundle.executableURL).urls).sorted()
         let updateURLPatterns = [
             "appcast", "update", "/latest", "/version", "/releases",
             "version.json", "version.xml", "update.json", "update.xml"

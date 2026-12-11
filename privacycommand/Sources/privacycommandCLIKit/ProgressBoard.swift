@@ -104,18 +104,42 @@ public enum ProgressBoard {
     public static func visibleRows(_ rows: [Row], maxRows: Int) -> (shown: [Row], hidden: [Row]) {
         guard rows.count > maxRows else { return (rows, []) }
         let budget = max(0, maxRows - 1)
-        var keep = Array(rows.indices)
-        while keep.count > budget {
-            if let i = keep.firstIndex(where: { rows[$0].state.isDone }) {
-                keep.remove(at: i)
-            } else if let i = keep.lastIndex(where: { rows[$0].state == .queued }) {
-                keep.remove(at: i)
-            } else {
-                keep.removeLast()
+        var toDrop = rows.count - budget
+        var dropped = [Bool](repeating: false, count: rows.count)
+
+        // 1. Drop finished rows first (front to back).
+        if toDrop > 0 {
+            for i in rows.indices where rows[i].state.isDone {
+                dropped[i] = true
+                toDrop -= 1
+                if toDrop == 0 { break }
             }
         }
-        let kept = Set(keep)
-        return (keep.map { rows[$0] }, rows.indices.filter { !kept.contains($0) }.map { rows[$0] })
+        // 2. Drop queued rows from the end.
+        if toDrop > 0 {
+            for i in rows.indices.reversed() where !dropped[i] && rows[i].state == .queued {
+                dropped[i] = true
+                toDrop -= 1
+                if toDrop == 0 { break }
+            }
+        }
+        // 3. Drop any remaining rows from the end.
+        if toDrop > 0 {
+            for i in rows.indices.reversed() where !dropped[i] {
+                dropped[i] = true
+                toDrop -= 1
+                if toDrop == 0 { break }
+            }
+        }
+
+        var shown: [Row] = []
+        var hidden: [Row] = []
+        shown.reserveCapacity(budget)
+        hidden.reserveCapacity(rows.count - budget)
+        for i in rows.indices {
+            if dropped[i] { hidden.append(rows[i]) } else { shown.append(rows[i]) }
+        }
+        return (shown, hidden)
     }
 
     // MARK: - Layout

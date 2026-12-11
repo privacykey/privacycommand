@@ -21,55 +21,72 @@ import Foundation
 ///   * Are any inner Mach-Os unsigned?
 public enum BundleSigningAuditor {
 
-    public static func audit(bundle: AppBundle) -> BundleSigningAudit {
-        audit(bundle: bundle, executables: enumerateExecutables(in: bundle.url))
+    public static func audit(bundle: AppBundle, mainSigning: CodeSigningInfo? = nil) -> BundleSigningAudit {
+        audit(bundle: bundle, executables: enumerateExecutables(in: bundle.url), mainSigning: mainSigning)
     }
 
-    static func audit(bundle: AppBundle, executables: [URL]) -> BundleSigningAudit {
-        var entries: [BundleSigningAudit.Entry] = []
-        for url in executables {
-            let info = CodesignWrapper.info(for: AppBundle.surrogate(executableURL: url))
-            // Path-based comparison — URL equality is byte-for-byte and
-            // can fail when the enumerator output differs from the
-            // bundle's stored URL by trailing slash, symlink resolution,
-            // or normalisation. We standardise both before comparing.
-            let isMain = url.standardizedFileURL.path
-                == bundle.executableURL.standardizedFileURL.path
-            let role: BundleSigningAudit.Entry.Role = isMain ? .mainApp : roleFor(url: url, bundleRoot: bundle.url)
+    static func audit(bundle: AppBundle, executables: [URL], mainSigning: CodeSigningInfo? = nil) -> BundleSigningAudit {
+        let mainPath = bundle.executableURL.standardizedFileURL.path
+        let count = executables.count
+        guard count > 0 else { return summarize(entries: []) }
 
-            entries.append(BundleSigningAudit.Entry(
-                url: url, role: role,
-                teamID: info.teamIdentifier,
-                signingIdentifier: info.signingIdentifier,
-                hardenedRuntime: info.hardenedRuntime,
-                isAdhocSigned: info.isAdhocSigned,
-                isPlatformBinary: info.isPlatformBinary,
-                validates: info.validates,
-                validationError: info.validationError
-            ))
+        // Evaluate inner Mach-O signatures concurrently (bounded) while
+        // preserving input ordering. Reuse `mainSigning` for the main
+        // executable to avoid validating the whole bundle twice.
+        var slots = [BundleSigningAudit.Entry?](repeating: nil, count: count)
+        let lock = NSLock()
+        var next = 0
+        let workerCount = min(count, max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))
+        DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+            while true {
+                let idx = lock.withLock { () -> Int? in
+                    guard next < count else { return nil }
+                    defer { next += 1 }
+                    return next
+                }
+                guard let idx else { return }
+                autoreleasepool {
+                    let url = executables[idx]
+                    let isMain = url.standardizedFileURL.path == mainPath
+                    let info = (isMain ? mainSigning : nil)
+                        ?? CodesignWrapper.info(for: AppBundle.surrogate(executableURL: url))
+                    let role: BundleSigningAudit.Entry.Role = isMain ? .mainApp : roleFor(url: url, bundleRoot: bundle.url)
+                    let entry = BundleSigningAudit.Entry(
+                        url: url, role: role,
+                        teamID: info.teamIdentifier,
+                        signingIdentifier: info.signingIdentifier,
+                        hardenedRuntime: info.hardenedRuntime,
+                        isAdhocSigned: info.isAdhocSigned,
+                        isPlatformBinary: info.isPlatformBinary,
+                        validates: info.validates,
+                        validationError: info.validationError
+                    )
+                    lock.withLock { slots[idx] = entry }
+                }
+            }
         }
-
-        return summarize(entries: entries)
+        return summarize(entries: slots.compactMap { $0 })
     }
 
     // MARK: - Walkers
 
     /// Every Mach-O file under `root`, by magic-number sniff. Shared with the
     /// secrets scanner so it can scan embedded frameworks/helpers, not just the
-    /// main executable.
+    /// main executable. Does not skip hidden files so payloads placed inside
+    /// dot-directories are still audited.
     static func enumerateExecutables(in root: URL, onReadError: (() -> Void)? = nil) -> [URL] {
         let fm = FileManager.default
         guard let walker = fm.enumerator(at: root,
-                                         includingPropertiesForKeys: [.isRegularFileKey, .isExecutableKey],
-                                         options: [.skipsHiddenFiles], errorHandler: { _, _ in onReadError?(); return true }) else {
+                                         includingPropertiesForKeys: [.isRegularFileKey, .isExecutableKey, .fileSizeKey],
+                                         options: [], errorHandler: { _, _ in onReadError?(); return true }) else {
             onReadError?()
             return []
         }
         var out: [URL] = []
         for case let url as URL in walker {
-            // Cheap pre-filter: only test files (not directories).
-            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey]) else { onReadError?(); continue }
-            guard values.isRegularFile == true else { continue }
+            // Cheap pre-filter: only test regular files with at least 4 bytes.
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else { onReadError?(); continue }
+            guard values.isRegularFile == true, (values.fileSize ?? 0) >= 4 else { continue }
             // Read the magic to confirm Mach-O. Avoids wasting `codesign`
             // invocations on resources, plists, and shell scripts.
             if isMachO(url: url, onReadError: onReadError) { out.append(url) }
@@ -78,18 +95,31 @@ public enum BundleSigningAuditor {
     }
 
     private static func isMachO(url: URL, onReadError: (() -> Void)? = nil) -> Bool {
-        guard let fh = try? FileHandle(forReadingFrom: url) else { onReadError?(); return false }
-        defer { try? fh.close() }
-        let head: Data
-        do { head = try fh.read(upToCount: 4) ?? Data() }
-        catch { onReadError?(); return false }
-        guard head.count == 4 else { return false }
-        let magic = head.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
-        // Mach-O thin (32/64) or fat (universal) magics.
-        return magic == 0xFEEDFACE || magic == 0xCEFAEDFE
-            || magic == 0xFEEDFACF || magic == 0xCFFAEDFE
-            || magic == 0xCAFEBABE || magic == 0xBEBAFECA
-            || magic == 0xCAFEBABF || magic == 0xBFBAFECA
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { onReadError?(); return false }
+        defer { close(fd) }
+        var buf = [UInt8](repeating: 0, count: 8)
+        let n = read(fd, &buf, 8)
+        if n < 0 { onReadError?(); return false }
+        guard n >= 4 else { return false }
+        let magic = buf.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
+        // Thin Mach-O (32/64, either endianness).
+        if magic == 0xFEEDFACE || magic == 0xCEFAEDFE
+            || magic == 0xFEEDFACF || magic == 0xCFFAEDFE {
+            return true
+        }
+        // Fat (universal) Mach-O. 0xCAFEBABE is shared with Java `.class` files,
+        // whose bytes 4..7 hold classfile minor/major version (major >= 45).
+        // Real fat Mach-Os carry `nfat_arch` in 1...44.
+        if magic == 0xCAFEBABE || magic == 0xBEBAFECA
+            || magic == 0xCAFEBABF || magic == 0xBFBAFECA {
+            guard n >= 8 else { return false }
+            let rawCount = buf.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) }
+            let swapped = magic == 0xBEBAFECA || magic == 0xBFBAFECA
+            let nfat = swapped ? rawCount.byteSwapped : rawCount
+            return (1...44).contains(nfat)
+        }
+        return false
     }
 
     private static func roleFor(url: URL, bundleRoot: URL) -> BundleSigningAudit.Entry.Role {
@@ -108,6 +138,7 @@ public enum BundleSigningAuditor {
         let teamIDs = Set(entries.compactMap(\.teamID))
         let mainTeamID = entries.first(where: { $0.role == .mainApp })?.teamID
         let unsigned = entries.filter { $0.teamID == nil && !$0.isPlatformBinary && !$0.isAdhocSigned }
+        let invalidInner = entries.filter { $0.role != .mainApp && !$0.validates && ($0.teamID != nil || $0.isAdhocSigned || $0.isPlatformBinary) }
         // Ad-hoc signing of embedded frameworks/dylibs/tools is routine and benign
         // (Gatekeeper/notarization carry the trust). Only note ad-hoc *separate-
         // process* components (XPC services, login items, helpers).
@@ -144,6 +175,12 @@ public enum BundleSigningAuditor {
                 severity: .error,
                 summary: "Mismatched Team IDs across bundle components.",
                 detail: "Inner Mach-Os signed by Team IDs different from the main app are a strong indicator of repackaging or supply-chain compromise: \(mismatchedTeamIDs.map { ($0.teamID ?? "—") + " (" + $0.url.lastPathComponent + ")" }.joined(separator: ", "))"))
+        }
+        if !invalidInner.isEmpty {
+            verdicts.append(.init(
+                severity: .error,
+                summary: "\(invalidInner.count) inner Mach-O\(invalidInner.count == 1 ? "" : "s") failed signature validation.",
+                detail: "Components whose code signature no longer validates may have been modified after signing. Examples: " + invalidInner.prefix(5).map(\.url.lastPathComponent).joined(separator: ", ")))
         }
         if !unsigned.isEmpty {
             verdicts.append(.init(

@@ -5,6 +5,7 @@ import Foundation
 public enum DownloadLookahead {
     public static func run<Job: Sendable, Prepared: Sendable>(
         _ jobs: [Job],
+        firstPending: Task<Prepared, Never>? = nil,
         prepare: @escaping @Sendable (Job) -> Prepared,
         consume: (Job, Prepared) async -> Void
     ) async {
@@ -13,7 +14,7 @@ public enum DownloadLookahead {
             Task.detached { prepare(job) }
         }
 
-        var pending = start(first)
+        var pending = firstPending ?? start(first)
         for (index, job) in jobs.enumerated() {
             let prepared = await pending.value
             if index + 1 < jobs.count { pending = start(jobs[index + 1]) }
