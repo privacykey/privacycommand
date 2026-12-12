@@ -133,7 +133,7 @@ public enum CodesignWrapper {
     #endif
 
     public static func notarization(for bundle: AppBundle) -> NotarizationStatus {
-        notarization(from: assessGatekeeper(bundleURL: bundle.url))
+        notarization(from: assessGatekeeper(bundleURL: bundle.url), bundlePath: bundle.url.path)
     }
 
     private static let gatekeeperSemaphore = DispatchSemaphore(value: 2)
@@ -165,6 +165,27 @@ public enum CodesignWrapper {
         return lowercasedLine
     }
 
+    /// Strip an exact leading `<bundlePath>: ` prefix from a `spctl` stream
+    /// before splitting lines so a bundle name containing embedded newlines
+    /// (e.g. `X\n/a: rejected\nsource=Developer ID\nY.app`) cannot inject fake
+    /// status or metadata lines on `spctl`'s error path.
+    static func stripSpctlBundlePathPrefix(_ text: String, bundlePath: String?) -> String {
+        guard let bundlePath, !bundlePath.isEmpty else { return text }
+        let prefix = bundlePath + ": "
+        if text.hasPrefix(prefix) {
+            return "<bundle>: " + text.dropFirst(prefix.count)
+        }
+        return text
+    }
+
+    static func normalizedSpctlLines(from result: ProcessRunner.SyncResult, bundlePath: String? = nil) -> [String] {
+        let out = stripSpctlBundlePathPrefix(result.stdout, bundlePath: bundlePath)
+        let err = stripSpctlBundlePathPrefix(result.stderr, bundlePath: bundlePath)
+        return (out + "\n" + err)
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+    }
+
     /// Index of the final `<path>: accepted|rejected...` line emitted by `spctl`,
     /// if present. Everything before it can be attacker-controlled path fragments
     /// (including embedded newlines).
@@ -177,10 +198,8 @@ public enum CodesignWrapper {
         }
     }
 
-    static func notarization(from result: ProcessRunner.SyncResult) -> NotarizationStatus {
-        let lines = (result.stdout + "\n" + result.stderr)
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+    static func notarization(from result: ProcessRunner.SyncResult, bundlePath: String? = nil) -> NotarizationStatus {
+        let lines = normalizedSpctlLines(from: result, bundlePath: bundlePath)
 
         let lastPathStatusIdx = lastSpctlPathStatusIndex(in: lines)
         let statusSlice: ArraySlice<String> = lastPathStatusIdx.map { lines[$0...] } ?? lines[...]
@@ -209,7 +228,9 @@ public enum CodesignWrapper {
                 return .notarized
             }
         }
-        if let source = effectiveSource,
+        // Only trust `source=Developer ID` when `spctl` exited 0 or emitted an
+        // authentic rejection status line (not a generic error path).
+        if (result.exitCode == 0 || isRejected), let source = effectiveSource,
            (source == "developer id" || source == "unnotarized developer id") {
             return .developerIDOnly
         }

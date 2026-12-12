@@ -164,6 +164,13 @@ public enum DMGMounter {
                 reads.leave()
             }
 
+            final class PIDState: @unchecked Sendable {
+                let lock = NSLock()
+                var terminated = false
+                var registeredPID: pid_t?
+            }
+            let pidState = PIDState()
+
             // 60-second wall-clock cap. Mounting a sparse DMG can be
             // slow on first attach but rarely takes more than a few
             // seconds. We don't want to wedge the auditor if hdiutil
@@ -174,6 +181,13 @@ public enum DMGMounter {
             }
             task.terminationHandler = { proc in
                 timeoutTask.cancel()
+                pidState.lock.withLock {
+                    pidState.terminated = true
+                    if let pid = pidState.registeredPID {
+                        FetchCleanupRegistry.shared.unregisterProcess(pid)
+                        pidState.registeredPID = nil
+                    }
+                }
                 _ = reads.wait(timeout: .now() + 2)
                 let (out, err) = store.lock.withLock { (store.outData, store.errData) }
                 if proc.terminationStatus == 0 {
@@ -186,6 +200,13 @@ public enum DMGMounter {
             }
             do {
                 try task.run()
+                pidState.lock.withLock {
+                    if !pidState.terminated {
+                        let pid = task.processIdentifier
+                        pidState.registeredPID = pid
+                        FetchCleanupRegistry.shared.registerProcess(pid)
+                    }
+                }
             } catch {
                 timeoutTask.cancel()
                 try? outPipe.fileHandleForWriting.close()

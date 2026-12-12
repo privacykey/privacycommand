@@ -34,7 +34,7 @@ public enum NotarizationDeepDive {
         stapler: NotarizationDeepDiveReport.ToolOutput? = nil
     ) -> (report: NotarizationDeepDiveReport, finalAssessment: ProcessRunner.SyncResult) {
         let staplerResult = stapler ?? staplerValidate(bundleURL: bundle.url)
-        let (spctl, finalAssessment) = deepAssessmentWithResult(reusing: assessment) {
+        let (spctl, finalAssessment) = deepAssessmentWithResult(reusing: assessment, bundlePath: bundle.url.path) {
             CodesignWrapper.assessGatekeeper(bundleURL: bundle.url)
         }
         let sha = executableSHA256(at: bundle.executableURL, scannedDigest: scannedDigest)
@@ -77,25 +77,25 @@ public enum NotarizationDeepDive {
     /// A timeout or an inconclusive first assessment leaves the deep check its own attempt.
     static func deepAssessmentWithResult(
         reusing assessment: ProcessRunner.SyncResult?,
+        bundlePath: String? = nil,
         assess: () -> ProcessRunner.SyncResult
     ) -> (output: NotarizationDeepDiveReport.ToolOutput, result: ProcessRunner.SyncResult) {
         if let assessment {
-            let output = spctlOutput(from: assessment)
+            let output = spctlOutput(from: assessment, bundlePath: bundlePath)
             if output.verdict != .unknown { return (output, assessment) }
         }
         let retried = assess()
-        return (spctlOutput(from: retried), retried)
+        return (spctlOutput(from: retried, bundlePath: bundlePath), retried)
     }
 
     static func deepAssessment(reusing assessment: ProcessRunner.SyncResult?,
+                               bundlePath: String? = nil,
                                assess: () -> ProcessRunner.SyncResult) -> NotarizationDeepDiveReport.ToolOutput {
-        deepAssessmentWithResult(reusing: assessment, assess: assess).output
+        deepAssessmentWithResult(reusing: assessment, bundlePath: bundlePath, assess: assess).output
     }
 
-    static func spctlOutput(from result: ProcessRunner.SyncResult) -> NotarizationDeepDiveReport.ToolOutput {
-        let lines = (result.stdout + "\n" + result.stderr)
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+    static func spctlOutput(from result: ProcessRunner.SyncResult, bundlePath: String? = nil) -> NotarizationDeepDiveReport.ToolOutput {
+        let lines = CodesignWrapper.normalizedSpctlLines(from: result, bundlePath: bundlePath)
         // Ignore `origin=`, `source=`, `override=` metadata lines (a developer cert
         // name such as `origin=Developer ID Application: Unsigned Rejected LLC` must
         // never trigger `.failed`) and inspect only status lines from the final

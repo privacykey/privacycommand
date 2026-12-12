@@ -17,9 +17,11 @@ public enum IncomingCaskComparison {
         public let installedHostnameEvidence: HostnameEvidence?
         public let incomingHostnameEvidence: HostnameEvidence?
         /// Mandatory security holds independent of numeric risk score
-        /// (invalid code signature, unsigned build, Gatekeeper rejection or
-        /// assessment failure/timeout, Team ID change, or inner signature
-        /// validation failure). Hard-coded credentials contribute to the
+        /// (invalid code signature, unsigned build, Gatekeeper rejection —
+        /// including unnotarized Developer ID builds rejected by `spctl` — or
+        /// Gatekeeper assessment failure/timeout, Team ID change, and
+        /// bundle-signing errors including invalid inner signatures or
+        /// mismatched inner Team IDs). Hard-coded credentials contribute to the
         /// numeric risk score rather than triggering an unconditional hold.
         public let hardHoldReasons: [String]
 
@@ -60,10 +62,12 @@ public enum IncomingCaskComparison {
         if !cs.validates {
             reasons.append("incoming code signature does not validate")
         }
+        var gatekeeperRejected = false
         switch incoming.notarization {
         case .unsigned:
             reasons.append("incoming build is unsigned")
         case .rejected:
+            gatekeeperRejected = true
             reasons.append("incoming build was rejected by Gatekeeper")
         case .unknown(let detail) where !cs.isPlatformBinary && detail.contains("spctl exit="):
             let exitTag = detail
@@ -73,6 +77,9 @@ public enum IncomingCaskComparison {
             reasons.append("Gatekeeper assessment timed out or failed (\(exitTag))")
         default:
             break
+        }
+        if !gatekeeperRejected, incoming.notarizationDeepDive.spctlOutput.verdict == .failed {
+            reasons.append("incoming build was rejected by Gatekeeper")
         }
         if let oldTeam = installed.codeSigning.teamIdentifier, !oldTeam.isEmpty,
            cs.teamIdentifier != oldTeam {

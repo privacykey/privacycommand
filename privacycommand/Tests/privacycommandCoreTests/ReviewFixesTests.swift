@@ -820,4 +820,313 @@ final class ReviewFixesTests: XCTestCase {
         }
         XCTAssertLessThan(Date().timeIntervalSince(t0), 2.0)
     }
+
+    // MARK: - P1/P2 Review Round 3 Regression Tests
+
+    func testFsUsageParserHandlesProcessNamesWithSpaces() {
+        let chrome = "23:14:27.123456  open  F=8 (R___)  /Users/a/Library/My File.txt    0.000012   Google Chrome He.123456"
+        let p1 = HelperSecurityLogic.parseFsUsageLine(chrome)
+        XCTAssertEqual(p1?.op, "open")
+        XCTAssertEqual(p1?.path, "/Users/a/Library/My File.txt")
+        XCTAssertEqual(p1?.processName, "Google Chrome He")
+
+        let teams = "23:14:28.000001  open  /Users/a/x.txt    0.000012 W Microsoft Teams.42"
+        let p2 = HelperSecurityLogic.parseFsUsageLine(teams)
+        XCTAssertEqual(p2?.op, "open")
+        XCTAssertEqual(p2?.path, "/Users/a/x.txt")
+        XCTAssertEqual(p2?.processName, "Microsoft Teams")
+    }
+
+    func testHomebrewCaskInventoryRunThrowsTimedOutAndDiscoveryFailureFailsGateClosed() {
+        let t0 = Date()
+        XCTAssertThrowsError(try HomebrewCaskInventory.run(
+            URL(fileURLWithPath: "/bin/sleep"), ["5"], timeout: 0.25
+        )) { error in
+            guard case HomebrewCaskInventory.RunError.timedOut = error else {
+                return XCTFail("Expected .timedOut, got \(error)")
+            }
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 2.5)
+
+        // resolveInstalledApp flags missing metadata / missing apps as discoveryFailed,
+        // while intentional non-app casks (.other) stay discoveryFailed == false.
+        if case .failure(let missingMeta) = HomebrewCaskInventory.resolveInstalledApp(nil, token: "ghost") {
+            XCTAssertTrue(missingMeta.discoveryFailed)
+        } else {
+            XCTFail("Expected .none install to fail resolution")
+        }
+        let missingApp = URL(fileURLWithPath: "/Applications/NonExistent-\(UUID().uuidString).app")
+        if case .failure(let movedApp) = HomebrewCaskInventory.resolveInstalledApp(.app(missingApp), token: "moved") {
+            XCTAssertTrue(movedApp.discoveryFailed)
+        } else {
+            XCTFail("Expected missing .app to fail resolution")
+        }
+        if case .failure(let fontCask) = HomebrewCaskInventory.resolveInstalledApp(.other(kinds: ["font"]), token: "font-fira") {
+            XCTAssertFalse(fontCask.discoveryFailed)
+        } else {
+            XCTFail("Expected .other install to skip")
+        }
+
+        let failedSkip = HomebrewCaskInventory.SkippedCask(
+            token: "broken-cask", installedVersion: "1.0", availableVersion: "2.0",
+            reason: "brew info returned nothing for it", discoveryFailed: true
+        )
+        let benignSkip = HomebrewCaskInventory.SkippedCask(
+            token: "font-fira", installedVersion: "1.0", availableVersion: "2.0",
+            reason: "installs fonts, not an app", discoveryFailed: false
+        )
+        XCTAssertEqual(UpgradeGate.exitStatus(hasHeldCask: false, skipped: [failedSkip], gated: true, brewFailed: false), 3)
+        XCTAssertEqual(UpgradeGate.exitStatus(hasHeldCask: false, skipped: [failedSkip], gated: false, brewFailed: false), 0)
+        XCTAssertEqual(UpgradeGate.exitStatus(hasHeldCask: false, skipped: [benignSkip], gated: true, brewFailed: false), 0)
+    }
+
+    func testGatekeeperRejectedUnnotarizedDeveloperIDIsHardHeld() {
+        let bundle = AppBundle(
+            url: URL(fileURLWithPath: "/Applications/Unnotarized.app"),
+            bundleID: "com.example.unnotarized", bundleName: "Unnotarized", bundleVersion: "1.0",
+            executableURL: URL(fileURLWithPath: "/Applications/Unnotarized.app/Contents/MacOS/Unnotarized"),
+            architectures: ["arm64"], minimumSystemVersion: "14.0"
+        )
+        let goodSign = CodeSigningInfo(
+            teamIdentifier: "TEAM111111", signingIdentifier: "com.example.unnotarized",
+            designatedRequirement: nil, hardenedRuntime: true, isAdhocSigned: false,
+            isPlatformBinary: false, validates: true, validationError: nil
+        )
+        let emptyEnt = Entitlements(
+            raw: [:], isSandboxed: false, appGroups: [], appleEvents: nil,
+            networkClient: false, networkServer: false, allowsJIT: false,
+            allowsDyldEnvironmentVariables: false, disablesLibraryValidation: false,
+            endpointSecurityClient: false, networkExtension: []
+        )
+        let installed = StaticReport(
+            bundle: bundle, declaredPrivacyKeys: [], entitlements: emptyEnt,
+            codeSigning: goodSign, notarization: .notarized, urlSchemes: [], documentTypes: [],
+            loginItems: [], xpcServices: [], helpers: [], frameworks: [],
+            inferredCapabilities: [], hardcodedURLs: [], hardcodedDomains: [], hardcodedPaths: [],
+            warnings: []
+        )
+        let failedDeepDive = NotarizationDeepDiveReport(
+            staplerOutput: .init(rawText: "no ticket", verdict: .noTicket),
+            spctlOutput: .init(rawText: "/Applications/Unnotarized.app: rejected\nsource=Unnotarized Developer ID", verdict: .failed),
+            executableSHA256: nil,
+            executableURL: bundle.executableURL
+        )
+        let incoming = StaticReport(
+            bundle: bundle, declaredPrivacyKeys: [], entitlements: emptyEnt,
+            codeSigning: goodSign, notarization: .developerIDOnly, urlSchemes: [], documentTypes: [],
+            loginItems: [], xpcServices: [], helpers: [], frameworks: [],
+            inferredCapabilities: [], hardcodedURLs: [], hardcodedDomains: [], hardcodedPaths: [],
+            warnings: [], notarizationDeepDive: failedDeepDive
+        )
+        let diff = IncomingCaskComparison.compare(installed: installed, incoming: incoming)
+        XCTAssertTrue(diff.hardHoldReasons.contains { $0.contains("rejected by Gatekeeper") },
+                      "Expected hard hold for Gatekeeper-rejected unnotarized Developer ID build; got \(diff.hardHoldReasons)")
+        let decision = UpgradeGate.decide(
+            .incoming(diff.incomingSummary),
+            threshold: UpgradeGate.Threshold.parse("critical")!,
+            hardHoldReasons: diff.hardHoldReasons
+        )
+        XCTAssertFalse(decision.cleared)
+
+        // When both notarization == .rejected and spctlOutput.verdict == .failed fire,
+        // the Gatekeeper rejection reason must appear only once.
+        let bothRejected = StaticReport(
+            bundle: bundle, declaredPrivacyKeys: [], entitlements: emptyEnt,
+            codeSigning: goodSign, notarization: .rejected("rejected"), urlSchemes: [], documentTypes: [],
+            loginItems: [], xpcServices: [], helpers: [], frameworks: [],
+            inferredCapabilities: [], hardcodedURLs: [], hardcodedDomains: [], hardcodedPaths: [],
+            warnings: [], notarizationDeepDive: failedDeepDive
+        )
+        let dupDiff = IncomingCaskComparison.compare(installed: installed, incoming: bothRejected)
+        let gkCount = dupDiff.hardHoldReasons.filter { $0.contains("rejected by Gatekeeper") }.count
+        XCTAssertEqual(gkCount, 1, "Gatekeeper rejection reason must not duplicate: \(dupDiff.hardHoldReasons)")
+    }
+
+    func testSpctlErrorPathCannotSpoofDeveloperIDOnlyViaBundlePath() {
+        let bundlePath = "X\n/a: rejected\nsource=Developer ID\nY.app"
+        let spoofedError = ProcessRunner.SyncResult(
+            exitCode: 1,
+            stdout: "",
+            stderr: "\(bundlePath): code has no resources but signature indicates they must be present"
+        )
+        let status = CodesignWrapper.notarization(from: spoofedError, bundlePath: bundlePath)
+        if case .unknown(let detail) = status {
+            XCTAssertTrue(detail.contains("spctl exit=1"), detail)
+        } else {
+            XCTFail("Error-path spoofed bundle path must return .unknown, got \(status)")
+        }
+        XCTAssertEqual(NotarizationDeepDive.spctlOutput(from: spoofedError, bundlePath: bundlePath).verdict, .unknown)
+    }
+
+    func testMachOInspectorGuardsShortRPathAndUsesDysymtabForImports() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pc-macho-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func le32(_ v: UInt32) -> Data {
+            var x = v.littleEndian
+            return withUnsafeBytes(of: &x) { Data($0) }
+        }
+
+        // 1. Malformed 8-byte LC_RPATH + 8-byte LC_LOAD_DYLIB right at EOF (must not crash or over-read).
+        let malformed = dir.appendingPathComponent("short-rpath")
+        var bad = Data()
+        bad.append(le32(0xFEEDFACF))     // MH_MAGIC_64
+        bad.append(le32(0x0100_000C))    // arm64
+        bad.append(le32(0))              // subtype
+        bad.append(le32(2))              // MH_EXECUTE
+        bad.append(le32(2))              // ncmds = 2
+        bad.append(le32(16))             // sizeofcmds = 16
+        bad.append(le32(0))              // flags
+        bad.append(le32(0))              // reserved
+        bad.append(le32(0x8000_001C))    // LC_RPATH
+        bad.append(le32(8))              // cmdsize = 8 (too short for path_offset at +8)
+        bad.append(le32(0xC))            // LC_LOAD_DYLIB
+        bad.append(le32(8))              // cmdsize = 8 (too short for dylib_command)
+        try bad.write(to: malformed)
+
+        let cmds = MachOInspector.loadCommands(of: malformed)
+        XCTAssertEqual(cmds.sliceCount, 1)
+        XCTAssertTrue(cmds.rpaths.isEmpty)
+        XCTAssertTrue(cmds.dylibs.isEmpty)
+
+        // 2. Real system binary /bin/ls imports still resolve via LC_DYSYMTAB.
+        let lsImports = MachOInspector.importedSymbols(of: URL(fileURLWithPath: "/bin/ls"), limit: 200)
+        XCTAssertFalse(lsImports.isEmpty, "Expected real imports from /bin/ls via LC_DYSYMTAB")
+
+        // 3. Synthetic thin 64-bit Mach-O with LC_SYMTAB (2 symbols) + LC_DYSYMTAB (iundefsym=1, nundefsym=1).
+        let synth = dir.appendingPathComponent("dysymtab-synth")
+        let symOff: UInt32 = 32 + 24 + 80 // header(32) + LC_SYMTAB(24) + LC_DYSYMTAB(80) = 136
+        let strOff: UInt32 = symOff + 2 * 16 // two 16-byte nlist_64 entries
+        let strTab = Data("\0_local_fn\0_imported_via_dysymtab\0".utf8)
+        var bin = Data()
+        bin.append(le32(0xFEEDFACF))     // MH_MAGIC_64
+        bin.append(le32(0x0100_000C))    // arm64
+        bin.append(le32(0))
+        bin.append(le32(2))
+        bin.append(le32(2))              // ncmds = 2
+        bin.append(le32(24 + 80))        // sizeofcmds
+        bin.append(le32(0))
+        bin.append(le32(0))
+        // LC_SYMTAB (24 bytes)
+        bin.append(le32(0x2))
+        bin.append(le32(24))
+        bin.append(le32(symOff))
+        bin.append(le32(2))              // nsyms = 2
+        bin.append(le32(strOff))
+        bin.append(le32(UInt32(strTab.count)))
+        // LC_DYSYMTAB (80 bytes): iundefsym @ +24 = 1, nundefsym @ +28 = 1
+        bin.append(le32(0xB))
+        bin.append(le32(80))
+        bin.append(le32(0)); bin.append(le32(1)) // ilocalsym=0, nlocalsym=1
+        bin.append(le32(1)); bin.append(le32(0)) // iextdefsym=1, nextdefsym=0
+        bin.append(le32(1)); bin.append(le32(1)) // iundefsym=1, nundefsym=1
+        bin.append(Data(count: 80 - 32))
+        // nlist_64[0]: defined local (n_type = 0x0e N_SECT)
+        bin.append(le32(1))
+        bin.append(Data([0x0e, 1, 0, 0]))
+        bin.append(Data(count: 8))
+        // nlist_64[1]: undefined external (n_type = 0x01 N_UNDF|N_EXT) -> "_imported_via_dysymtab" at strx=11
+        bin.append(le32(11))
+        bin.append(Data([0x01, 0, 0, 0]))
+        bin.append(Data(count: 8))
+        bin.append(strTab)
+        try bin.write(to: synth)
+
+        XCTAssertEqual(MachOInspector.importedSymbols(of: synth), ["_imported_via_dysymtab"])
+    }
+
+    func testKillSwitchRejectsIPv4MappedAndCompatibleLocalAddresses() {
+        let input = [
+            "::ffff:127.0.0.1",
+            "::ffff:0.0.0.0",
+            "::ffff:169.254.1.1",
+            "::127.0.0.1",
+            "::0.0.0.2",
+            "::169.254.2.3",
+            "::ffff:1.1.1.1",
+            "2606:4700:4700::1111"
+        ]
+        XCTAssertEqual(
+            HelperSecurityLogic.validatedKillSwitchAddresses(input),
+            ["::ffff:1.1.1.1", "2606:4700:4700::1111"]
+        )
+    }
+
+    func testFetchCleanupRegistryTerminatesTrackedChildProcess() throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        proc.arguments = ["30"]
+        let exited = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exited.signal() }
+        try proc.run()
+
+        let registry = FetchCleanupRegistry()
+        registry.registerProcess(proc.processIdentifier)
+
+        let t0 = Date()
+        registry.cleanupAllSynchronously()
+        let waitResult = exited.wait(timeout: .now() + 2.0)
+        XCTAssertEqual(waitResult, .success, "Tracked child process should exit promptly after cleanupAllSynchronously")
+        XCTAssertFalse(proc.isRunning)
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 2.5)
+    }
+
+    func testUpgradeScanCacheEnforcesTotalDiskCapAndCleansLegacySlots() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("pc-cap-\(UUID().uuidString)")
+        let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let capBytes = 2048
+        var hits: [URL] = []
+        let cache = try XCTUnwrap(UpgradeScanCache(
+            directory: cacheDir,
+            revision: "cap-test",
+            allowRead: true,
+            maxTotalBytes: capBytes
+        ) { hits.append($0) })
+
+        // Plant legacy 2-hex-char slot files that must be cleaned up on save.
+        let legacy1 = cacheDir.appendingPathComponent("privacycommand-upgrade-0a.scan")
+        let legacy2 = cacheDir.appendingPathComponent("privacycommand-upgrade-ff.scan")
+        try Data(repeating: 0x41, count: 128).write(to: legacy1)
+        try Data(repeating: 0x42, count: 128).write(to: legacy2)
+
+        var lastFile: URL?
+        for idx in 0..<10 {
+            let file = root.appendingPathComponent("bin-\(idx)")
+            let body = "https://cap-\(idx).example.org/p\0" + String(repeating: "x", count: 32) + "\(idx)\0"
+            try Data(body.utf8).write(to: file)
+            var budget = ExecutableIdentity.maxFileSize
+            _ = BinaryStringScanner.scan(
+                executable: file, symbols: [], maxBytes: 4096, timeoutSeconds: nil,
+                remainingIdentityBytes: &budget, identifyWithoutHits: true, upgradeCache: cache
+            )
+            lastFile = file
+            // Advance slightly so distinct mtimes are observable.
+            usleep(5_000)
+        }
+
+        XCTAssertFalse(fm.fileExists(atPath: legacy1.path), "Legacy 2-hex-char slot file must be removed")
+        XCTAssertFalse(fm.fileExists(atPath: legacy2.path), "Legacy 2-hex-char slot file must be removed")
+
+        let scanFiles = try fm.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: [.fileSizeKey])
+            .filter { $0.pathExtension == "scan" }
+        let totalSize = try scanFiles.reduce(0) { sum, url in
+            sum + ((try url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+        XCTAssertGreaterThan(scanFiles.count, 0)
+        XCTAssertLessThanOrEqual(totalSize, capBytes, "Total cache size \(totalSize) exceeded cap \(capBytes)")
+
+        // The most recently written entry was kept and replays from cache.
+        let latest = try XCTUnwrap(lastFile)
+        var budget = ExecutableIdentity.maxFileSize
+        _ = BinaryStringScanner.scan(
+            executable: latest, symbols: [], maxBytes: 4096, timeoutSeconds: nil,
+            remainingIdentityBytes: &budget, identifyWithoutHits: true, upgradeCache: cache
+        )
+        XCTAssertEqual(hits, [latest])
+    }
 }

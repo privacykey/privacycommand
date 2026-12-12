@@ -118,4 +118,23 @@ public enum UpgradeGate {
                     "the limit is \(threshold.description)",
             score: summary.riskScore, tier: summary.tier, basis: basis)
     }
+
+    /// Exit status for a gated preview/upgrade run:
+    /// - `0`: not gated, or every cask cleared and no discovery/brew failure occurred.
+    /// - `1`: a `brew upgrade` invocation failed.
+    /// - `3`: gated and at least one cask is held for review or failed discovery
+    ///        (`SkippedCask.discoveryFailed == true`), so `--max-risk` never fails open.
+    public static func exitStatus(
+        hasHeldCask: Bool,
+        skipped: [HomebrewCaskInventory.SkippedCask],
+        gated: Bool,
+        brewFailed: Bool
+    ) -> Int32 {
+        guard gated else { return 0 }
+        if brewFailed { return 1 }
+        if hasHeldCask || skipped.contains(where: \.discoveryFailed) {
+            return 3
+        }
+        return 0
+    }
 }
