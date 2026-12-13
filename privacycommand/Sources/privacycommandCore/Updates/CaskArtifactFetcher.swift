@@ -302,8 +302,22 @@ public enum CaskArtifactFetcher {
         func analyze(_ app: URL) throws -> T { try body(app, archive.digest) }
         switch format {
         case .dmg:
+            guard !FetchCleanupRegistry.shared.isClosing else {
+                throw FetchError.attachFailed("Interrupted during shutdown")
+            }
             let mount = try await mount(artifact)
-            for point in mount.allMountPoints { FetchCleanupRegistry.shared.registerMountPoint(point) }
+            var acceptedAllMounts = true
+            for point in mount.allMountPoints {
+                if !FetchCleanupRegistry.shared.registerMountPoint(point) {
+                    acceptedAllMounts = false
+                }
+            }
+            guard acceptedAllMounts else {
+                for point in mount.allMountPoints {
+                    FetchCleanupRegistry.shared.unregisterMountPoint(point)
+                }
+                throw FetchError.attachFailed("Interrupted during shutdown")
+            }
             return try await withCleanup({
                 try? await DMGMounter.detach(mount)
                 for point in mount.allMountPoints { FetchCleanupRegistry.shared.unregisterMountPoint(point) }
@@ -315,13 +329,24 @@ public enum CaskArtifactFetcher {
             guard FileManager.default.isExecutableFile(atPath: "/usr/bin/ditto") else {
                 throw FetchError.dittoUnavailable
             }
+            guard !FetchCleanupRegistry.shared.isClosing else {
+                throw FetchError.extractionFailed("Interrupted during shutdown")
+            }
             let dir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("privacycommand-fetch-\(UUID().uuidString)", isDirectory: true)
-            FetchCleanupRegistry.shared.registerTempDirectory(dir)
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            } catch {
+                throw FetchError.extractionFailed(error.localizedDescription)
+            }
+            guard FetchCleanupRegistry.shared.registerTempDirectory(dir) else {
+                throw FetchError.extractionFailed("Interrupted during shutdown")
+            }
             do {
                 try extractZip(artifact, into: dir)
             } catch {
                 FetchCleanupRegistry.shared.unregisterTempDirectory(dir)
+                try? FileManager.default.removeItem(at: dir)
                 throw error
             }
             return try await withCleanup({
@@ -408,18 +433,23 @@ public enum CaskArtifactFetcher {
     /// remove the temp dir.
     private static func withExpandedPkg<T>(_ pkg: URL, preferredAppName: String?,
                                            _ body: (URL) throws -> T) throws -> T {
+        guard !FetchCleanupRegistry.shared.isClosing else {
+            throw FetchError.pkgExpandFailed("Interrupted during shutdown")
+        }
         let fm = FileManager.default
         let dir = fm.temporaryDirectory
             .appendingPathComponent("auditctl-pkg-\(UUID().uuidString)", isDirectory: true)
-        FetchCleanupRegistry.shared.registerTempDirectory(dir)
-        defer {
-            FetchCleanupRegistry.shared.unregisterTempDirectory(dir)
-            try? fm.removeItem(at: dir)
-        }
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         } catch {
             throw FetchError.pkgExpandFailed(error.localizedDescription)
+        }
+        guard FetchCleanupRegistry.shared.registerTempDirectory(dir) else {
+            throw FetchError.pkgExpandFailed("Interrupted during shutdown")
+        }
+        defer {
+            FetchCleanupRegistry.shared.unregisterTempDirectory(dir)
+            try? fm.removeItem(at: dir)
         }
         // pkgutil requires the destination not to exist yet.
         let expanded = dir.appendingPathComponent("expanded", isDirectory: true)
@@ -473,24 +503,97 @@ public enum CaskArtifactFetcher {
 
     /// Run a system tool to completion, throwing `failure(<stderr>)` if it
     /// can't launch or exits non-zero. stdout is discarded.
-    private static func runTool(_ path: String, _ args: [String],
-                                failure: (String) -> FetchError) throws {
+    internal static func runTool(_ path: String, _ args: [String],
+                                 registry: FetchCleanupRegistry = .shared,
+                                 stderrDrainTimeout: TimeInterval = 2.0,
+                                 failure: (String) -> FetchError) throws {
+        guard !registry.isClosing else {
+            throw failure("Interrupted during shutdown")
+        }
+        final class PIDState: @unchecked Sendable {
+            let lock = NSLock()
+            var terminated = false
+            var registeredPID: pid_t?
+            var isGroupLeader = false
+        }
+        final class ErrBox: @unchecked Sendable {
+            let lock = NSLock()
+            var data = Data()
+        }
+        let pidState = PIDState()
+        let errBox = ErrBox()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: path)
         proc.arguments = args
         let err = Pipe()
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = err
+
+        let errQueue = DispatchQueue(label: "privacycommand.runTool.stderr")
+        let errGroup = DispatchGroup()
+        errGroup.enter()
+        errQueue.async {
+            let d = (try? err.fileHandleForReading.readToEnd()) ?? Data()
+            errBox.lock.withLock { errBox.data = d }
+            errGroup.leave()
+        }
+
+        proc.terminationHandler = { _ in
+            pidState.lock.withLock {
+                pidState.terminated = true
+                // Only unregister immediately when the child is not a process-group
+                // leader; group leaders stay tracked through bounded stderr drain
+                // so a lingering descendant holding stderr is still cleaned up on Ctrl-C.
+                if !pidState.isGroupLeader, let pid = pidState.registeredPID {
+                    registry.unregisterProcess(pid)
+                    pidState.registeredPID = nil
+                }
+            }
+        }
         do {
             try proc.run()
+            let accepted = pidState.lock.withLock { () -> Bool in
+                let pid = proc.processIdentifier
+                let groupLeader = FetchCleanupRegistry.isOwnedProcessGroupLeader(pid)
+                pidState.isGroupLeader = groupLeader
+                if !pidState.terminated {
+                    pidState.registeredPID = pid
+                    return registry.registerProcess(pid)
+                }
+                return !registry.isClosing
+            }
+            if !accepted {
+                proc.waitUntilExit()
+                try? err.fileHandleForReading.close()
+                throw failure("Interrupted during shutdown")
+            }
+        } catch let fetchErr as FetchError {
+            try? err.fileHandleForReading.close()
+            throw fetchErr
         } catch {
+            try? err.fileHandleForWriting.close()
+            try? err.fileHandleForReading.close()
             throw failure(error.localizedDescription)
         }
-        let childPID = proc.processIdentifier
-        FetchCleanupRegistry.shared.registerProcess(childPID)
-        defer { FetchCleanupRegistry.shared.unregisterProcess(childPID) }
-        let errData = err.fileHandleForReading.readDataToEndOfFile()
+
         proc.waitUntilExit()
+        let drainFinished = errGroup.wait(timeout: .now() + stderrDrainTimeout) == .success
+        if !drainFinished {
+            // A descendant retained stderr past the bounded drain window.
+            // Close our read end and reap any lingering group members before returning.
+            try? err.fileHandleForReading.close()
+            let (pid, groupLeader) = pidState.lock.withLock { (pidState.registeredPID, pidState.isGroupLeader) }
+            if let pid, groupLeader {
+                FetchCleanupRegistry.terminateProcessGroup(pid)
+            }
+        }
+        pidState.lock.withLock {
+            if let pid = pidState.registeredPID {
+                registry.unregisterProcess(pid)
+                pidState.registeredPID = nil
+            }
+        }
+        let errData = errBox.lock.withLock { errBox.data }
         guard proc.terminationStatus == 0 else {
             let msg = String(data: errData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -507,59 +610,173 @@ public final class FetchCleanupRegistry: @unchecked Sendable {
     public static let shared = FetchCleanupRegistry()
 
     private let lock = NSLock()
-    private var childPIDs: Set<pid_t> = []
+    private var closing = false
+    /// Maps registered child PID -> whether that PID was verified at
+    /// registration time to lead its own process group (distinct from ours).
+    /// Capturing group ownership at registration ensures descendants remain
+    /// reachable via `-pid` even after the direct leader exits.
+    private var childProcesses: [pid_t: Bool] = [:]
     private var mountPoints: Set<URL> = []
     private var tempDirectories: Set<URL> = []
+    private let inFlightLateCleanups = DispatchGroup()
 
     public init() {}
 
-    public func registerProcess(_ pid: pid_t) {
-        guard pid > 0 else { return }
-        lock.withLock { _ = childPIDs.insert(pid) }
+    public var isClosing: Bool {
+        lock.withLock { closing }
+    }
+
+    /// Returns true iff `pid > 1`, `pid` leads its own process group, and that
+    /// group is not the caller's own process group (preventing `kill(-1)`
+    /// broadcasts or self-termination).
+    internal static func isOwnedProcessGroupLeader(_ pid: pid_t) -> Bool {
+        guard pid > 1 else { return false }
+        let ownPGID = getpgrp()
+        let pgid = getpgid(pid)
+        return pgid == pid && pgid != ownPGID
+    }
+
+    internal static func terminateProcessGroup(_ pid: pid_t, graceMicroseconds: useconds_t = 100_000) {
+        guard pid > 1, pid != getpgrp() else { return }
+        _ = Darwin.kill(-pid, SIGTERM)
+        if graceMicroseconds > 0 { usleep(graceMicroseconds) }
+        if Darwin.kill(-pid, 0) == 0 || errno == EPERM {
+            _ = Darwin.kill(-pid, SIGKILL)
+        }
+    }
+
+    private static func signalTarget(_ pid: pid_t, isGroupLeader: Bool, signal: Int32) {
+        guard pid > 1 else { return }
+        if isGroupLeader {
+            guard pid != getpgrp() else { return }
+            _ = Darwin.kill(-pid, signal)
+        } else {
+            if Darwin.kill(pid, 0) == 0 {
+                _ = Darwin.kill(pid, signal)
+            }
+        }
+    }
+
+    private static func isTargetAlive(_ pid: pid_t, isGroupLeader: Bool) -> Bool {
+        guard pid > 1 else { return false }
+        if isGroupLeader {
+            guard pid != getpgrp() else { return false }
+            return Darwin.kill(-pid, 0) == 0 || errno == EPERM
+        }
+        return Darwin.kill(pid, 0) == 0 || errno == EPERM
+    }
+
+    /// Register a child process for shutdown cleanup. Returns `true` if
+    /// accepted, or `false` if shutdown has already started (in which case the
+    /// process / its group is terminated immediately). Rejects `pid <= 1`.
+    @discardableResult
+    public func registerProcess(_ pid: pid_t) -> Bool {
+        guard pid > 1 else { return false }
+        let isGroupLeader = Self.isOwnedProcessGroupLeader(pid)
+        let alreadyClosing = lock.withLock { () -> Bool in
+            if closing {
+                inFlightLateCleanups.enter()
+                return true
+            }
+            childProcesses[pid] = isGroupLeader
+            return false
+        }
+        if alreadyClosing {
+            defer { inFlightLateCleanups.leave() }
+            Self.signalTarget(pid, isGroupLeader: isGroupLeader, signal: SIGTERM)
+            usleep(20_000)
+            if Self.isTargetAlive(pid, isGroupLeader: isGroupLeader) {
+                Self.signalTarget(pid, isGroupLeader: isGroupLeader, signal: SIGKILL)
+            }
+            return false
+        }
+        return true
     }
 
     public func unregisterProcess(_ pid: pid_t) {
-        guard pid > 0 else { return }
-        lock.withLock { _ = childPIDs.remove(pid) }
+        guard pid > 1 else { return }
+        lock.withLock { _ = childProcesses.removeValue(forKey: pid) }
     }
 
-    public func registerMountPoint(_ url: URL) {
-        lock.withLock { _ = mountPoints.insert(url) }
+    /// Register a mounted volume for shutdown cleanup. Returns `true` if
+    /// accepted, or `false` if shutdown has already started (in which case the
+    /// volume is detached immediately).
+    @discardableResult
+    public func registerMountPoint(_ url: URL) -> Bool {
+        let alreadyClosing = lock.withLock { () -> Bool in
+            if closing {
+                inFlightLateCleanups.enter()
+                return true
+            }
+            _ = mountPoints.insert(url)
+            return false
+        }
+        if alreadyClosing {
+            defer { inFlightLateCleanups.leave() }
+            _ = ProcessRunner.runSync(
+                launchPath: "/usr/bin/hdiutil",
+                arguments: ["detach", "-force", url.path],
+                timeout: 5
+            )
+            return false
+        }
+        return true
     }
 
     public func unregisterMountPoint(_ url: URL) {
         lock.withLock { _ = mountPoints.remove(url) }
     }
 
-    public func registerTempDirectory(_ url: URL) {
-        lock.withLock { _ = tempDirectories.insert(url) }
+    /// Register an existing temporary directory for shutdown cleanup. Returns
+    /// `true` if accepted, or `false` if shutdown has already started (in which
+    /// case the directory is removed immediately).
+    @discardableResult
+    public func registerTempDirectory(_ url: URL) -> Bool {
+        let alreadyClosing = lock.withLock { () -> Bool in
+            if closing {
+                inFlightLateCleanups.enter()
+                return true
+            }
+            _ = tempDirectories.insert(url)
+            return false
+        }
+        if alreadyClosing {
+            defer { inFlightLateCleanups.leave() }
+            try? FileManager.default.removeItem(at: url)
+            return false
+        }
+        return true
     }
 
     public func unregisterTempDirectory(_ url: URL) {
         lock.withLock { _ = tempDirectories.remove(url) }
     }
 
-    /// Synchronously terminate tracked child processes, detach every tracked
-    /// mount point, and delete every tracked temporary directory. Safe to call
+    /// Synchronously terminate tracked child processes (and their verified
+    /// process groups), detach every tracked mount point, and delete every
+    /// tracked temporary directory. Marks the registry as closing so any late
+    /// registration racing with shutdown is cleaned up immediately, and waits
+    /// briefly for any in-flight late cleanups before returning. Safe to call
     /// from a `DispatchSourceSignal` handler.
     public func cleanupAllSynchronously() {
-        let (pids, mounts, dirs) = lock.withLock { () -> ([pid_t], [URL], [URL]) in
-            let p = Array(childPIDs)
+        let (targets, mounts, dirs) = lock.withLock { () -> ([(pid: pid_t, isGroupLeader: Bool)], [URL], [URL]) in
+            closing = true
+            let p = childProcesses.map { (pid: $0.key, isGroupLeader: $0.value) }
             let m = Array(mountPoints)
             let d = Array(tempDirectories)
-            childPIDs.removeAll()
+            childProcesses.removeAll()
             mountPoints.removeAll()
             tempDirectories.removeAll()
             return (p, m, d)
         }
-        if !pids.isEmpty {
-            for pid in pids {
-                _ = Darwin.kill(pid, SIGTERM)
+        if !targets.isEmpty {
+            for target in targets {
+                Self.signalTarget(target.pid, isGroupLeader: target.isGroupLeader, signal: SIGTERM)
             }
             usleep(100_000)
-            for pid in pids {
-                if Darwin.kill(pid, 0) == 0 {
-                    _ = Darwin.kill(pid, SIGKILL)
+            for target in targets {
+                if Self.isTargetAlive(target.pid, isGroupLeader: target.isGroupLeader) {
+                    Self.signalTarget(target.pid, isGroupLeader: target.isGroupLeader, signal: SIGKILL)
                 }
             }
         }
@@ -574,5 +791,6 @@ public final class FetchCleanupRegistry: @unchecked Sendable {
         for dir in dirs {
             try? fm.removeItem(at: dir)
         }
+        _ = inFlightLateCleanups.wait(timeout: .now() + 2.0)
     }
 }

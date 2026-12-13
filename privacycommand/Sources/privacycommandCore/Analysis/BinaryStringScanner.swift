@@ -69,7 +69,8 @@ public enum BinaryStringScanner {
             }
             // Prefix and file length select a candidate. Only the whole-file digest authorizes replay.
             let key = prefixDigest.flatMap { upgradeCache?.key(digest: $0, size: fileSize, limit: maxBytes, symbols: symbols) }
-            let candidate = key.flatMap { upgradeCache?.load($0) }
+            let loadedCandidate = key.flatMap { upgradeCache?.load($0) }
+            let candidate = loadedCandidate?.facts
             var tailAttempted = false
             var fullDigest = tailLength == 0 ? prefixDigest : nil
             func identifyTail() {
@@ -86,6 +87,7 @@ public enum BinaryStringScanner {
             }
             var result: Result
             if let candidate, candidate.fullDigest == fullDigest, let restored = replay(candidate, data: data, symbols: symbols) {
+                loadedCandidate?.touch()
                 result = restored
                 result.sample.binarySlices = slices
                 result.sample.slices = slices.map(\.slice)
@@ -953,7 +955,25 @@ public final class UpgradeScanCache: @unchecked Sendable {
         "privacycommand-upgrade-" + key.prefix(3) + ".scan"
     }
 
-    fileprivate func load(_ key: String) -> Facts? {
+    fileprivate struct LoadedFacts {
+        let facts: Facts
+        private let handle: FileHandle
+
+        init(facts: Facts, handle: FileHandle) {
+            self.facts = facts
+            self.handle = handle
+        }
+
+        /// Refresh mtime on the already-validated file descriptor only after
+        /// whole-file digest verification and replay succeed.
+        func touch() {
+            withExtendedLifetime(handle) {
+                _ = futimens(handle.fileDescriptor, nil)
+            }
+        }
+    }
+
+    fileprivate func load(_ key: String) -> LoadedFacts? {
         guard allowRead else { return nil }
         let fd = openat(directoryHandle.fileDescriptor, slot(key), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
@@ -965,7 +985,7 @@ public final class UpgradeScanCache: @unchecked Sendable {
         let payload = data.dropFirst(32)
         guard data.prefix(32).elementsEqual(SHA256.hash(data: payload)),
               let facts = try? JSONDecoder().decode(Facts.self, from: payload), facts.key == key else { return nil }
-        return facts
+        return LoadedFacts(facts: facts, handle: handle)
     }
 
     fileprivate func save(_ key: String, fullDigest: String, sample: HostnameSample, runs: [Run]) {
@@ -1019,11 +1039,17 @@ public final class UpgradeScanCache: @unchecked Sendable {
         var entries: [Entry] = []
         var totalBytes = 0
 
+        let dNameOffset = MemoryLayout<dirent>.offset(of: \.d_name)!
         while let ent = readdir(dir) {
-            let name = withUnsafePointer(to: ent.pointee.d_name) { ptr -> String in
-                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
-                    String(cString: $0)
-                }
+            let recLen = Int(ent.pointee.d_reclen)
+            let nameLen = Int(ent.pointee.d_namlen)
+            guard recLen > dNameOffset, nameLen > 0, dNameOffset + nameLen <= recLen else { continue }
+            let rawNamePtr = UnsafeRawPointer(ent).advanced(by: dNameOffset).assumingMemoryBound(to: UInt8.self)
+            let buf = UnsafeBufferPointer(start: rawNamePtr, count: nameLen)
+            let trimmedLen = buf.firstIndex(of: 0) ?? nameLen
+            guard trimmedLen > 0,
+                  let name = String(bytes: UnsafeBufferPointer(start: rawNamePtr, count: trimmedLen), encoding: .utf8) else {
+                continue
             }
             guard name.hasPrefix(prefix), name.hasSuffix(suffix) else { continue }
             let middleCount = name.count - prefix.count - suffix.count

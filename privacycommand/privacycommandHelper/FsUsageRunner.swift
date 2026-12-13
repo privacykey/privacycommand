@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Spawns `fs_usage(1)` filtered to a PID, parses the output one line at a
@@ -15,6 +16,7 @@ final class FsUsageRunner {
     typealias ExitHandler = (FsUsageRunner) -> Void
 
     private let pid: Int32
+    private let expectedProcessName: String?
     private let onEvent: EventHandler
     private let onLog: LogHandler
     private let lock = NSLock()
@@ -30,6 +32,7 @@ final class FsUsageRunner {
          onLog: @escaping LogHandler,
          onExit: ExitHandler? = nil) {
         self.pid = pid
+        self.expectedProcessName = Self.resolveProcessName(for: pid)
         self.onEvent = onEvent
         self.onLog = onLog
         self.onExit = onExit
@@ -108,8 +111,19 @@ final class FsUsageRunner {
 
     // MARK: - Parsing (delegated to HelperSecurityLogic)
 
+    private static func resolveProcessName(for pid: Int32) -> String? {
+        guard pid > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let len = proc_name(pid, &buffer, UInt32(buffer.count))
+        guard len > 0 else { return nil }
+        let name = String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : name
+    }
+
     private func parseAndEmit(line: String) {
-        guard let parsed = HelperSecurityLogic.parseFsUsageLine(line) else { return }
+        guard let parsed = HelperSecurityLogic.parseFsUsageLine(
+            line, expectedProcessName: expectedProcessName
+        ) else { return }
         let event = FileEventWire(
             id: UUID(),
             timestamp: Date(),

@@ -244,8 +244,14 @@ public enum HelperSecurityLogic {
     /// Parse a single `fs_usage -w -f filesys` output line while preserving
     /// interior spaces in paths and process names as well as dotted reverse-DNS
     /// process names.
-    public static func parseFsUsageLine(_ line: String) -> ParsedFsUsageLine? {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
+    ///
+    /// When `expectedProcessName` is supplied (as `FsUsageRunner` resolves via
+    /// `proc_name(pid)`), the parser anchors directly from the right on
+    /// `<comm>.<tid>` (or its 16-character `fs_usage` truncation) so neither
+    /// adversarial process names nor decimal-suffixed filenames can spoof the
+    /// path boundary.
+    public static func parseFsUsageLine(_ line: String, expectedProcessName: String? = nil) -> ParsedFsUsageLine? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               trimmed.first.map({ $0.isNumber }) == true else { return nil }
 
@@ -254,77 +260,155 @@ public enum HelperSecurityLogic {
         let op = mapFsUsageOp(String(head[1]))
         let rest = String(head[2]).trimmingCharacters(in: .whitespaces)
 
-        // Tokenize `rest` into non-whitespace spans so we can anchor from the
-        // right on the elapsed-time column (`\d+\.\d+`, optionally followed by
-        // a standalone `W` wait flag) rather than splitting on the last space,
-        // which would corrupt paths when process names contain spaces.
-        var tokenRanges: [Range<String.Index>] = []
-        var idx = rest.startIndex
-        while idx < rest.endIndex {
-            while idx < rest.endIndex, rest[idx].isWhitespace {
-                idx = rest.index(after: idx)
-            }
-            guard idx < rest.endIndex else { break }
-            let start = idx
-            while idx < rest.endIndex, !rest[idx].isWhitespace {
-                idx = rest.index(after: idx)
-            }
-            tokenRanges.append(start..<idx)
-        }
-
+        /// `fs_usage -w` always prints elapsed seconds with 6 fractional digits
+        /// (`\d+\.\d{6}`, e.g. `0.000012`). Requiring exactly 6 fractional digits
+        /// prevents version numbers in process names (`App 2.0 Helper.12345`,
+        /// `1.5 App.99`) or filenames (`/tmp/report 1.234 final`) from being
+        /// mistaken for the elapsed-time column.
         func isElapsedToken(_ token: Substring) -> Bool {
             guard let dot = token.firstIndex(of: "."),
                   dot > token.startIndex,
                   token.index(after: dot) < token.endIndex else { return false }
             let left = token[..<dot]
             let right = token[token.index(after: dot)...]
-            return left.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 })
+            return right.utf8.count == 6
+                && left.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 })
                 && right.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 })
         }
 
-        var elapsedIndex: Int?
-        for i in stride(from: tokenRanges.count - 1, through: 0, by: -1) {
-            guard isElapsedToken(rest[tokenRanges[i]]) else { continue }
-            var procStart = i + 1
-            if procStart < tokenRanges.count, rest[tokenRanges[procStart]] == "W" {
-                procStart += 1
-            }
-            if procStart < tokenRanges.count {
-                elapsedIndex = i
-                break
+        // Fast, exact path when the caller knows the monitored PID's process name:
+        // match `<expectedComm>.<digits>` at the end of `rest` and strip the
+        // immediately preceding `<elapsed> [W]` column.
+        var anchoredResult: (tail: String, processName: String)?
+        if let expected = expectedProcessName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           let lastDot = rest.lastIndex(of: "."),
+           lastDot > rest.startIndex {
+            let tidPart = rest[rest.index(after: lastDot)...]
+            if !tidPart.isEmpty && tidPart.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) {
+                let beforeDot = rest[..<lastDot]
+                // `fs_usage` prints comm truncated to at most 16 bytes (MAXCOMLEN).
+                let candidates = Array(Set([expected, String(expected.prefix(16))]))
+                    .sorted { $0.count > $1.count }
+                for cand in candidates where !cand.isEmpty {
+                    if beforeDot.hasSuffix(cand) {
+                        let procStartIdx = beforeDot.index(beforeDot.endIndex, offsetBy: -cand.count)
+                        guard procStartIdx > beforeDot.startIndex,
+                              beforeDot[beforeDot.index(before: procStartIdx)].isWhitespace else {
+                            continue
+                        }
+                        var prefix = String(beforeDot[..<procStartIdx]).trimmingCharacters(in: .whitespaces)
+                        // Strip optional trailing standalone `W` wait flag.
+                        if prefix.hasSuffix("W") {
+                            let wIdx = prefix.index(before: prefix.endIndex)
+                            if wIdx > prefix.startIndex && prefix[prefix.index(before: wIdx)].isWhitespace {
+                                prefix = String(prefix[..<wIdx]).trimmingCharacters(in: .whitespaces)
+                            }
+                        }
+                        // Strip trailing elapsed-time token (`\d+\.\d{6}`).
+                        if let lastWs = prefix.lastIndex(where: \.isWhitespace) {
+                            let lastTok = prefix[prefix.index(after: lastWs)...]
+                            if isElapsedToken(lastTok) {
+                                prefix = String(prefix[..<lastWs]).trimmingCharacters(in: .whitespaces)
+                            }
+                        }
+                        anchoredResult = (prefix, cand)
+                        break
+                    }
+                }
             }
         }
 
         let tail: String
-        let procField: String
-        if let eIdx = elapsedIndex {
-            tail = String(rest[..<tokenRanges[eIdx].lowerBound]).trimmingCharacters(in: .whitespaces)
-            var procStart = eIdx + 1
-            if procStart < tokenRanges.count, rest[tokenRanges[procStart]] == "W" {
-                procStart += 1
-            }
-            guard procStart < tokenRanges.count else { return nil }
-            procField = String(rest[tokenRanges[procStart].lowerBound...]).trimmingCharacters(in: .whitespaces)
+        let processName: String
+        if let anchored = anchoredResult {
+            tail = anchored.tail
+            processName = anchored.processName
         } else {
-            guard let lastSpace = rest.lastIndex(where: \.isWhitespace) else { return nil }
-            procField = String(rest[rest.index(after: lastSpace)...])
-            tail = String(rest[..<lastSpace]).trimmingCharacters(in: .whitespaces)
+            // Tokenize `rest` into non-whitespace spans so we can anchor from the
+            // right on the elapsed-time column (`\d+\.\d{6}`, optionally followed by
+            // a standalone `W` wait flag) rather than splitting on the last space,
+            // which would corrupt paths when process names contain spaces.
+            var tokenRanges: [Range<String.Index>] = []
+            var idx = rest.startIndex
+            while idx < rest.endIndex {
+                while idx < rest.endIndex, rest[idx].isWhitespace {
+                    idx = rest.index(after: idx)
+                }
+                guard idx < rest.endIndex else { break }
+                let start = idx
+                while idx < rest.endIndex, !rest[idx].isWhitespace {
+                    idx = rest.index(after: idx)
+                }
+                tokenRanges.append(start..<idx)
+            }
+
+            var elapsedIndex: Int?
+            for i in stride(from: tokenRanges.count - 1, through: 0, by: -1) {
+                guard isElapsedToken(rest[tokenRanges[i]]) else { continue }
+                let hasWaitAfter = (i + 1 < tokenRanges.count && rest[tokenRanges[i + 1]] == "W")
+                let procStart = hasWaitAfter ? i + 2 : i + 1
+                if procStart < tokenRanges.count {
+                    // Only back-shift past an adversarial 6-digit decimal at the
+                    // start of a process name when it is immediately preceded by
+                    // `<elapsed> W ` (single space after `W`, matching `fs_usage -w`'s
+                    // wait-flag column separator) and the rightmost candidate does
+                    // not itself carry a `W` flag. This avoids truncating filenames
+                    // ending in a 6-digit decimal (`.../budget 0.000001    0.000012`).
+                    var resolved = i
+                    if !hasWaitAfter,
+                       resolved >= 2,
+                       rest[tokenRanges[resolved - 1]] == "W",
+                       isElapsedToken(rest[tokenRanges[resolved - 2]]),
+                       rest[tokenRanges[resolved - 1].upperBound..<tokenRanges[resolved].lowerBound] == " " {
+                        resolved -= 2
+                    }
+                    elapsedIndex = resolved
+                    break
+                }
+            }
+
+            let procField: String
+            if let eIdx = elapsedIndex {
+                tail = String(rest[..<tokenRanges[eIdx].lowerBound]).trimmingCharacters(in: .whitespaces)
+                var procStart = eIdx + 1
+                if procStart < tokenRanges.count, rest[tokenRanges[procStart]] == "W" {
+                    procStart += 1
+                }
+                guard procStart < tokenRanges.count else { return nil }
+                procField = String(rest[tokenRanges[procStart].lowerBound...]).trimmingCharacters(in: .whitespaces)
+            } else {
+                guard let lastSpace = rest.lastIndex(where: \.isWhitespace) else { return nil }
+                procField = String(rest[rest.index(after: lastSpace)...])
+                tail = String(rest[..<lastSpace]).trimmingCharacters(in: .whitespaces)
+            }
+
+            processName = {
+                if let dot = procField.lastIndex(of: "."), dot > procField.startIndex {
+                    return String(procField[..<dot])
+                }
+                return procField.isEmpty ? "?" : procField
+            }()
         }
 
-        let processName: String = {
-            if let dot = procField.lastIndex(of: "."), dot > procField.startIndex {
-                return String(procField[..<dot])
-            }
-            return procField.isEmpty ? "?" : procField
-        }()
-
+        // Locate the first absolute path in `tail` (at the start or preceded by
+        // any whitespace character, including tabs).
         let path: String
         if tail.hasPrefix("/") {
             path = tail
-        } else if let range = tail.range(of: " /") {
-            path = String(tail[tail.index(after: range.lowerBound)...]).trimmingCharacters(in: .whitespaces)
         } else {
-            return nil
+            var foundSlash: String.Index?
+            var pos = tail.startIndex
+            while pos < tail.endIndex {
+                let next = tail.index(after: pos)
+                if tail[pos].isWhitespace, next < tail.endIndex, tail[next] == "/" {
+                    foundSlash = next
+                    break
+                }
+                pos = next
+            }
+            guard let slash = foundSlash else { return nil }
+            path = String(tail[slash...]).trimmingCharacters(in: .whitespaces)
         }
         guard path.hasPrefix("/") else { return nil }
         return ParsedFsUsageLine(op: op, path: path, processName: processName)
@@ -346,6 +430,304 @@ public enum HelperSecurityLogic {
         case "write", "writev", "pwrite":   return "write"
         case "read", "readv", "pread":      return "read"
         default:                            return "other"
+        }
+    }
+
+    /// Per-connection ownership table for the shared `pf` kill-switch anchor.
+    /// Computes proposed address unions before committing so a failed `pfctl`
+    /// replacement preserves previously committed owners and blocked addresses.
+    public struct KillSwitchOwnerTable: Sendable, Equatable {
+        private var ownerAddresses: [UUID: Set<String>] = [:]
+
+        public init() {}
+
+        public var isEmpty: Bool { ownerAddresses.isEmpty }
+        public var ownerCount: Int { ownerAddresses.count }
+
+        public var activeAddresses: [String] {
+            var union = Set<String>()
+            for set in ownerAddresses.values { union.formUnion(set) }
+            return union.sorted()
+        }
+
+        /// Return the sorted address union that would be active if `owner`
+        /// installs/replaces its set with `addresses`, without mutating state.
+        public func proposedUnion(installing addresses: [String], for owner: UUID) -> [String] {
+            var next = ownerAddresses
+            next[owner] = Set(addresses)
+            var union = Set<String>()
+            for set in next.values { union.formUnion(set) }
+            return union.sorted()
+        }
+
+        public mutating func commitInstall(_ addresses: [String], for owner: UUID) {
+            ownerAddresses[owner] = Set(addresses)
+        }
+
+        /// Return whether `owner` currently holds addresses and what sorted
+        /// union would remain after `owner` is removed, without mutating state.
+        public func proposedRemoval(of owner: UUID) -> (wasOwner: Bool, remaining: [String]) {
+            guard ownerAddresses[owner] != nil else { return (false, activeAddresses) }
+            var next = ownerAddresses
+            next.removeValue(forKey: owner)
+            var union = Set<String>()
+            for set in next.values { union.formUnion(set) }
+            return (true, union.sorted())
+        }
+
+        public mutating func commitRemoval(of owner: UUID) {
+            ownerAddresses.removeValue(forKey: owner)
+        }
+
+        public mutating func clearAll() {
+            ownerAddresses.removeAll()
+        }
+    }
+
+    /// Testable state machine for `PfctlKillSwitch`. Separates desired live
+    /// ownership from applied firewall state so:
+    /// - Failed second-owner installs preserve existing owners' blocks.
+    /// - Failed disconnect updates retire the dead connection immediately
+    ///   (no ghost owner) and mark pending reconciliation.
+    /// - Failed last-owner teardown keeps `needsTeardown` and any unreleased
+    ///   `enableToken` so retries complete cleanly.
+    /// - Explicit `remove(owner:)` with an empty owner table (e.g., after a
+    ///   helper restart) still performs idempotent pf teardown.
+    public struct KillSwitchStateMachine {
+        public struct CommandResult: Sendable, Equatable {
+            public let status: Int32
+            public let stdout: String
+            public let stderr: String
+
+            public init(status: Int32, stdout: String = "", stderr: String = "") {
+                self.status = status
+                self.stdout = stdout
+                self.stderr = stderr
+            }
+        }
+
+        public enum ActionError: LocalizedError, Equatable {
+            case noAddresses
+            case pfctlFailed(String, String)
+            case hookFailed(String)
+
+            public var errorDescription: String? {
+                switch self {
+                case .noAddresses:
+                    return "No valid non-local IP addresses supplied for the kill switch."
+                case .pfctlFailed(let cmd, let stderr):
+                    return "\(cmd) failed: \(stderr.trimmingCharacters(in: .whitespacesAndNewlines))"
+                case .hookFailed(let detail):
+                    return detail
+                }
+            }
+        }
+
+        public let anchorName: String
+        public let tableName: String
+        public let pfConfPath: String
+        public let pfctlPath: String
+
+        public private(set) var ownerTable = KillSwitchOwnerTable()
+        public private(set) var enableToken: String?
+        public private(set) var needsTeardown = false
+        public private(set) var needsReconcile = false
+
+        private let runCommand: (String, [String]) -> CommandResult
+        private let writeAnchorFile: () throws -> Void
+        private let ensurePfConfHook: () throws -> Void
+        private let rollbackPfConfHook: () throws -> Void
+
+        public init(
+            anchorName: String = "com.permissionauditor.killswitch",
+            tableName: String = "killswitch_blocked",
+            pfConfPath: String = "/etc/pf.conf",
+            pfctlPath: String = "/sbin/pfctl",
+            runCommand: @escaping (String, [String]) -> CommandResult,
+            writeAnchorFile: @escaping () throws -> Void,
+            ensurePfConfHook: @escaping () throws -> Void,
+            rollbackPfConfHook: @escaping () throws -> Void
+        ) {
+            self.anchorName = anchorName
+            self.tableName = tableName
+            self.pfConfPath = pfConfPath
+            self.pfctlPath = pfctlPath
+            self.runCommand = runCommand
+            self.writeAnchorFile = writeAnchorFile
+            self.ensurePfConfHook = ensurePfConfHook
+            self.rollbackPfConfHook = rollbackPfConfHook
+        }
+
+        private func anchorRulesAreLoaded() -> Bool {
+            let check = runCommand(pfctlPath, ["-a", anchorName, "-s", "rules"])
+            return check.status == 0 && check.stdout.contains(tableName)
+        }
+
+        public mutating func install(addresses: [String], owner: UUID) throws {
+            let cleaned = HelperSecurityLogic.validatedKillSwitchAddresses(addresses)
+            guard !cleaned.isEmpty else {
+                throw ActionError.noAddresses
+            }
+
+            let targetUnion = ownerTable.proposedUnion(installing: cleaned, for: owner)
+            let hadExistingOwners = !ownerTable.isEmpty
+            let needsSetup = !hadExistingOwners || needsTeardown || !anchorRulesAreLoaded()
+
+            if needsSetup {
+                do {
+                    try writeAnchorFile()
+                    try ensurePfConfHook()
+                } catch {
+                    throw ActionError.hookFailed(error.localizedDescription)
+                }
+
+                let load = runCommand(pfctlPath, ["-f", pfConfPath])
+                guard load.status == 0 else {
+                    try? rollbackPfConfHook()
+                    throw ActionError.pfctlFailed("pfctl -f", load.stderr)
+                }
+
+                if enableToken == nil {
+                    let enable = runCommand(pfctlPath, ["-E"])
+                    guard enable.status == 0 else {
+                        _ = runCommand(pfctlPath, ["-a", anchorName, "-F", "all"])
+                        try? rollbackPfConfHook()
+                        throw ActionError.pfctlFailed("pfctl -E", enable.stderr)
+                    }
+                    enableToken = HelperSecurityLogic.parsePfEnableToken(enable.stderr + "\n" + enable.stdout)
+                }
+            }
+
+            let replace = runCommand(pfctlPath, ["-a", anchorName,
+                                                 "-t", tableName, "-T", "replace", "--"]
+                                     + targetUnion)
+            guard replace.status == 0 else {
+                if !hadExistingOwners {
+                    _ = runCommand(pfctlPath, ["-a", anchorName, "-F", "all"])
+                    if let token = enableToken {
+                        let rel = runCommand(pfctlPath, ["-X", token])
+                        if rel.status == 0 {
+                            enableToken = nil
+                        } else {
+                            needsTeardown = true
+                        }
+                    }
+                    if (try? rollbackPfConfHook()) == nil {
+                        needsTeardown = true
+                    }
+                }
+                throw ActionError.pfctlFailed("pfctl -T replace", replace.stderr)
+            }
+
+            ownerTable.commitInstall(cleaned, for: owner)
+            needsTeardown = false
+            needsReconcile = false
+        }
+
+        /// Explicit client-initiated removal (`removeNetworkKillSwitch`).
+        /// When the owner table is empty (e.g. after a helper restart or a
+        /// previously failed teardown), still executes idempotent teardown so
+        /// orphaned firewall rules are always recoverable.
+        public mutating func remove(owner: UUID) throws {
+            let (wasOwner, remaining) = ownerTable.proposedRemoval(of: owner)
+            if !wasOwner {
+                if ownerTable.isEmpty {
+                    try teardown()
+                } else if needsReconcile {
+                    let replace = runCommand(pfctlPath, ["-a", anchorName,
+                                                         "-t", tableName, "-T", "replace", "--"]
+                                             + ownerTable.activeAddresses)
+                    guard replace.status == 0 else {
+                        throw ActionError.pfctlFailed("pfctl -T replace", replace.stderr)
+                    }
+                    needsReconcile = false
+                }
+                return
+            }
+
+            if remaining.isEmpty {
+                // Tear down BEFORE committing removal so a failed rollback or
+                // token release leaves the owner + needsTeardown retryable.
+                needsTeardown = true
+                try teardown()
+                ownerTable.commitRemoval(of: owner)
+            } else {
+                let replace = runCommand(pfctlPath, ["-a", anchorName,
+                                                     "-t", tableName, "-T", "replace", "--"]
+                                         + remaining)
+                guard replace.status == 0 else {
+                    throw ActionError.pfctlFailed("pfctl -T replace", replace.stderr)
+                }
+                ownerTable.commitRemoval(of: owner)
+                needsReconcile = false
+            }
+        }
+
+        /// Connection-disconnect cleanup (`invalidate`). Always retires the
+        /// disconnected UUID immediately so a transient `pfctl` failure cannot
+        /// leave an unreachable ghost owner behind.
+        public mutating func disconnect(owner: UUID) throws {
+            let (wasOwner, _) = ownerTable.proposedRemoval(of: owner)
+            guard wasOwner else {
+                if needsTeardown && ownerTable.isEmpty {
+                    try teardown()
+                }
+                return
+            }
+            ownerTable.commitRemoval(of: owner)
+            if ownerTable.isEmpty {
+                needsTeardown = true
+                try teardown()
+            } else {
+                let replace = runCommand(pfctlPath, ["-a", anchorName,
+                                                     "-t", tableName, "-T", "replace", "--"]
+                                         + ownerTable.activeAddresses)
+                guard replace.status == 0 else {
+                    needsReconcile = true
+                    throw ActionError.pfctlFailed("pfctl -T replace", replace.stderr)
+                }
+                needsReconcile = false
+            }
+        }
+
+        /// Global teardown for helper uninstall.
+        public mutating func removeAll() throws {
+            ownerTable.clearAll()
+            needsTeardown = true
+            try teardown()
+        }
+
+        private mutating func teardown() throws {
+            var firstError: ActionError?
+
+            let flush = runCommand(pfctlPath, ["-a", anchorName, "-F", "all"])
+            if flush.status != 0 {
+                firstError = .pfctlFailed("pfctl -F all", flush.stderr)
+            }
+
+            if let token = enableToken {
+                let rel = runCommand(pfctlPath, ["-X", token])
+                if rel.status == 0 {
+                    enableToken = nil
+                } else if firstError == nil {
+                    firstError = .pfctlFailed("pfctl -X", rel.stderr)
+                }
+            }
+
+            do {
+                try rollbackPfConfHook()
+            } catch {
+                if firstError == nil {
+                    firstError = .hookFailed(error.localizedDescription)
+                }
+            }
+
+            if let err = firstError {
+                needsTeardown = true
+                throw err
+            }
+            needsTeardown = false
+            needsReconcile = false
         }
     }
 }
