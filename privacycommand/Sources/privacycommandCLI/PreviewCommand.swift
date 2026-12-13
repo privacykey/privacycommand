@@ -361,7 +361,7 @@ enum PreviewCommand {
                                            askAboutHeld: false, json: true)
             }
             emitJSON(results.filter(shouldShow), skipped: scan?.skipped ?? [],
-                     fetched: fetch, threshold: threshold)
+                     fetched: fetch, threshold: threshold, upgrading: upgrade)
         } else {
             render(all: results, shown: results.filter(shouldShow), scan: scan,
                    fetched: fetch, threshold: threshold, willUpgrade: upgrade, greedy: greedy, ansi: ansi)
@@ -369,7 +369,8 @@ enum PreviewCommand {
                 let interactive = !noInput && isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0
                 brewFailed = applyUpgrades(&results, greedy: greedy, dryRun: dryRun,
                                            askAboutHeld: interactive, json: false, ansi: ansi)
-                renderUpgradeOutcome(results, greedy: greedy, dryRun: dryRun)
+                renderUpgradeOutcome(results, skipped: scan?.skipped ?? [],
+                                     greedy: greedy, dryRun: dryRun)
             }
         }
 
@@ -860,25 +861,41 @@ enum PreviewCommand {
         }
 
         if let skipped = scan?.skipped, !skipped.isEmpty {
-            let these = skipped.count == 1 ? "this" : "these"
-            print(threshold == nil
-                  ? "Not previewed — `brew upgrade` will still update \(these):"
-                  : "Not analyzed, so not upgraded here — update \(these) yourself:")
-            for s in skipped {
+            func skippedHead(_ s: HomebrewCaskInventory.SkippedCask) -> String {
                 var head = "  – \(s.token)"
                 if let i = s.installedVersion, let a = s.availableVersion {
                     head += "  \(displayVersion(i)) → \(displayVersion(a))"
                 }
-                if threshold != nil && s.discoveryFailed {
-                    print(ansi.paint(head + "  —  held: " + s.reason, .red))
-                } else {
-                    print(ansi.paint(head + "  —  " + s.reason, .dim))
-                }
+                return head
             }
+
             if threshold != nil {
-                print("  " + HomebrewUpgrader.commandLine(casks: skipped.map(\.token), greedy: greedy))
+                let discoveryHeld = skipped.filter(\.discoveryFailed)
+                let nonAppSkipped = skipped.filter { !$0.discoveryFailed }
+                if !discoveryHeld.isEmpty {
+                    print(ansi.paint("Held — couldn't inspect:", .red))
+                    for s in discoveryHeld {
+                        print(ansi.paint(skippedHead(s) + "  —  " + s.reason, .red))
+                    }
+                    print("")
+                }
+                if !nonAppSkipped.isEmpty {
+                    let these = nonAppSkipped.count == 1 ? "this" : "these"
+                    print("Not analyzed, so not upgraded here — update \(these) yourself:")
+                    for s in nonAppSkipped {
+                        print(ansi.paint(skippedHead(s) + "  —  " + s.reason, .dim))
+                    }
+                    print("  " + HomebrewUpgrader.commandLine(casks: nonAppSkipped.map(\.token), greedy: greedy))
+                    print("")
+                }
+            } else {
+                let these = skipped.count == 1 ? "this" : "these"
+                print("Not previewed — `brew upgrade` will still update \(these):")
+                for s in skipped {
+                    print(ansi.paint(skippedHead(s) + "  —  " + s.reason, .dim))
+                }
+                print("")
             }
-            print("")
         }
 
         // Summary footer.
@@ -924,12 +941,17 @@ enum PreviewCommand {
 
     /// After `applyUpgrades`: what happened, and the command for whatever is
     /// still held so it's one paste away once the person is satisfied.
-    private static func renderUpgradeOutcome(_ results: [Result], greedy: Bool, dryRun: Bool) {
+    private static func renderUpgradeOutcome(_ results: [Result],
+                                             skipped: [HomebrewCaskInventory.SkippedCask] = [],
+                                             greedy: Bool,
+                                             dryRun: Bool) {
         func tokens(_ status: UpgradeStatus) -> [String] {
             results.filter { $0.upgradeStatus == status }.compactMap { token(of: $0.target) }
         }
         let upgraded = tokens(.upgraded), failed = tokens(.failed)
         let held = tokens(.held), wouldUpgrade = tokens(.dryRun)
+        let discoveryHeld = skipped.filter(\.discoveryFailed).map(\.token)
+        let allHeld = held + discoveryHeld
         print("")
         if dryRun {
             print(wouldUpgrade.isEmpty
@@ -940,16 +962,18 @@ enum PreviewCommand {
                 print("Upgraded \(upgraded.count) cask\(plural(upgraded.count)): \(upgraded.joined(separator: ", ")).")
             }
             if !failed.isEmpty {
-                print("Failed to upgrade \(failed.count) cask\(plural(failed.count)) (see brew's output above): " +
+                print("Failed to upgrade \(failed.count) cask\(plural(failed.count)) (see details above): " +
                       failed.joined(separator: ", ") + ".")
             }
-            if upgraded.isEmpty && failed.isEmpty && held.isEmpty {
+            if upgraded.isEmpty && failed.isEmpty && allHeld.isEmpty {
                 print("Nothing to upgrade.")
             }
         }
-        if !held.isEmpty {
-            print("Held for review, not upgraded: \(held.joined(separator: ", ")).")
-            print("  to upgrade anyway: " + HomebrewUpgrader.commandLine(casks: held, greedy: greedy))
+        if !allHeld.isEmpty {
+            print("Held for review, not upgraded: \(allHeld.joined(separator: ", ")).")
+            if !held.isEmpty {
+                print("  to upgrade anyway: " + HomebrewUpgrader.commandLine(casks: held, greedy: greedy))
+            }
         }
     }
 
@@ -1117,7 +1141,8 @@ enum PreviewCommand {
     }
 
     static func emitJSON(_ results: [Result], skipped: [HomebrewCaskInventory.SkippedCask],
-                         fetched: Bool, threshold: UpgradeGate.Threshold? = nil) {
+                         fetched: Bool, threshold: UpgradeGate.Threshold? = nil,
+                         upgrading: Bool = false) {
         var entries: [JSONEntry] = results.map { r in
             var token: String?, installed: String?, available: String?, source = "installed-app"
             if case let .brewCask(t, i, a) = r.target.source {
@@ -1148,10 +1173,13 @@ enum PreviewCommand {
             } else {
                 skippedGate = nil
             }
+            let skippedUpgrade = (upgrading && threshold != nil && s.discoveryFailed)
+                ? UpgradeStatus.held.rawValue
+                : nil
             return JSONEntry(name: s.token, path: nil, source: "brew-cask", token: s.token,
                              installedVersion: s.installedVersion, availableVersion: s.availableVersion,
                              summary: nil, error: nil, skippedReason: s.reason, fetched: nil,
-                             gate: skippedGate, upgrade: nil)
+                             gate: skippedGate, upgrade: skippedUpgrade)
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]

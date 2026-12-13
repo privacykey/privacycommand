@@ -503,6 +503,28 @@ int main(void) {
         assert res.returncode == 3, (cli_args, res.returncode, res.stdout, res.stderr)
         rows = json.loads(res.stdout)
         assert len(rows) == 1 and rows[0]["token"] == "broken-app" and rows[0]["gate"]["decision"] == "held", rows
+        if cli_args[0] == "upgrade":
+            assert rows[0].get("upgrade") == "held", rows
+        else:
+            assert "upgrade" not in rows[0], rows
+
+    # Mixed discovery-held + non-app skip in human output separates them and keeps held casks out of copy-paste brew commands.
+    mixed_stub = (
+        "import json, sys\n"
+        "if sys.argv[1] == 'outdated':\n"
+        "    print(json.dumps({'formulae': [], 'casks': ["
+        "{'name': 'broken-app', 'installed_versions': ['1.0'], 'current_version': '2.0'},"
+        "{'name': 'font-inter', 'installed_versions': ['1.0'], 'current_version': '2.0'}]}))\n"
+        "elif sys.argv[1] == 'info':\n"
+        "    print(json.dumps({'casks': [{'token': 'font-inter', 'artifacts': [{'font': ['Inter.ttf']}]}]}))\n"
+    )
+    res = run_gated_brew(mixed_stub, ["upgrade", "--dry-run", "--max-risk", "medium", "--no-color"])
+    assert res.returncode == 3, (res.returncode, res.stdout, res.stderr)
+    assert "Held — couldn't inspect:" in res.stdout, res.stdout
+    assert "brew upgrade --cask font-inter\n" in res.stdout, res.stdout
+    assert "broken-app" not in [line for line in res.stdout.splitlines() if "brew upgrade --cask" in line][0], res.stdout
+    assert "Held for review, not upgraded: broken-app." in res.stdout, res.stdout
+    assert "to upgrade anyway:" not in res.stdout, res.stdout
 
     empty_stub = "import json\nprint(json.dumps({'formulae': [], 'casks': []}))\n"
     res = run_gated_brew(empty_stub, ["preview", "--fetch", "--max-risk", "medium", "--json"])
