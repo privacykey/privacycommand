@@ -96,6 +96,18 @@ public enum HomebrewUpgrader {
         }
     }
 
+    public struct RunOutcome: Sendable, Equatable {
+        /// Exit code when exited normally, or signal number when terminated by signal.
+        public let status: Int32
+        /// Non-nil when the child died from an uncaught signal (e.g. `SIGINT` / `SIGTERM`).
+        public let uncaughtSignal: Int32?
+
+        public init(status: Int32, uncaughtSignal: Int32?) {
+            self.status = status
+            self.uncaughtSignal = uncaughtSignal
+        }
+    }
+
     /// Run `brew upgrade` for `casks`, letting brew write to the given handles
     /// (the terminal normally; stderr when stdout has to stay machine-readable).
     /// stdin is inherited so a `.pkg` cask can still ask for an administrator
@@ -108,19 +120,84 @@ public enum HomebrewUpgrader {
     public static func run(casks: [String], greedy: Bool,
                            stdout: FileHandle = .standardOutput,
                            stderr: FileHandle = .standardError) throws -> Int32 {
+        try runDetailed(casks: casks, greedy: greedy, stdout: stdout, stderr: stderr).status
+    }
+
+    /// Same as `run(...)`, plus foreground-tty handoff so `.pkg` `sudo` prompts
+    /// and terminal Ctrl-C reach `brew` instead of hanging in a background
+    /// process group, optional child PID lifecycle hooks, and signal awareness.
+    public static func runDetailed(
+        casks: [String],
+        greedy: Bool,
+        stdout: FileHandle = .standardOutput,
+        stderr: FileHandle = .standardError,
+        onStart: ((Int32) -> Void)? = nil,
+        onExit: (() -> Void)? = nil
+    ) throws -> RunOutcome {
         guard let brew = HomebrewCaskInventory.brewExecutable() else {
             throw UpgradeError.brewNotFound
         }
+        return try runExecutable(
+            brew,
+            arguments: arguments(casks: casks, greedy: greedy),
+            environmentOverrides: ["HOMEBREW_NO_AUTO_UPDATE": "1"],
+            stdout: stdout,
+            stderr: stderr,
+            onStart: onStart,
+            onExit: onExit
+        )
+    }
+
+    /// Shared foreground-tty launcher (internal for PTY unit tests).
+    static func runExecutable(
+        _ executable: URL,
+        arguments: [String],
+        environmentOverrides: [String: String] = [:],
+        stdout: FileHandle = .standardOutput,
+        stderr: FileHandle = .standardError,
+        onStart: ((Int32) -> Void)? = nil,
+        onExit: (() -> Void)? = nil
+    ) throws -> RunOutcome {
         let proc = Process()
-        proc.executableURL = brew
-        proc.arguments = arguments(casks: casks, greedy: greedy)
-        var env = ProcessInfo.processInfo.environment
-        env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
-        proc.environment = env
+        proc.executableURL = executable
+        proc.arguments = arguments
+        if !environmentOverrides.isEmpty {
+            var env = ProcessInfo.processInfo.environment
+            for (k, v) in environmentOverrides { env[k] = v }
+            proc.environment = env
+        }
         proc.standardOutput = stdout
         proc.standardError = stderr
+
+        // Foundation `Process` places children in a new process group. When stdin
+        // is our controlling terminal, hand foreground control to the child's
+        // process group so `/dev/tty` prompts (e.g. `sudo` for `.pkg` casks) and
+        // terminal Ctrl-C reach the child instead of stopping it with SIGTTIN.
+        let ownPGID = getpgrp()
+        let manageTTY = isatty(STDIN_FILENO) != 0 && tcgetpgrp(STDIN_FILENO) == ownPGID
+        let previousTTOU = manageTTY ? signal(SIGTTOU, SIG_IGN) : nil
+        defer {
+            if manageTTY {
+                _ = tcsetpgrp(STDIN_FILENO, ownPGID)
+                _ = signal(SIGTTOU, previousTTOU)
+            }
+        }
+
         do { try proc.run() } catch { throw UpgradeError.launchFailed(error.localizedDescription) }
+        let pid = proc.processIdentifier
+        if manageTTY {
+            let childPGID = getpgid(pid)
+            if childPGID > 0 {
+                _ = tcsetpgrp(STDIN_FILENO, childPGID)
+                // Wake the child if it already hit SIGTTIN in the window before tcsetpgrp.
+                _ = kill(-childPGID, SIGCONT)
+            }
+        }
+        onStart?(pid)
+        defer { onExit?() }
+
         proc.waitUntilExit()
-        return proc.terminationStatus
+        let uncaught: Int32? = proc.terminationReason == .uncaughtSignal ? proc.terminationStatus : nil
+        return RunOutcome(status: proc.terminationStatus, uncaughtSignal: uncaught)
     }
 }

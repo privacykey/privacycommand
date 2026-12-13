@@ -146,6 +146,8 @@ enum InspectCommand {
                 die("Supply --app with the matching build. Reopening an incoming archive requires its saved SHA-256.")
             }
             let name = entry.path.map { URL(fileURLWithPath: $0).lastPathComponent }
+            let fetchSignals = FetchSignalGuard.install()
+            defer { fetchSignals.disarm() }
             return try await CaskArtifactFetcher.withDownloadedApp(token: token, preferredAppName: name,
                                                                     expectedSHA256: archive, inspect)
         }
