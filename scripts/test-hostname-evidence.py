@@ -518,6 +518,24 @@ int main(void) {
     res = run_gated_brew(font_stub, ["preview", "--fetch", "--max-risk", "medium", "--json"])
     assert res.returncode == 0 and "gate" not in json.loads(res.stdout)[0], (res.returncode, res.stdout, res.stderr)
 
+    # Malformed outdated JSON ({} or missing name) must fail non-zero rather than exit 0.
+    for bad_outdated in ("print('{}')\n", "import json\nprint(json.dumps({'casks': [{'name': 'ok'}, {}]}))\n"):
+        res = run_gated_brew(bad_outdated, ["preview", "--fetch", "--max-risk", "medium", "--json"])
+        assert res.returncode != 0, (bad_outdated, res.returncode, res.stdout, res.stderr)
+
+    # Opaque installer-stanza casks must be held (exit 3) under --max-risk.
+    installer_stub = (
+        "import json, sys\n"
+        "if sys.argv[1] == 'outdated':\n"
+        "    print(json.dumps({'formulae': [], 'casks': [{'name': 'opaque-installer', 'installed_versions': ['1.0'], 'current_version': '2.0'}]}))\n"
+        "elif sys.argv[1] == 'info':\n"
+        "    print(json.dumps({'casks': [{'token': 'opaque-installer', 'artifacts': [{'installer': [{'manual': 'Install.app'}]}]}]}))\n"
+    )
+    res = run_gated_brew(installer_stub, ["preview", "--fetch", "--max-risk", "medium", "--json"])
+    assert res.returncode == 3, (res.returncode, res.stdout, res.stderr)
+    rows = json.loads(res.stdout)
+    assert len(rows) == 1 and rows[0]["token"] == "opaque-installer" and rows[0]["gate"]["decision"] == "held", rows
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

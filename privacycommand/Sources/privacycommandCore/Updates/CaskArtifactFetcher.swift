@@ -124,9 +124,21 @@ public enum CaskArtifactFetcher {
     public static func resolveCachePaths(tokens: [String]) -> [String: URL] {
         guard tokens.count > 1, let brew = HomebrewCaskInventory.brewExecutable() else { return [:] }
         guard let stdout = try? HomebrewCaskInventory.runChecked(
-            brew, ["--cache", "--cask"] + tokens, timeout: 30
+            brew, ["--cache", "--cask"] + tokens, timeout: 30,
+            environmentOverrides: ["HOMEBREW_NO_AUTO_UPDATE": "1"]
         ) else { return [:] }
         return parseCachePaths(stdout, for: tokens)
+    }
+
+    /// Resolve Homebrew's cache file path for a single cask without downloading
+    /// or updating taps.
+    public static func resolveCachePath(token: String) -> URL? {
+        guard let brew = HomebrewCaskInventory.brewExecutable() else { return nil }
+        guard let stdout = try? HomebrewCaskInventory.runChecked(
+            brew, ["--cache", "--cask", token], timeout: 30,
+            environmentOverrides: ["HOMEBREW_NO_AUTO_UPDATE": "1"]
+        ) else { return nil }
+        return parseCachePath(stdout)
     }
 
     // MARK: - Scoped download + acquire + guaranteed cleanup

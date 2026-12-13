@@ -18,29 +18,68 @@ public enum HomebrewUpgrader {
         (["brew"] + arguments(casks: casks, greedy: greedy)).joined(separator: " ")
     }
 
+    /// True when `value` is a 64-character ASCII hexadecimal SHA-256 digest
+    /// (as opposed to `nil`, empty, or `"no_check"`).
+    public static func isPinnedSHA256(_ value: String?) -> Bool {
+        guard let value, value.utf8.count == 64 else { return false }
+        return value.utf8.allSatisfy {
+            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+        }
+    }
+
     /// Confirm that Homebrew's current metadata for `token` still matches the
-    /// version and checksum that were analyzed. Returns `nil` when unchanged,
-    /// or a plain-language reason to abort the install.
+    /// version and checksum that were analyzed. Fails closed when expected or
+    /// current metadata is missing. Returns `nil` when unchanged, or a
+    /// plain-language reason to abort the install.
     public static func verifyIdentity(
         token: String,
         expectedVersion: String?,
         expectedSHA256: String?,
         current: HomebrewCaskInventory.CaskIdentity?
     ) -> String? {
+        guard let expectedVersion, !expectedVersion.isEmpty else {
+            return "Refusing to upgrade \(token): missing expected cask version from analysis."
+        }
+        guard let expectedSHA256, !expectedSHA256.isEmpty else {
+            return "Refusing to upgrade \(token): missing expected cask checksum metadata from analysis."
+        }
         guard let current else {
             return "Refusing to upgrade \(token): `brew info` returned no metadata immediately before install."
         }
-        if let expectedVersion, !expectedVersion.isEmpty {
-            let actualVersion = current.version ?? ""
-            if actualVersion != expectedVersion {
-                return "Refusing to upgrade \(token): Homebrew cask version changed from \(expectedVersion) to \(actualVersion.isEmpty ? "unknown" : actualVersion) since analysis."
-            }
+        guard let actualVersion = current.version, !actualVersion.isEmpty else {
+            return "Refusing to upgrade \(token): Homebrew cask version changed from \(expectedVersion) to unknown since analysis."
         }
-        if let expectedSHA256, !expectedSHA256.isEmpty {
-            let actualSHA256 = current.sha256 ?? ""
-            if actualSHA256.lowercased() != expectedSHA256.lowercased() {
-                return "Refusing to upgrade \(token): Homebrew cask SHA-256 changed since analysis."
-            }
+        if actualVersion != expectedVersion {
+            return "Refusing to upgrade \(token): Homebrew cask version changed from \(expectedVersion) to \(actualVersion) since analysis."
+        }
+        guard let actualSHA256 = current.sha256, !actualSHA256.isEmpty else {
+            return "Refusing to upgrade \(token): Homebrew cask SHA-256 is missing immediately before install."
+        }
+        if actualSHA256.lowercased() != expectedSHA256.lowercased() {
+            return "Refusing to upgrade \(token): Homebrew cask SHA-256 changed since analysis."
+        }
+        return nil
+    }
+
+    /// For unpinned (`:no_check`) casks, confirm that Homebrew's on-disk cache
+    /// file still matches the SHA-256 of the private copy that passed analysis.
+    /// Returns `nil` when verified, or a plain-language reason to abort.
+    public static func verifyUnpinnedCacheFile(
+        token: String,
+        cacheFile: URL?,
+        analyzedSHA256: String?
+    ) -> String? {
+        guard let analyzedSHA256, isPinnedSHA256(analyzedSHA256) else {
+            return "Refusing to upgrade unpinned cask \(token): analyzed archive SHA-256 is unavailable."
+        }
+        guard let cacheFile else {
+            return "Refusing to upgrade unpinned cask \(token): couldn't locate Homebrew's cached download."
+        }
+        guard let actualSHA256 = try? ProvenanceReader.sha256(of: cacheFile) else {
+            return "Refusing to upgrade unpinned cask \(token): cached download is missing or unreadable before install."
+        }
+        if actualSHA256.lowercased() != analyzedSHA256.lowercased() {
+            return "Refusing to upgrade unpinned cask \(token): cached download changed since analysis."
         }
         return nil
     }

@@ -36,6 +36,36 @@ final class HomebrewCaskInventoryTests: XCTestCase {
         XCTAssertTrue(try HomebrewCaskInventory.parseOutdated(json).isEmpty)
     }
 
+    func testParseOutdatedRejectsMalformedPayloads() {
+        let badPayloads = [
+            "{}",
+            "[]",
+            #"{"casks":"not-an-array"}"#,
+            #"{"casks":[{}]}"#,
+            #"{"casks":[{"name":""}]}"#,
+            #"{"casks":[{"name":"valid","current_version":"2.0"},{"current_version":"3.0"}]}"#,
+        ]
+        for raw in badPayloads {
+            XCTAssertThrowsError(try HomebrewCaskInventory.parseOutdated(Data(raw.utf8)),
+                                 "Expected malformed payload to throw: \(raw)")
+        }
+    }
+
+    func testResolveInstalledAppMarksInstallerCasksAsDiscoveryFailed() {
+        switch HomebrewCaskInventory.resolveInstalledApp(.other(kinds: ["installer"]), token: "opaque") {
+        case .failure(let err):
+            XCTAssertTrue(err.discoveryFailed)
+        case .success:
+            XCTFail("Expected installer cask to fail resolution")
+        }
+        switch HomebrewCaskInventory.resolveInstalledApp(.other(kinds: ["font"]), token: "font-inter") {
+        case .failure(let err):
+            XCTAssertFalse(err.discoveryFailed)
+        case .success:
+            XCTFail("Expected font cask to skip resolution")
+        }
+    }
+
     func testParseCaskIdentitiesExtractsVersionAndSHA256() {
         let json = """
         {

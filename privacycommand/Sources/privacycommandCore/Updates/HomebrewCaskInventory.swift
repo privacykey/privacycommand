@@ -134,11 +134,14 @@ public struct HomebrewCaskInventory: Sendable {
 
     public enum InventoryError: Error, LocalizedError {
         case brewNotFound
+        case malformedOutdatedJSON(String)
 
         public var errorDescription: String? {
             switch self {
             case .brewNotFound:
                 return "Homebrew (`brew`) not found under /opt/homebrew, /usr/local, or $HOMEBREW_PREFIX. Install Homebrew, or use `--all-apps` to preview installed apps directly."
+            case .malformedOutdatedJSON(let detail):
+                return "Couldn't parse `brew outdated --json=v2`: \(detail)."
             }
         }
     }
@@ -147,18 +150,31 @@ public struct HomebrewCaskInventory: Sendable {
 
     /// Parse `brew outdated --cask --json=v2`. Pinned casks are skipped: a
     /// `brew upgrade` won't touch them, so they don't belong in the preview.
+    /// Rejects malformed top-level payloads or entries lacking a string `name`
+    /// so unusable `brew` output cannot masquerade as an up-to-date fleet.
     public static func parseOutdated(_ json: Data) throws -> [OutdatedCask] {
-        let root = try JSONSerialization.jsonObject(with: json) as? [String: Any] ?? [:]
-        let casks = root["casks"] as? [[String: Any]] ?? []
-        return casks.compactMap { entry in
-            guard let token = entry["name"] as? String else { return nil }
-            if entry["pinned"] as? Bool == true { return nil }
+        guard let root = try JSONSerialization.jsonObject(with: json) as? [String: Any] else {
+            throw InventoryError.malformedOutdatedJSON("expected a JSON object")
+        }
+        guard let rawCasks = root["casks"] as? [Any] else {
+            throw InventoryError.malformedOutdatedJSON("missing or invalid `casks` array")
+        }
+        var out: [OutdatedCask] = []
+        out.reserveCapacity(rawCasks.count)
+        for item in rawCasks {
+            guard let entry = item as? [String: Any],
+                  let token = entry["name"] as? String,
+                  !token.isEmpty else {
+                throw InventoryError.malformedOutdatedJSON("cask entry is missing a valid `name`")
+            }
+            if entry["pinned"] as? Bool == true { continue }
             let installed = (entry["installed_versions"] as? [String])?.first
             let available = entry["current_version"] as? String
-            return OutdatedCask(token: token,
-                                installedVersion: installed,
-                                availableVersion: available)
+            out.append(OutdatedCask(token: token,
+                                    installedVersion: installed,
+                                    availableVersion: available))
         }
+        return out
     }
 
     /// Parse the outdated **formulae** from `brew outdated --json=v2` (pinned
@@ -463,7 +479,9 @@ public struct HomebrewCaskInventory: Sendable {
             }
             return .success(ResolvedApp(app: app, pkgPath: pkgPath))
         case .other(let kinds):
-            return .failure(Unresolved(reason: skipReason(forKinds: kinds), discoveryFailed: false))
+            return .failure(Unresolved(
+                reason: skipReason(forKinds: kinds),
+                discoveryFailed: kinds.contains("installer")))
         }
     }
 

@@ -93,9 +93,13 @@ enum PreviewCommand {
     `brew upgrade --cask <token>` for each cleared cask — with brew's auto-update
     off for that step, so it installs the build it just analyzed — and leaves
     the held ones alone. A cask whose incoming build couldn't be fetched or
-    analyzed is always held. Casks that install no app (command-line tools,
-    fonts) and outdated formulae aren't analyzed and aren't upgraded; the
-    footer lists them with the brew command to run yourself.
+    analyzed (including metadata failures, missing apps, or opaque `installer`
+    stanzas) is always held. Before installing an unpinned (`:no_check` / `:latest`)
+    cask, the cached download is re-hashed against the analyzed copy, though
+    Homebrew may still re-download mutable upstream files during `brew upgrade`.
+    Casks that install no app (command-line tools, fonts) and outdated formulae
+    aren't analyzed and aren't upgraded; the footer lists them with the brew
+    command to run yourself.
 
     exit codes: 0 everything cleared and upgraded · 1 a brew upgrade failed
                 · 2 bad arguments · 3 one or more casks are held for review
@@ -768,6 +772,25 @@ enum PreviewCommand {
                 results[i].upgradeStatus = .failed
                 anyFailed = true
                 continue
+            }
+            if !HomebrewUpgrader.isPinnedSHA256(results[i].target.declaredSHA256) {
+                let analyzedSHA256: String?
+                if case .analyzed(let d)? = results[i].fetched {
+                    analyzedSHA256 = d.diff.right.artifactSHA256
+                } else {
+                    analyzedSHA256 = nil
+                }
+                let cacheURL = CaskArtifactFetcher.resolveCachePath(token: token)
+                if let mismatch = HomebrewUpgrader.verifyUnpinnedCacheFile(
+                    token: token,
+                    cacheFile: cacheURL,
+                    analyzedSHA256: analyzedSHA256
+                ) {
+                    FileHandle.standardError.write(Data("\(mismatch)\n".utf8))
+                    results[i].upgradeStatus = .failed
+                    anyFailed = true
+                    continue
+                }
             }
             let command = HomebrewUpgrader.commandLine(casks: [token], greedy: greedy)
             if json {
