@@ -372,7 +372,9 @@ public struct HomebrewCaskInventory: Sendable {
         if outdated.isEmpty {
             var greedyOnly: [String] = []
             if !greedy { progress?("Checking for casks that only update with --greedy") }
-            if !greedy, let greedyJSON = try? Self.run(brew, ["outdated", "--cask", "--greedy", "--json=v2"]),
+            if !greedy, let greedyJSON = try? Self.run(
+                brew, ["outdated", "--cask", "--greedy", "--json=v2"],
+                environmentOverrides: ["HOMEBREW_NO_AUTO_UPDATE": "1"]),
                let all = try? Self.parseOutdated(greedyJSON) {
                 greedyOnly = all.map(\.token)
             }
@@ -397,7 +399,9 @@ public struct HomebrewCaskInventory: Sendable {
             brewGroup.enter()
             brewQueue.async {
                 defer { brewGroup.leave() }
-                if let greedyJSON = try? Self.run(brew, ["outdated", "--cask", "--greedy", "--json=v2"]),
+                if let greedyJSON = try? Self.run(
+                    brew, ["outdated", "--cask", "--greedy", "--json=v2"],
+                    environmentOverrides: ["HOMEBREW_NO_AUTO_UPDATE": "1"]),
                    let all = try? Self.parseOutdated(greedyJSON) {
                     let filtered = all.map(\.token).filter { !regularTokens.contains($0) }
                     brewBox.lock.withLock { brewBox.greedyOnly = filtered }
@@ -408,7 +412,9 @@ public struct HomebrewCaskInventory: Sendable {
         brewQueue.async {
             defer { brewGroup.leave() }
             do {
-                let data = try Self.run(brew, ["info", "--cask", "--json=v2"] + tokens)
+                let data = try Self.run(
+                    brew, ["info", "--cask", "--json=v2"] + tokens,
+                    environmentOverrides: ["HOMEBREW_NO_AUTO_UPDATE": "1"])
                 brewBox.lock.withLock { brewBox.infoJSON = data }
             } catch {
                 brewBox.lock.withLock { brewBox.infoError = error }
@@ -570,10 +576,16 @@ public struct HomebrewCaskInventory: Sendable {
     /// progress/warnings there that would only muddy the JSON). Best-effort:
     /// a non-zero exit is NOT an error here — callers that need the data even
     /// when brew grumbles (the `outdated`/`info` JSON parsers) use this.
-    static func run(_ executable: URL, _ args: [String], timeout: TimeInterval = 120) throws -> Data {
+    static func run(_ executable: URL, _ args: [String], timeout: TimeInterval = 120,
+                    environmentOverrides: [String: String] = [:]) throws -> Data {
         let proc = Process()
         proc.executableURL = executable
         proc.arguments = args
+        if !environmentOverrides.isEmpty {
+            var env = ProcessInfo.processInfo.environment
+            for (k, v) in environmentOverrides { env[k] = v }
+            proc.environment = env
+        }
         let stdout = Pipe()
         proc.standardOutput = stdout
         proc.standardError = FileHandle.nullDevice
@@ -698,6 +710,7 @@ public struct HomebrewCaskInventory: Sendable {
         maxWallTimeout: TimeInterval = 3600,
         pollInterval: TimeInterval = 2,
         cancelFlag: CancelFlag? = nil,
+        environmentOverrides: [String: String] = [:],
         progressProbe: @escaping @Sendable () -> Int64
     ) throws -> Data {
         if cancelFlag?.isCancelled == true {
@@ -706,6 +719,11 @@ public struct HomebrewCaskInventory: Sendable {
         let proc = Process()
         proc.executableURL = executable
         proc.arguments = args
+        if !environmentOverrides.isEmpty {
+            var env = ProcessInfo.processInfo.environment
+            for (k, v) in environmentOverrides { env[k] = v }
+            proc.environment = env
+        }
         let outPipe = Pipe(), errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe

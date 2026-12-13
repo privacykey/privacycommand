@@ -200,7 +200,7 @@ public struct StaticAnalyzer {
                 $0.standardizedFileURL.resolvingSymlinksInPath().path != resolvedMainPath
             }
             let sortedEmbedded = embeddedMachOs.sorted { $0.path < $1.path }
-            let secretFiles = ([mainExec] + embeddedMachOs).map { (url: $0, label: bundleRelative($0)) }
+            let secretFiles = ([mainExec] + sortedEmbedded).map { (url: $0, label: bundleRelative($0)) }
 
             // Sub-lane 9a: Secrets across main + embedded executables (no wall-clock deadline).
             group.enter()

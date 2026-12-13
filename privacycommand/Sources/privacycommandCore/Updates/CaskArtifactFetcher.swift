@@ -228,7 +228,9 @@ public enum CaskArtifactFetcher {
         } else {
             let cacheData: Data
             do {
-                cacheData = try HomebrewCaskInventory.runChecked(brew, ["--cache", "--cask", token], timeout: 30)
+                cacheData = try HomebrewCaskInventory.runChecked(
+                    brew, ["--cache", "--cask", token], timeout: 30,
+                    environmentOverrides: ["HOMEBREW_NO_AUTO_UPDATE": "1"])
             } catch HomebrewCaskInventory.RunError.launchFailed {
                 throw FetchError.brewNotFound      // brew vanished/became non-executable mid-run
             } catch {
@@ -261,7 +263,8 @@ public enum CaskArtifactFetcher {
                 stallTimeout: 180,
                 maxWallTimeout: 3600,
                 pollInterval: 2,
-                cancelFlag: cancelFlag
+                cancelFlag: cancelFlag,
+                environmentOverrides: ["HOMEBREW_NO_AUTO_UPDATE": "1"]
             ) {
                 let fm = FileManager.default
                 let pSize = (try? fm.attributesOfItem(atPath: partial.path))?[.size] as? Int64 ?? 0
