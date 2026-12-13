@@ -36,6 +36,60 @@ final class HomebrewCaskInventoryTests: XCTestCase {
         XCTAssertTrue(try HomebrewCaskInventory.parseOutdated(json).isEmpty)
     }
 
+    func testParseOutdatedRejectsMalformedPayloads() {
+        let badPayloads = [
+            "{}",
+            "[]",
+            #"{"casks":"not-an-array"}"#,
+            #"{"casks":[{}]}"#,
+            #"{"casks":[{"name":""}]}"#,
+            #"{"casks":[{"name":"valid","current_version":"2.0"},{"current_version":"3.0"}]}"#,
+        ]
+        for raw in badPayloads {
+            XCTAssertThrowsError(try HomebrewCaskInventory.parseOutdated(Data(raw.utf8)),
+                                 "Expected malformed payload to throw: \(raw)")
+        }
+    }
+
+    func testResolveInstalledAppMarksInstallerCasksAsDiscoveryFailed() {
+        switch HomebrewCaskInventory.resolveInstalledApp(.other(kinds: ["installer"]), token: "opaque") {
+        case .failure(let err):
+            XCTAssertTrue(err.discoveryFailed)
+        case .success:
+            XCTFail("Expected installer cask to fail resolution")
+        }
+        switch HomebrewCaskInventory.resolveInstalledApp(.other(kinds: ["font"]), token: "font-inter") {
+        case .failure(let err):
+            XCTAssertFalse(err.discoveryFailed)
+        case .success:
+            XCTFail("Expected font cask to skip resolution")
+        }
+    }
+
+    func testParseInstallKindsHoldsMixedAppOrPkgWithInstaller() {
+        let json = """
+        {
+          "casks": [
+            {"token":"app-plus-installer","artifacts":[{"app":["Foo.app"]},{"installer":[{"manual":"Setup.app"}]}]},
+            {"token":"pkg-plus-installer","artifacts":[{"pkg":["Foo.pkg"]},{"installer":[{"script":{"executable":"install.sh"}}]}]}
+          ]
+        }
+        """.data(using: .utf8)!
+        let kinds = HomebrewCaskInventory.parseInstallKinds(json)
+        for token in ["app-plus-installer", "pkg-plus-installer"] {
+            guard case .other(let artifactKinds)? = kinds[token] else {
+                return XCTFail("Expected \(token) to classify as .other(installer), got \(String(describing: kinds[token]))")
+            }
+            XCTAssertTrue(artifactKinds.contains("installer"), "Expected installer kind for \(token)")
+            switch HomebrewCaskInventory.resolveInstalledApp(kinds[token], token: token) {
+            case .failure(let err):
+                XCTAssertTrue(err.discoveryFailed, "Expected \(token) to mark discoveryFailed")
+            case .success:
+                XCTFail("Expected \(token) to fail resolution")
+            }
+        }
+    }
+
     func testParseCaskIdentitiesExtractsVersionAndSHA256() {
         let json = """
         {

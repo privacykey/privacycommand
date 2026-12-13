@@ -320,6 +320,7 @@ public actor VMGuestSession {
             finishStreams()
             return
         }
+        guard !didFinish else { return }
         startReceiveLoop()
     }
 
@@ -329,10 +330,16 @@ public actor VMGuestSession {
             do {
                 decoded = try GuestWireCodec.decodeOne(from: readBuffer, decoder: decoder)
             } catch {
-                // Stream desync (frame-too-large). Drop the connection rather
-                // than spin on a corrupt buffer.
-                deliver(.agentError("Protocol desync: \(error.localizedDescription)"))
+                // Stream desync (frame-too-large or corrupt JSON). Fail pending
+                // continuations and tear down the connection rather than keep reading.
+                let reason = "Protocol desync: \(error.localizedDescription)"
+                deliver(.agentError(reason))
                 readBuffer.removeAll()
+                failHandshakeIfPending(SessionError.unreachable(reason))
+                failDecompileIfPending(SessionError.unreachable(reason))
+                finishStreams()
+                connection?.cancel()
+                connection = nil
                 return
             }
             guard let decoded else { return }   // need more bytes

@@ -179,18 +179,24 @@ final class HelperToolService: NSObject, HelperToolProtocol {
 
         // Drain stdout and stderr concurrently while sfltool runs so large
         // BTM databases (>64 KB) cannot fill the pipe buffer and deadlock.
+        final class PipeStore: @unchecked Sendable {
+            let lock = NSLock()
+            var outData = Data()
+            var errData = Data()
+        }
+        let store = PipeStore()
         let drainQueue = DispatchQueue(label: "privacycommand.sfltool.drain", attributes: .concurrent)
         let group = DispatchGroup()
-        var outData = Data()
-        var errData = Data()
         group.enter()
         drainQueue.async {
-            outData = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+            let data = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+            store.lock.withLock { store.outData = data }
             group.leave()
         }
         group.enter()
         drainQueue.async {
-            errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+            let data = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+            store.lock.withLock { store.errData = data }
             group.leave()
         }
 
@@ -203,12 +209,19 @@ final class HelperToolService: NSObject, HelperToolProtocol {
             }
             task.waitUntilExit()
         }
-        _ = group.wait(timeout: .now() + 2)
+        let drainResult = group.wait(timeout: .now() + 2)
 
         if timedOut {
             reply(nil, "sfltool dumpbtm timed out after 8s")
             return
         }
+        guard drainResult == .success else {
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+            reply(nil, "sfltool dumpbtm output drain timed out")
+            return
+        }
+        let (outData, errData) = store.lock.withLock { (store.outData, store.errData) }
         if !outData.isEmpty {
             reply(String(decoding: outData, as: UTF8.self), nil)
         } else {

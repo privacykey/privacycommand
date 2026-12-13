@@ -93,9 +93,13 @@ enum PreviewCommand {
     `brew upgrade --cask <token>` for each cleared cask — with brew's auto-update
     off for that step, so it installs the build it just analyzed — and leaves
     the held ones alone. A cask whose incoming build couldn't be fetched or
-    analyzed is always held. Casks that install no app (command-line tools,
-    fonts) and outdated formulae aren't analyzed and aren't upgraded; the
-    footer lists them with the brew command to run yourself.
+    analyzed (including metadata failures, missing apps, or opaque `installer`
+    stanzas) is always held. Before installing an unpinned (`:no_check` / `:latest`)
+    cask, the cached download is re-hashed against the analyzed copy, though
+    Homebrew may still re-download mutable upstream files during `brew upgrade`.
+    Casks that install no app (command-line tools, fonts) and outdated formulae
+    aren't analyzed and aren't upgraded; the footer lists them with the brew
+    command to run yourself.
 
     exit codes: 0 everything cleared and upgraded · 1 a brew upgrade failed
                 · 2 bad arguments · 3 one or more casks are held for review
@@ -260,24 +264,11 @@ enum PreviewCommand {
                               version: versionColumn(t), status: "queued")
         })
 
-        // Install SIGINT/SIGTERM cleanup handlers when fetching archives so
+        // Install SIGINT/SIGTERM cleanup handlers during fetch/extraction so
         // Ctrl-C detaches mounted DMGs and removes private temp dirs cleanly.
-        var signalSources: [DispatchSourceSignal] = []
-        if fetch {
-            let signalQueue = DispatchQueue(label: "privacycommand.cli.signal")
-            for sig in [SIGINT, SIGTERM] {
-                signal(sig, SIG_IGN)
-                let src = DispatchSource.makeSignalSource(signal: sig, queue: signalQueue)
-                src.setEventHandler {
-                    board.stop()
-                    FetchCleanupRegistry.shared.cleanupAllSynchronously()
-                    _exit(128 + sig)
-                }
-                src.resume()
-                signalSources.append(src)
-            }
-        }
-        defer { signalSources.forEach { $0.cancel() } }
+        // Disarmed as soon as fetching finishes so `brew upgrade` is never
+        // aborted mid-install by `_exit`.
+        let fetchSignals = fetch ? FetchSignalGuard.install { board.stop() } : nil
 
         // Resolve all cask cache paths in a single batched `brew --cache` call
         // (saving one Ruby/Homebrew startup per cask).
@@ -328,6 +319,7 @@ enum PreviewCommand {
             for idx in results.indices { results[idx].installedReport = nil }
         }
         board.stop()
+        fetchSignals?.disarm()
 
         // 4. Gate: decide cleared / held per cask.
         if let threshold {
@@ -351,24 +343,33 @@ enum PreviewCommand {
         //    the document can carry each cask's final status. (`Result` is a
         //    value type, so the shown subset is taken after that pass.)
         var brewFailed = false
+        var interruptedSignal: Int32? = nil
         if json {
             if upgrade, threshold != nil {
-                brewFailed = applyUpgrades(&results, greedy: greedy, dryRun: dryRun,
-                                           askAboutHeld: false, json: true)
+                let outcome = applyUpgrades(&results, greedy: greedy, dryRun: dryRun,
+                                            askAboutHeld: false, json: true)
+                brewFailed = outcome.anyFailed
+                interruptedSignal = outcome.interruptedSignal
             }
             emitJSON(results.filter(shouldShow), skipped: scan?.skipped ?? [],
-                     fetched: fetch, threshold: threshold)
+                     fetched: fetch, threshold: threshold, upgrading: upgrade)
         } else {
             render(all: results, shown: results.filter(shouldShow), scan: scan,
                    fetched: fetch, threshold: threshold, willUpgrade: upgrade, greedy: greedy, ansi: ansi)
             if upgrade, threshold != nil {
                 let interactive = !noInput && isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0
-                brewFailed = applyUpgrades(&results, greedy: greedy, dryRun: dryRun,
-                                           askAboutHeld: interactive, json: false, ansi: ansi)
-                renderUpgradeOutcome(results, greedy: greedy, dryRun: dryRun)
+                let outcome = applyUpgrades(&results, greedy: greedy, dryRun: dryRun,
+                                            askAboutHeld: interactive, json: false, ansi: ansi)
+                brewFailed = outcome.anyFailed
+                interruptedSignal = outcome.interruptedSignal
+                renderUpgradeOutcome(results, skipped: scan?.skipped ?? [],
+                                     greedy: greedy, dryRun: dryRun)
             }
         }
 
+        if let sig = interruptedSignal {
+            exit(128 + sig)
+        }
         exit(exitStatus(results, skipped: scan?.skipped ?? [],
                         gated: threshold != nil, brewFailed: brewFailed))
     }
@@ -707,12 +708,18 @@ enum PreviewCommand {
         }
     }
 
+    struct ApplyOutcome {
+        let anyFailed: Bool
+        let interruptedSignal: Int32?
+    }
+
     /// `upgrade --max-risk`: on a terminal, ask about each held cask; then run
     /// `brew upgrade --cask <token>` for every cleared or accepted cask, one at
     /// a time so each cask gets an honest status. Records the status on each
-    /// result; returns true if any brew run failed.
+    /// result; stops cleanly and forwards signals to the active `brew` child on
+    /// `SIGINT`/`SIGTERM`.
     static func applyUpgrades(_ results: inout [Result], greedy: Bool, dryRun: Bool,
-                              askAboutHeld: Bool, json: Bool, ansi: Ansi = Ansi(enabled: false)) -> Bool {
+                              askAboutHeld: Bool, json: Bool, ansi: Ansi = Ansi(enabled: false)) -> ApplyOutcome {
         var toUpgrade: [Int] = []
         for i in results.indices {
             guard let d = results[i].decision, token(of: results[i].target) != nil else { continue }
@@ -743,11 +750,19 @@ enum PreviewCommand {
 
         if dryRun {
             for i in toUpgrade { results[i].upgradeStatus = .dryRun }
-            return false
+            return ApplyOutcome(anyFailed: false, interruptedSignal: nil)
         }
 
+        let upgradeSignals = UpgradeSignalGuard.install()
+        defer { upgradeSignals.disarm() }
+
         var anyFailed = false
+        var interruptedSignal: Int32? = nil
         for i in toUpgrade {
+            if let sig = upgradeSignals.interruptedSignal {
+                interruptedSignal = sig
+                break
+            }
             guard case let .brewCask(token, _, expectedVersion) = results[i].target.source else { continue }
             do {
                 let current = try HomebrewCaskInventory.currentCaskIdentity(token: token)
@@ -769,6 +784,29 @@ enum PreviewCommand {
                 anyFailed = true
                 continue
             }
+            if !HomebrewUpgrader.isPinnedSHA256(results[i].target.declaredSHA256) {
+                let analyzedSHA256: String?
+                if case .analyzed(let d)? = results[i].fetched {
+                    analyzedSHA256 = d.diff.right.artifactSHA256
+                } else {
+                    analyzedSHA256 = nil
+                }
+                let cacheURL = CaskArtifactFetcher.resolveCachePath(token: token)
+                if let mismatch = HomebrewUpgrader.verifyUnpinnedCacheFile(
+                    token: token,
+                    cacheFile: cacheURL,
+                    analyzedSHA256: analyzedSHA256
+                ) {
+                    FileHandle.standardError.write(Data("\(mismatch)\n".utf8))
+                    results[i].upgradeStatus = .failed
+                    anyFailed = true
+                    continue
+                }
+            }
+            if let sig = upgradeSignals.interruptedSignal {
+                interruptedSignal = sig
+                break
+            }
             let command = HomebrewUpgrader.commandLine(casks: [token], greedy: greedy)
             if json {
                 FileHandle.standardError.write(Data("Running \(command)\n".utf8))
@@ -779,10 +817,21 @@ enum PreviewCommand {
             do {
                 // In JSON mode brew's stdout is rerouted to stderr so the
                 // document on stdout stays parseable.
-                let status = try HomebrewUpgrader.run(casks: [token], greedy: greedy,
-                                                      stdout: json ? .standardError : .standardOutput)
-                results[i].upgradeStatus = status == 0 ? .upgraded : .failed
-                if status != 0 { anyFailed = true }
+                let outcome = try HomebrewUpgrader.runDetailed(
+                    casks: [token],
+                    greedy: greedy,
+                    stdout: json ? .standardError : .standardOutput,
+                    onStart: { upgradeSignals.setActiveChild($0) },
+                    onExit: { upgradeSignals.clearActiveChild() }
+                )
+                if let sig = outcome.interruptSignal ?? upgradeSignals.interruptedSignal {
+                    results[i].upgradeStatus = .failed
+                    anyFailed = true
+                    interruptedSignal = sig
+                    break
+                }
+                results[i].upgradeStatus = outcome.status == 0 ? .upgraded : .failed
+                if outcome.status != 0 { anyFailed = true }
             } catch {
                 let why = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 FileHandle.standardError.write(Data("\(why)\n".utf8))
@@ -790,7 +839,10 @@ enum PreviewCommand {
                 anyFailed = true
             }
         }
-        return anyFailed
+        return ApplyOutcome(
+            anyFailed: anyFailed,
+            interruptedSignal: interruptedSignal ?? upgradeSignals.interruptedSignal
+        )
     }
 
     // MARK: - Human rendering
@@ -837,25 +889,41 @@ enum PreviewCommand {
         }
 
         if let skipped = scan?.skipped, !skipped.isEmpty {
-            let these = skipped.count == 1 ? "this" : "these"
-            print(threshold == nil
-                  ? "Not previewed — `brew upgrade` will still update \(these):"
-                  : "Not analyzed, so not upgraded here — update \(these) yourself:")
-            for s in skipped {
+            func skippedHead(_ s: HomebrewCaskInventory.SkippedCask) -> String {
                 var head = "  – \(s.token)"
                 if let i = s.installedVersion, let a = s.availableVersion {
                     head += "  \(displayVersion(i)) → \(displayVersion(a))"
                 }
-                if threshold != nil && s.discoveryFailed {
-                    print(ansi.paint(head + "  —  held: " + s.reason, .red))
-                } else {
-                    print(ansi.paint(head + "  —  " + s.reason, .dim))
-                }
+                return head
             }
+
             if threshold != nil {
-                print("  " + HomebrewUpgrader.commandLine(casks: skipped.map(\.token), greedy: greedy))
+                let discoveryHeld = skipped.filter(\.discoveryFailed)
+                let nonAppSkipped = skipped.filter { !$0.discoveryFailed }
+                if !discoveryHeld.isEmpty {
+                    print(ansi.paint("Held — couldn't inspect:", .red))
+                    for s in discoveryHeld {
+                        print(ansi.paint(skippedHead(s) + "  —  " + s.reason, .red))
+                    }
+                    print("")
+                }
+                if !nonAppSkipped.isEmpty {
+                    let these = nonAppSkipped.count == 1 ? "this" : "these"
+                    print("Not analyzed, so not upgraded here — update \(these) yourself:")
+                    for s in nonAppSkipped {
+                        print(ansi.paint(skippedHead(s) + "  —  " + s.reason, .dim))
+                    }
+                    print("  " + HomebrewUpgrader.commandLine(casks: nonAppSkipped.map(\.token), greedy: greedy))
+                    print("")
+                }
+            } else {
+                let these = skipped.count == 1 ? "this" : "these"
+                print("Not previewed — `brew upgrade` will still update \(these):")
+                for s in skipped {
+                    print(ansi.paint(skippedHead(s) + "  —  " + s.reason, .dim))
+                }
+                print("")
             }
-            print("")
         }
 
         // Summary footer.
@@ -901,12 +969,17 @@ enum PreviewCommand {
 
     /// After `applyUpgrades`: what happened, and the command for whatever is
     /// still held so it's one paste away once the person is satisfied.
-    private static func renderUpgradeOutcome(_ results: [Result], greedy: Bool, dryRun: Bool) {
+    private static func renderUpgradeOutcome(_ results: [Result],
+                                             skipped: [HomebrewCaskInventory.SkippedCask] = [],
+                                             greedy: Bool,
+                                             dryRun: Bool) {
         func tokens(_ status: UpgradeStatus) -> [String] {
             results.filter { $0.upgradeStatus == status }.compactMap { token(of: $0.target) }
         }
         let upgraded = tokens(.upgraded), failed = tokens(.failed)
         let held = tokens(.held), wouldUpgrade = tokens(.dryRun)
+        let discoveryHeld = skipped.filter(\.discoveryFailed).map(\.token)
+        let allHeld = held + discoveryHeld
         print("")
         if dryRun {
             print(wouldUpgrade.isEmpty
@@ -917,16 +990,18 @@ enum PreviewCommand {
                 print("Upgraded \(upgraded.count) cask\(plural(upgraded.count)): \(upgraded.joined(separator: ", ")).")
             }
             if !failed.isEmpty {
-                print("Failed to upgrade \(failed.count) cask\(plural(failed.count)) (see brew's output above): " +
+                print("Failed to upgrade \(failed.count) cask\(plural(failed.count)) (see details above): " +
                       failed.joined(separator: ", ") + ".")
             }
-            if upgraded.isEmpty && failed.isEmpty && held.isEmpty {
+            if upgraded.isEmpty && failed.isEmpty && allHeld.isEmpty {
                 print("Nothing to upgrade.")
             }
         }
-        if !held.isEmpty {
-            print("Held for review, not upgraded: \(held.joined(separator: ", ")).")
-            print("  to upgrade anyway: " + HomebrewUpgrader.commandLine(casks: held, greedy: greedy))
+        if !allHeld.isEmpty {
+            print("Held for review, not upgraded: \(allHeld.joined(separator: ", ")).")
+            if !held.isEmpty {
+                print("  to upgrade anyway: " + HomebrewUpgrader.commandLine(casks: held, greedy: greedy))
+            }
         }
     }
 
@@ -1094,7 +1169,8 @@ enum PreviewCommand {
     }
 
     static func emitJSON(_ results: [Result], skipped: [HomebrewCaskInventory.SkippedCask],
-                         fetched: Bool, threshold: UpgradeGate.Threshold? = nil) {
+                         fetched: Bool, threshold: UpgradeGate.Threshold? = nil,
+                         upgrading: Bool = false) {
         var entries: [JSONEntry] = results.map { r in
             var token: String?, installed: String?, available: String?, source = "installed-app"
             if case let .brewCask(t, i, a) = r.target.source {
@@ -1125,10 +1201,13 @@ enum PreviewCommand {
             } else {
                 skippedGate = nil
             }
+            let skippedUpgrade = (upgrading && threshold != nil && s.discoveryFailed)
+                ? UpgradeStatus.held.rawValue
+                : nil
             return JSONEntry(name: s.token, path: nil, source: "brew-cask", token: s.token,
                              installedVersion: s.installedVersion, availableVersion: s.availableVersion,
                              summary: nil, error: nil, skippedReason: s.reason, fetched: nil,
-                             gate: skippedGate, upgrade: nil)
+                             gate: skippedGate, upgrade: skippedUpgrade)
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -1229,5 +1308,142 @@ enum UpgradeAudit {
         StaticAnalyzer(upgradeCache: UpgradeScanCache.forCLI(allowRead: reuseBaseline) { _ in
             UpgradeTrace.emit("cache-hit", token: token, side: side)
         })
+    }
+}
+
+/// Scoped `SIGINT`/`SIGTERM` handler for fetch/extraction phases: stops child
+/// helpers, detaches mounted DMGs, removes private temp dirs, and exits `128 + sig`.
+/// Serialized on its signal queue so `disarm()` guarantees no handler can race
+/// into the `brew upgrade` phase.
+final class FetchSignalGuard: @unchecked Sendable {
+    private let queue: DispatchQueue
+    private var sources: [DispatchSourceSignal] = []
+    private var previousHandlers: [(Int32, sig_t?)] = []
+    private var disarmed = false
+
+    private init(queue: DispatchQueue) {
+        self.queue = queue
+    }
+
+    static func install(beforeCleanup: (@Sendable () -> Void)? = nil) -> FetchSignalGuard {
+        let queue = DispatchQueue(label: "privacycommand.cli.fetch-signal")
+        let guardObj = FetchSignalGuard(queue: queue)
+        queue.sync {
+            for sig in [SIGINT, SIGTERM] {
+                let prev = signal(sig, SIG_IGN)
+                guardObj.previousHandlers.append((sig, prev))
+                let src = DispatchSource.makeSignalSource(signal: sig, queue: queue)
+                src.setEventHandler { [weak guardObj] in
+                    guard let guardObj, !guardObj.disarmed else { return }
+                    guardObj.disarmed = true
+                    beforeCleanup?()
+                    FetchCleanupRegistry.shared.cleanupAllSynchronously()
+                    _exit(128 + sig)
+                }
+                src.resume()
+                guardObj.sources.append(src)
+            }
+        }
+        return guardObj
+    }
+
+    func disarm() {
+        queue.sync {
+            guard !disarmed else { return }
+            disarmed = true
+            for src in sources { src.cancel() }
+            sources.removeAll()
+            for (sig, prev) in previousHandlers {
+                _ = signal(sig, prev)
+            }
+            previousHandlers.removeAll()
+        }
+    }
+}
+
+/// Scoped `SIGINT`/`SIGTERM` handler for `brew upgrade`: forwards signals to the
+/// active `brew` child and records the interrupt so `applyUpgrades` stops cleanly
+/// after `brew` finishes tearing down rather than `_exit`-ing mid-install.
+final class UpgradeSignalGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private let queue: DispatchQueue
+    private var sources: [DispatchSourceSignal] = []
+    private var previousHandlers: [(Int32, sig_t?)] = []
+    private var activePID: Int32? = nil
+    private var receivedSignal: Int32? = nil
+    private var disarmed = false
+
+    private init(queue: DispatchQueue) {
+        self.queue = queue
+    }
+
+    var interruptedSignal: Int32? {
+        lock.withLock { receivedSignal }
+    }
+
+    static func install() -> UpgradeSignalGuard {
+        let queue = DispatchQueue(label: "privacycommand.cli.upgrade-signal")
+        let guardObj = UpgradeSignalGuard(queue: queue)
+        queue.sync {
+            for sig in [SIGINT, SIGTERM] {
+                let prev = signal(sig, SIG_IGN)
+                guardObj.previousHandlers.append((sig, prev))
+                let src = DispatchSource.makeSignalSource(signal: sig, queue: queue)
+                src.setEventHandler { [weak guardObj] in
+                    guard let guardObj else { return }
+                    let pid: Int32? = guardObj.lock.withLock {
+                        guard !guardObj.disarmed else { return nil }
+                        if guardObj.receivedSignal == nil { guardObj.receivedSignal = sig }
+                        return guardObj.activePID
+                    }
+                    guardObj.signalChild(pid, signal: sig)
+                }
+                src.resume()
+                guardObj.sources.append(src)
+            }
+        }
+        return guardObj
+    }
+
+    private func signalChild(_ pid: Int32?, signal sig: Int32) {
+        guard let pid, pid > 0 else { return }
+        let pgid = getpgid(pid)
+        guard pgid > 0 else { return }
+        if pgid != getpgrp() {
+            _ = kill(-pgid, sig)
+        } else {
+            _ = kill(pid, sig)
+        }
+    }
+
+    func setActiveChild(_ pid: Int32) {
+        let pendingSig: Int32? = lock.withLock {
+            activePID = pid
+            return receivedSignal
+        }
+        if let sig = pendingSig {
+            signalChild(pid, signal: sig)
+        }
+    }
+
+    func clearActiveChild() {
+        lock.withLock { activePID = nil }
+    }
+
+    func disarm() {
+        queue.sync {
+            let shouldRestore: Bool = lock.withLock {
+                guard !disarmed else { return false }
+                disarmed = true
+                return true
+            }
+            guard shouldRestore else { return }
+            for src in sources { src.cancel() }
+            sources.removeAll()
+            for (sig, prev) in previousHandlers {
+                _ = signal(sig, prev)
+            }
+            previousHandlers.removeAll()
+        }
     }
 }

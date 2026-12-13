@@ -5,11 +5,15 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import pty
+import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def make_app(parent, version, config):
@@ -503,6 +507,224 @@ int main(void) {
         assert res.returncode == 3, (cli_args, res.returncode, res.stdout, res.stderr)
         rows = json.loads(res.stdout)
         assert len(rows) == 1 and rows[0]["token"] == "broken-app" and rows[0]["gate"]["decision"] == "held", rows
+        if cli_args[0] == "upgrade":
+            assert rows[0].get("upgrade") == "held", rows
+        else:
+            assert "upgrade" not in rows[0], rows
+
+    # Mixed discovery-held + non-app skip in human output separates them and keeps held casks out of copy-paste brew commands.
+    mixed_stub = (
+        "import json, sys\n"
+        "if sys.argv[1] == 'outdated':\n"
+        "    print(json.dumps({'formulae': [], 'casks': ["
+        "{'name': 'broken-app', 'installed_versions': ['1.0'], 'current_version': '2.0'},"
+        "{'name': 'font-inter', 'installed_versions': ['1.0'], 'current_version': '2.0'}]}))\n"
+        "elif sys.argv[1] == 'info':\n"
+        "    print(json.dumps({'casks': [{'token': 'font-inter', 'artifacts': [{'font': ['Inter.ttf']}]}]}))\n"
+    )
+    res = run_gated_brew(mixed_stub, ["upgrade", "--dry-run", "--max-risk", "medium", "--no-color"])
+    assert res.returncode == 3, (res.returncode, res.stdout, res.stderr)
+    assert "Held — couldn't inspect:" in res.stdout, res.stdout
+    assert "brew upgrade --cask font-inter\n" in res.stdout, res.stdout
+    brew_cmd_lines = [line for line in res.stdout.splitlines() if "brew upgrade --cask" in line]
+    assert brew_cmd_lines and all("broken-app" not in line for line in brew_cmd_lines), brew_cmd_lines
+    assert "Held for review, not upgraded: broken-app." in res.stdout, res.stdout
+    assert "to upgrade anyway:" not in res.stdout, res.stdout
+
+    # PTY & signal tests for `upgrade --max-risk`:
+    # 1. `/dev/tty` prompt inside `brew upgrade` completes without SIGTTIN hang.
+    # 2. Two-cask Ctrl-C where brew catches SIGINT and exits 130 (like brew.rb) stops before cask 2.
+    # 3. Ctrl-Z suspends the shared process group and SIGCONT resumes it cleanly to exit 0.
+    # 4. Direct SIGTERM to the CLI forwards to active brew child and exits 143.
+    tty_app = make_app(root / "tty-mini", 1, "")
+    shutil.copyfile(root / "arm64", tty_app / "Contents/MacOS/Example")
+    subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", tty_app], check=True, capture_output=True)
+    tty_zip = root / "tty-mini.zip"
+    subprocess.run(["/usr/bin/ditto", "-c", "-k", "--keepParent", tty_app, tty_zip], check=True)
+    tty_digest = hashlib.sha256(tty_zip.read_bytes()).hexdigest()
+
+    def make_upgrade_stub(name, tokens, upgrade_body):
+        prefix = root / f"brew-pty-{name}"
+        (prefix / "bin").mkdir(parents=True, exist_ok=True)
+        brew = prefix / "bin/brew"
+        casks_outdated = [{"name": t, "installed_versions": ["1.0"], "current_version": "2.0"} for t in tokens]
+        casks_info = [{"token": t, "version": "2.0", "sha256": tty_digest,
+                       "artifacts": [{"app": [tty_app.name], "target": str(tty_app)}]} for t in tokens]
+        brew.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, signal, sys, time\n"
+            "args = sys.argv[1:]\n"
+            f"if args[0] == 'outdated': print(json.dumps({{'formulae': [], 'casks': {casks_outdated!r}}}))\n"
+            f"elif args[0] == 'info': print(json.dumps({{'casks': {casks_info!r}}}))\n"
+            "elif args[0] == '--cache':\n"
+            f"    for _ in args[2:]: print({str(tty_zip)!r})\n"
+            "elif args[0] == 'fetch': pass\n"
+            "elif args[0] == 'upgrade':\n"
+            + upgrade_body
+        )
+        brew.chmod(0o755)
+        return prefix
+
+    def run_in_pty(prefix, on_output, timeout_s=20):
+        pid, mfd = pty.fork()
+        if pid == 0:
+            os.environ["HOMEBREW_PREFIX"] = str(prefix)
+            os.execv(str(binary), [str(binary), "upgrade", "--max-risk", "critical", "--no-color"])
+        out = b""
+        deadline = time.time() + timeout_s
+        rc = None
+        while time.time() < deadline:
+            r, _, _ = select.select([mfd], [], [], 0.1)
+            if r:
+                try:
+                    chunk = os.read(mfd, 4096)
+                    if not chunk:
+                        break
+                    out += chunk
+                    on_output(pid, out, mfd)
+                except OSError:
+                    break
+            wp, st = os.waitpid(pid, os.WNOHANG | os.WUNTRACED)
+            if wp == pid:
+                if os.WIFSTOPPED(st):
+                    on_output(pid, out, mfd, stopped=True)
+                else:
+                    rc = os.waitstatus_to_exitcode(st)
+                    break
+        if rc is None:
+            for _ in range(10):
+                wp, st = os.waitpid(pid, os.WNOHANG)
+                if wp == pid:
+                    rc = os.waitstatus_to_exitcode(st)
+                    break
+                time.sleep(0.1)
+        if rc is None:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            raise AssertionError("PTY command timed out:\n" + out.decode(errors="replace"))
+        os.close(mfd)
+        return rc, out.decode(errors="replace")
+
+    # 1. `/dev/tty` prompt inside brew upgrade succeeds cleanly
+    st_tty = {"accepted": False, "sent": False}
+    def on_tty(pid, out, mfd, stopped=False):
+        if b"Upgrade mini-tty anyway?" in out and not st_tty["accepted"]:
+            os.write(mfd, b"y\n"); st_tty["accepted"] = True
+        if b"PASSWORD_PROMPT:" in out and not st_tty["sent"]:
+            os.write(mfd, b"ok-pass\n"); st_tty["sent"] = True
+    p_tty = make_upgrade_stub("tty", ["mini-tty"],
+        "    print('PASSWORD_PROMPT:', flush=True)\n"
+        "    with open('/dev/tty', 'r') as tty: line = tty.readline().strip()\n"
+        "    print(f'GOT_TTY:{line}', flush=True)\n")
+    rc, txt = run_in_pty(p_tty, on_tty)
+    assert rc == 0 and "GOT_TTY:ok-pass" in txt, (rc, txt)
+
+    # 2. Two-cask Ctrl-C with brew catching SIGINT and calling exit(130) must not install cask 2
+    ran_log = root / "pty-ctrlc-ran.txt"
+    st_c = {"y_count": 0, "ctrlc": False}
+    def on_ctrlc(pid, out, mfd, stopped=False):
+        prompts = out.count(b"anyway? [y/N]")
+        while st_c["y_count"] < prompts:
+            os.write(mfd, b"y\n"); st_c["y_count"] += 1
+        if b"RUNNING:cask-one" in out and not st_c["ctrlc"]:
+            time.sleep(0.15)
+            os.write(mfd, b"\x03"); st_c["ctrlc"] = True
+    p_ctrlc = make_upgrade_stub("ctrlc", ["cask-one", "cask-two"],
+        "    tok = args[-1]\n"
+        f"    open({str(ran_log)!r}, 'a').write(tok + '\\n')\n"
+        "    signal.signal(signal.SIGINT, lambda *_: sys.exit(130))\n"
+        "    print(f'RUNNING:{tok}', flush=True)\n"
+        "    time.sleep(5)\n")
+    rc, txt = run_in_pty(p_ctrlc, on_ctrlc)
+    assert rc == 130, (rc, txt)
+    assert ran_log.read_text().splitlines() == ["cask-one"], ran_log.read_text()
+
+    # 3. Ctrl-Z suspends both parent & child in a real job-control session and SIGCONT resumes cleanly
+    p_ctrlz = make_upgrade_stub("ctrlz", ["mini-z"],
+        "    print('SLEEP_Z', flush=True)\n"
+        "    time.sleep(0.8)\n"
+        "    print('DONE_Z', flush=True)\n")
+    # Run inside a non-orphaned foreground process group (like zsh/bash does) so
+    # the kernel delivers keyboard SIGTSTP instead of suppressing it for a session leader.
+    job_wrapper = (
+        "import os, signal, sys\n"
+        "signal.signal(signal.SIGTTOU, signal.SIG_IGN)\n"
+        "pid = os.fork()\n"
+        "if pid == 0:\n"
+        "    os.setpgid(0, 0)\n"
+        f"    os.execv({str(binary)!r}, [{str(binary)!r}, 'upgrade', '--max-risk', 'critical', '--no-color'])\n"
+        "os.setpgid(pid, pid)\n"
+        "os.tcsetpgrp(0, pid)\n"
+        "stopped = False\n"
+        "while True:\n"
+        "    _, st = os.waitpid(pid, os.WUNTRACED)\n"
+        "    if os.WIFSTOPPED(st):\n"
+        "        stopped = True\n"
+        "        print('JOB_STOPPED', flush=True)\n"
+        "        os.killpg(pid, signal.SIGCONT)\n"
+        "        continue\n"
+        "    os.tcsetpgrp(0, os.getpgrp())\n"
+        "    rc = os.waitstatus_to_exitcode(st)\n"
+        "    sys.exit(0 if (stopped and rc == 0) else (rc or 99))\n"
+    )
+    z_pid, z_mfd = pty.fork()
+    if z_pid == 0:
+        os.environ["HOMEBREW_PREFIX"] = str(p_ctrlz)
+        os.execv(sys.executable, [sys.executable, "-c", job_wrapper])
+    z_out = b""
+    z_state = {"accepted": False, "sent_z": False}
+    z_deadline = time.time() + 20
+    z_rc = None
+    while time.time() < z_deadline:
+        r, _, _ = select.select([z_mfd], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(z_mfd, 4096)
+                if not chunk:
+                    break
+                z_out += chunk
+                if b"Upgrade mini-z anyway?" in z_out and not z_state["accepted"]:
+                    os.write(z_mfd, b"y\n"); z_state["accepted"] = True
+                if b"SLEEP_Z" in z_out and not z_state["sent_z"]:
+                    time.sleep(0.15)
+                    os.write(z_mfd, b"\x1a"); z_state["sent_z"] = True
+            except OSError:
+                break
+        wp, st = os.waitpid(z_pid, os.WNOHANG)
+        if wp == z_pid:
+            z_rc = os.waitstatus_to_exitcode(st)
+            break
+    if z_rc is None:
+        for _ in range(10):
+            wp, st = os.waitpid(z_pid, os.WNOHANG)
+            if wp == z_pid:
+                z_rc = os.waitstatus_to_exitcode(st)
+                break
+            time.sleep(0.1)
+    if z_rc is None:
+        os.kill(z_pid, signal.SIGKILL)
+        os.waitpid(z_pid, 0)
+        raise AssertionError("Ctrl-Z PTY test timed out:\n" + z_out.decode(errors="replace"))
+    os.close(z_mfd)
+    z_txt = z_out.decode(errors="replace")
+    assert z_rc == 0 and "JOB_STOPPED" in z_txt and "DONE_Z" in z_txt, (z_rc, z_txt)
+
+    # 4. Direct SIGTERM to the CLI forwards to active brew child and exits 143
+    term_marker = root / "sigterm-survived.txt"
+    p_term = make_upgrade_stub("term", ["mini-term"],
+        "    print('TERM_STARTED', flush=True)\n"
+        "    time.sleep(5)\n"
+        f"    open({str(term_marker)!r}, 'w').write('orphan')\n")
+    st_t = {"accepted": False, "termed": False}
+    def on_term(pid, out, mfd, stopped=False):
+        if b"Upgrade mini-term anyway?" in out and not st_t["accepted"]:
+            os.write(mfd, b"y\n"); st_t["accepted"] = True
+        if b"TERM_STARTED" in out and not st_t["termed"]:
+            time.sleep(0.15)
+            os.kill(pid, signal.SIGTERM); st_t["termed"] = True
+    rc, txt = run_in_pty(p_term, on_term)
+    time.sleep(0.4)
+    assert rc == 143 and not term_marker.exists(), (rc, txt, term_marker.exists())
 
     empty_stub = "import json\nprint(json.dumps({'formulae': [], 'casks': []}))\n"
     res = run_gated_brew(empty_stub, ["preview", "--fetch", "--max-risk", "medium", "--json"])
@@ -517,6 +739,24 @@ int main(void) {
     )
     res = run_gated_brew(font_stub, ["preview", "--fetch", "--max-risk", "medium", "--json"])
     assert res.returncode == 0 and "gate" not in json.loads(res.stdout)[0], (res.returncode, res.stdout, res.stderr)
+
+    # Malformed outdated JSON ({} or missing name) must fail non-zero rather than exit 0.
+    for bad_outdated in ("print('{}')\n", "import json\nprint(json.dumps({'casks': [{'name': 'ok'}, {}]}))\n"):
+        res = run_gated_brew(bad_outdated, ["preview", "--fetch", "--max-risk", "medium", "--json"])
+        assert res.returncode != 0, (bad_outdated, res.returncode, res.stdout, res.stderr)
+
+    # Opaque installer-stanza casks must be held (exit 3) under --max-risk.
+    installer_stub = (
+        "import json, sys\n"
+        "if sys.argv[1] == 'outdated':\n"
+        "    print(json.dumps({'formulae': [], 'casks': [{'name': 'opaque-installer', 'installed_versions': ['1.0'], 'current_version': '2.0'}]}))\n"
+        "elif sys.argv[1] == 'info':\n"
+        "    print(json.dumps({'casks': [{'token': 'opaque-installer', 'artifacts': [{'installer': [{'manual': 'Install.app'}]}]}]}))\n"
+    )
+    res = run_gated_brew(installer_stub, ["preview", "--fetch", "--max-risk", "medium", "--json"])
+    assert res.returncode == 3, (res.returncode, res.stdout, res.stderr)
+    rows = json.loads(res.stdout)
+    assert len(rows) == 1 and rows[0]["token"] == "opaque-installer" and rows[0]["gate"]["decision"] == "held", rows
 
 
 if __name__ == "__main__":
