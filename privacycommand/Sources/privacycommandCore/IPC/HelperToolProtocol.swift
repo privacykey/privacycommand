@@ -272,13 +272,19 @@ public enum HelperSecurityLogic {
             tokenRanges.append(start..<idx)
         }
 
+        /// `fs_usage -w` always prints elapsed seconds with 6 fractional digits
+        /// (`\d+\.\d{6}`, e.g. `0.000012`). Requiring exactly 6 fractional digits
+        /// prevents version numbers in process names (`App 2.0 Helper.12345`,
+        /// `1.5 App.99`) or filenames (`/tmp/report 1.234 final`) from being
+        /// mistaken for the elapsed-time column.
         func isElapsedToken(_ token: Substring) -> Bool {
             guard let dot = token.firstIndex(of: "."),
                   dot > token.startIndex,
                   token.index(after: dot) < token.endIndex else { return false }
             let left = token[..<dot]
             let right = token[token.index(after: dot)...]
-            return left.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 })
+            return right.utf8.count == 6
+                && left.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 })
                 && right.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 })
         }
 
@@ -290,7 +296,18 @@ public enum HelperSecurityLogic {
                 procStart += 1
             }
             if procStart < tokenRanges.count {
-                elapsedIndex = i
+                // If an adversarial process name starts with a 6-digit decimal
+                // (e.g. `0.000012 [W] 0.123456 App.99`), prefer the immediately
+                // preceding elapsed token so the real elapsed column isn't left
+                // appended to the path.
+                var resolved = i
+                if resolved >= 1 && isElapsedToken(rest[tokenRanges[resolved - 1]]) {
+                    resolved -= 1
+                } else if resolved >= 2 && rest[tokenRanges[resolved - 1]] == "W"
+                            && isElapsedToken(rest[tokenRanges[resolved - 2]]) {
+                    resolved -= 2
+                }
+                elapsedIndex = resolved
                 break
             }
         }
@@ -318,13 +335,24 @@ public enum HelperSecurityLogic {
             return procField.isEmpty ? "?" : procField
         }()
 
+        // Locate the first absolute path in `tail` (at the start or preceded by
+        // any whitespace character, including tabs).
         let path: String
         if tail.hasPrefix("/") {
             path = tail
-        } else if let range = tail.range(of: " /") {
-            path = String(tail[tail.index(after: range.lowerBound)...]).trimmingCharacters(in: .whitespaces)
         } else {
-            return nil
+            var foundSlash: String.Index?
+            var pos = tail.startIndex
+            while pos < tail.endIndex {
+                let next = tail.index(after: pos)
+                if tail[pos].isWhitespace, next < tail.endIndex, tail[next] == "/" {
+                    foundSlash = next
+                    break
+                }
+                pos = next
+            }
+            guard let slash = foundSlash else { return nil }
+            path = String(tail[slash...]).trimmingCharacters(in: .whitespaces)
         }
         guard path.hasPrefix("/") else { return nil }
         return ParsedFsUsageLine(op: op, path: path, processName: processName)
@@ -346,6 +374,57 @@ public enum HelperSecurityLogic {
         case "write", "writev", "pwrite":   return "write"
         case "read", "readv", "pread":      return "read"
         default:                            return "other"
+        }
+    }
+
+    /// Per-connection ownership table for the shared `pf` kill-switch anchor.
+    /// Computes proposed address unions before committing so a failed `pfctl`
+    /// replacement preserves previously committed owners and blocked addresses.
+    public struct KillSwitchOwnerTable: Sendable, Equatable {
+        private var ownerAddresses: [UUID: Set<String>] = [:]
+
+        public init() {}
+
+        public var isEmpty: Bool { ownerAddresses.isEmpty }
+        public var ownerCount: Int { ownerAddresses.count }
+
+        public var activeAddresses: [String] {
+            var union = Set<String>()
+            for set in ownerAddresses.values { union.formUnion(set) }
+            return union.sorted()
+        }
+
+        /// Return the sorted address union that would be active if `owner`
+        /// installs/replaces its set with `addresses`, without mutating state.
+        public func proposedUnion(installing addresses: [String], for owner: UUID) -> [String] {
+            var next = ownerAddresses
+            next[owner] = Set(addresses)
+            var union = Set<String>()
+            for set in next.values { union.formUnion(set) }
+            return union.sorted()
+        }
+
+        public mutating func commitInstall(_ addresses: [String], for owner: UUID) {
+            ownerAddresses[owner] = Set(addresses)
+        }
+
+        /// Return whether `owner` currently holds addresses and what sorted
+        /// union would remain after `owner` is removed, without mutating state.
+        public func proposedRemoval(of owner: UUID) -> (wasOwner: Bool, remaining: [String]) {
+            guard ownerAddresses[owner] != nil else { return (false, activeAddresses) }
+            var next = ownerAddresses
+            next.removeValue(forKey: owner)
+            var union = Set<String>()
+            for set in next.values { union.formUnion(set) }
+            return (true, union.sorted())
+        }
+
+        public mutating func commitRemoval(of owner: UUID) {
+            ownerAddresses.removeValue(forKey: owner)
+        }
+
+        public mutating func clearAll() {
+            ownerAddresses.removeAll()
         }
     }
 }

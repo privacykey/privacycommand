@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Wraps `hdiutil` for read-only DMG mount/detach + a small helper to
@@ -31,6 +32,7 @@ public enum DMGMounter {
     public enum MountError: LocalizedError {
         case hdiutilUnavailable
         case hdiutilFailed(Int32, String)
+        case hdiutilTimedOut(Int)
         case parseFailed
         case noMountPoints
 
@@ -40,6 +42,8 @@ public enum DMGMounter {
                 return "/usr/bin/hdiutil isn't available on this system."
             case .hdiutilFailed(let code, let stderr):
                 return "hdiutil exited with status \(code). \(stderr.trimmingCharacters(in: .whitespacesAndNewlines))"
+            case .hdiutilTimedOut(let seconds):
+                return "hdiutil timed out after \(seconds)s and was terminated."
             case .parseFailed:
                 return "Couldn't parse hdiutil's plist output."
             case .noMountPoints:
@@ -167,30 +171,48 @@ public enum DMGMounter {
             final class PIDState: @unchecked Sendable {
                 let lock = NSLock()
                 var terminated = false
+                var timedOut = false
                 var registeredPID: pid_t?
             }
             let pidState = PIDState()
 
             // 60-second wall-clock cap. Mounting a sparse DMG can be
             // slow on first attach but rarely takes more than a few
-            // seconds. We don't want to wedge the auditor if hdiutil
-            // wedges.
+            // seconds. Escalate SIGTERM -> SIGKILL after a 2s grace period
+            // so a wedged hdiutil can never block the awaiting command forever.
+            let timeoutSeconds = 60
             let timeoutTask = Task {
-                try? await Task.sleep(nanoseconds: 60_000_000_000)
-                if task.isRunning { task.terminate() }
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds) * 1_000_000_000)
+                guard !Task.isCancelled, task.isRunning else { return }
+                pidState.lock.withLock { pidState.timedOut = true }
+                task.terminate()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if !Task.isCancelled, task.isRunning {
+                    let pid = task.processIdentifier
+                    if pid > 0 {
+                        if getpgid(pid) == pid {
+                            _ = Darwin.kill(-pid, SIGKILL)
+                        } else {
+                            _ = Darwin.kill(pid, SIGKILL)
+                        }
+                    }
+                }
             }
             task.terminationHandler = { proc in
                 timeoutTask.cancel()
-                pidState.lock.withLock {
+                let wasTimedOut = pidState.lock.withLock { () -> Bool in
                     pidState.terminated = true
                     if let pid = pidState.registeredPID {
                         FetchCleanupRegistry.shared.unregisterProcess(pid)
                         pidState.registeredPID = nil
                     }
+                    return pidState.timedOut
                 }
                 _ = reads.wait(timeout: .now() + 2)
                 let (out, err) = store.lock.withLock { (store.outData, store.errData) }
-                if proc.terminationStatus == 0 {
+                if wasTimedOut {
+                    cont.resume(throwing: MountError.hdiutilTimedOut(timeoutSeconds))
+                } else if proc.terminationStatus == 0 {
                     cont.resume(returning: out)
                 } else {
                     let stderr = String(decoding: err, as: UTF8.self)

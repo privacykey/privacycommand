@@ -136,7 +136,7 @@ final class HelperToolService: NSObject, HelperToolProtocol {
 
     func removeNetworkKillSwitch(reply: @escaping (Bool, String?) -> Void) {
         do {
-            try Self.killSwitch.remove()
+            try Self.killSwitch.remove(owner: connectionID)
             reply(true, nil)
         } catch {
             reply(false, error.localizedDescription)

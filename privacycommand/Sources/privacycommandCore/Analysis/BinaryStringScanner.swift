@@ -965,6 +965,8 @@ public final class UpgradeScanCache: @unchecked Sendable {
         let payload = data.dropFirst(32)
         guard data.prefix(32).elementsEqual(SHA256.hash(data: payload)),
               let facts = try? JSONDecoder().decode(Facts.self, from: payload), facts.key == key else { return nil }
+        // Refresh mtime on validated cache hits so pruneDirectory evicts least-recently-used entries.
+        _ = futimens(fd, nil)
         return facts
     }
 
@@ -1019,12 +1021,10 @@ public final class UpgradeScanCache: @unchecked Sendable {
         var entries: [Entry] = []
         var totalBytes = 0
 
+        let dNameOffset = MemoryLayout<dirent>.offset(of: \.d_name)!
         while let ent = readdir(dir) {
-            let name = withUnsafePointer(to: ent.pointee.d_name) { ptr -> String in
-                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
-                    String(cString: $0)
-                }
-            }
+            let namePtr = UnsafeRawPointer(ent).advanced(by: dNameOffset).assumingMemoryBound(to: CChar.self)
+            let name = String(cString: namePtr)
             guard name.hasPrefix(prefix), name.hasSuffix(suffix) else { continue }
             let middleCount = name.count - prefix.count - suffix.count
             if middleCount == 2 {

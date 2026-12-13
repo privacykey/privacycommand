@@ -475,22 +475,47 @@ public enum CaskArtifactFetcher {
     /// can't launch or exits non-zero. stdout is discarded.
     private static func runTool(_ path: String, _ args: [String],
                                 failure: (String) -> FetchError) throws {
+        final class PIDState: @unchecked Sendable {
+            let lock = NSLock()
+            var terminated = false
+            var registeredPID: pid_t?
+        }
+        let pidState = PIDState()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: path)
         proc.arguments = args
         let err = Pipe()
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = err
+        proc.terminationHandler = { _ in
+            pidState.lock.withLock {
+                pidState.terminated = true
+                if let pid = pidState.registeredPID {
+                    FetchCleanupRegistry.shared.unregisterProcess(pid)
+                    pidState.registeredPID = nil
+                }
+            }
+        }
         do {
             try proc.run()
+            pidState.lock.withLock {
+                if !pidState.terminated {
+                    let pid = proc.processIdentifier
+                    pidState.registeredPID = pid
+                    FetchCleanupRegistry.shared.registerProcess(pid)
+                }
+            }
         } catch {
             throw failure(error.localizedDescription)
         }
-        let childPID = proc.processIdentifier
-        FetchCleanupRegistry.shared.registerProcess(childPID)
-        defer { FetchCleanupRegistry.shared.unregisterProcess(childPID) }
         let errData = err.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
+        pidState.lock.withLock {
+            if let pid = pidState.registeredPID {
+                FetchCleanupRegistry.shared.unregisterProcess(pid)
+                pidState.registeredPID = nil
+            }
+        }
         guard proc.terminationStatus == 0 else {
             let msg = String(data: errData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -507,15 +532,46 @@ public final class FetchCleanupRegistry: @unchecked Sendable {
     public static let shared = FetchCleanupRegistry()
 
     private let lock = NSLock()
+    private var closing = false
     private var childPIDs: Set<pid_t> = []
     private var mountPoints: Set<URL> = []
     private var tempDirectories: Set<URL> = []
 
     public init() {}
 
+    /// Signal a child process — or its entire process group when the child
+    /// leads its own group (as Foundation `Process` spawns do) so grandchildren
+    /// like `curl` under `brew` are also terminated.
+    private static func signalTarget(_ pid: pid_t, isGroupLeader: Bool, signal: Int32) {
+        guard pid > 0 else { return }
+        if isGroupLeader {
+            _ = Darwin.kill(-pid, signal)
+        } else {
+            _ = Darwin.kill(pid, signal)
+        }
+    }
+
+    private static func isTargetAlive(_ pid: pid_t, isGroupLeader: Bool) -> Bool {
+        guard pid > 0 else { return false }
+        let target = isGroupLeader ? -pid : pid
+        return Darwin.kill(target, 0) == 0 || errno == EPERM
+    }
+
     public func registerProcess(_ pid: pid_t) {
         guard pid > 0 else { return }
-        lock.withLock { _ = childPIDs.insert(pid) }
+        let alreadyClosing = lock.withLock { () -> Bool in
+            if closing { return true }
+            _ = childPIDs.insert(pid)
+            return false
+        }
+        if alreadyClosing {
+            let isGroupLeader = (getpgid(pid) == pid)
+            Self.signalTarget(pid, isGroupLeader: isGroupLeader, signal: SIGTERM)
+            usleep(20_000)
+            if Self.isTargetAlive(pid, isGroupLeader: isGroupLeader) {
+                Self.signalTarget(pid, isGroupLeader: isGroupLeader, signal: SIGKILL)
+            }
+        }
     }
 
     public func unregisterProcess(_ pid: pid_t) {
@@ -524,7 +580,18 @@ public final class FetchCleanupRegistry: @unchecked Sendable {
     }
 
     public func registerMountPoint(_ url: URL) {
-        lock.withLock { _ = mountPoints.insert(url) }
+        let alreadyClosing = lock.withLock { () -> Bool in
+            if closing { return true }
+            _ = mountPoints.insert(url)
+            return false
+        }
+        if alreadyClosing {
+            _ = ProcessRunner.runSync(
+                launchPath: "/usr/bin/hdiutil",
+                arguments: ["detach", "-force", url.path],
+                timeout: 5
+            )
+        }
     }
 
     public func unregisterMountPoint(_ url: URL) {
@@ -532,18 +599,28 @@ public final class FetchCleanupRegistry: @unchecked Sendable {
     }
 
     public func registerTempDirectory(_ url: URL) {
-        lock.withLock { _ = tempDirectories.insert(url) }
+        let alreadyClosing = lock.withLock { () -> Bool in
+            if closing { return true }
+            _ = tempDirectories.insert(url)
+            return false
+        }
+        if alreadyClosing {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     public func unregisterTempDirectory(_ url: URL) {
         lock.withLock { _ = tempDirectories.remove(url) }
     }
 
-    /// Synchronously terminate tracked child processes, detach every tracked
-    /// mount point, and delete every tracked temporary directory. Safe to call
-    /// from a `DispatchSourceSignal` handler.
+    /// Synchronously terminate tracked child processes (and their process
+    /// groups), detach every tracked mount point, and delete every tracked
+    /// temporary directory. Marks the registry as closing so any late
+    /// registration racing with shutdown is cleaned up immediately. Safe to
+    /// call from a `DispatchSourceSignal` handler.
     public func cleanupAllSynchronously() {
         let (pids, mounts, dirs) = lock.withLock { () -> ([pid_t], [URL], [URL]) in
+            closing = true
             let p = Array(childPIDs)
             let m = Array(mountPoints)
             let d = Array(tempDirectories)
@@ -553,13 +630,14 @@ public final class FetchCleanupRegistry: @unchecked Sendable {
             return (p, m, d)
         }
         if !pids.isEmpty {
-            for pid in pids {
-                _ = Darwin.kill(pid, SIGTERM)
+            let targets = pids.map { (pid: $0, isGroupLeader: getpgid($0) == $0) }
+            for target in targets {
+                Self.signalTarget(target.pid, isGroupLeader: target.isGroupLeader, signal: SIGTERM)
             }
             usleep(100_000)
-            for pid in pids {
-                if Darwin.kill(pid, 0) == 0 {
-                    _ = Darwin.kill(pid, SIGKILL)
+            for target in targets {
+                if Self.isTargetAlive(target.pid, isGroupLeader: target.isGroupLeader) {
+                    Self.signalTarget(target.pid, isGroupLeader: target.isGroupLeader, signal: SIGKILL)
                 }
             }
         }

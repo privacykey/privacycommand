@@ -50,24 +50,25 @@ public enum MachOInspector {
         }
     }
 
-    /// Parse fat/thin slice offsets from a file's leading header without mapping
-    /// the entire binary into memory (critical on mounted DMGs where `.mappedIfSafe`
-    /// copies the whole file into RAM).
-    private static func enumerateSliceHeaders(handle: FileHandle, fileSize: UInt64) -> [(offset: UInt64, is64: Bool, headerData: Data)] {
+    /// Parse fat/thin slice offsets and declared sizes from a file's leading
+    /// header without mapping the entire binary into memory (critical on
+    /// mounted DMGs where `.mappedIfSafe` copies the whole file into RAM).
+    private static func enumerateSliceHeaders(handle: FileHandle, fileSize: UInt64) -> [(offset: UInt64, size: UInt64, is64: Bool, headerData: Data)] {
         guard fileSize >= 28,
               let head = readRange(handle, offset: 0, count: Int(min(fileSize, 64 * 1024))),
               head.count >= 28 else { return [] }
 
         let magic = head.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
-        func loadThinSlice(at sliceOffset: UInt64) -> (offset: UInt64, is64: Bool, headerData: Data)? {
-            guard fileSize >= 28, sliceOffset <= fileSize - 28 else { return nil }
+        func loadThinSlice(at sliceOffset: UInt64, sliceSize: UInt64) -> (offset: UInt64, size: UInt64, is64: Bool, headerData: Data)? {
+            guard sliceSize >= 28, sliceOffset <= fileSize, sliceSize <= fileSize - sliceOffset else { return nil }
             let probe: Data
             let headSize = UInt64(head.count)
-            if headSize >= 32, sliceOffset <= headSize - 32 {
-                let probeLen = min(headSize - sliceOffset, 64 * 1024)
+            let maxProbe = min(sliceSize, 64 * 1024)
+            if headSize >= 32, sliceOffset <= headSize - 32, headSize - sliceOffset >= min(sliceSize, 32) {
+                let probeLen = min(headSize - sliceOffset, maxProbe)
                 probe = head.subdata(in: Int(sliceOffset)..<Int(sliceOffset + probeLen))
             } else {
-                guard let read = readRange(handle, offset: sliceOffset, count: Int(min(fileSize - sliceOffset, 64 * 1024))),
+                guard let read = readRange(handle, offset: sliceOffset, count: Int(maxProbe)),
                       read.count >= 28 else { return nil }
                 probe = read
             }
@@ -75,20 +76,20 @@ public enum MachOInspector {
             let sliceIs64 = sliceMagic == mh_magic_64 || sliceMagic == mh_cigam_64
             guard sliceIs64 || sliceMagic == mh_magic || sliceMagic == mh_cigam else { return nil }
             let headerSize = sliceIs64 ? 32 : 28
-            guard probe.count >= headerSize else { return nil }
+            guard probe.count >= headerSize, sliceSize >= UInt64(headerSize) else { return nil }
             let swap = sliceMagic == mh_cigam || sliceMagic == mh_cigam_64
             let rawCmdsSize = probe.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 20, as: UInt32.self) }
             let cmdsSize = Int(swap ? rawCmdsSize.byteSwapped : rawCmdsSize)
-            let needed = min(headerSize + min(cmdsSize, 16 * 1024 * 1024), Int(min(fileSize - sliceOffset, 16 * 1024 * 1024 + 32)))
+            let needed = min(headerSize + min(cmdsSize, 16 * 1024 * 1024), Int(min(sliceSize, 16 * 1024 * 1024 + 32)))
             if probe.count >= needed {
-                return (sliceOffset, sliceIs64, probe)
+                return (sliceOffset, sliceSize, sliceIs64, probe.count == needed ? probe : probe.prefix(needed))
             }
             guard let fullHeader = readRange(handle, offset: sliceOffset, count: needed) else { return nil }
-            return (sliceOffset, sliceIs64, fullHeader)
+            return (sliceOffset, sliceSize, sliceIs64, fullHeader)
         }
 
         if magic == mh_magic || magic == mh_cigam || magic == mh_magic_64 || magic == mh_cigam_64 {
-            return loadThinSlice(at: 0).map { [$0] } ?? []
+            return loadThinSlice(at: 0, sliceSize: fileSize).map { [$0] } ?? []
         }
 
         let isFat = magic == fatMagic || magic == fatMagicSwapped
@@ -102,19 +103,24 @@ public enum MachOInspector {
         if swapped { nfat = nfat.byteSwapped }
         guard nfat >= 1, nfat <= 32 else { return [] }
         let archSize = is64 ? 32 : 20
-        var out: [(offset: UInt64, is64: Bool, headerData: Data)] = []
+        var out: [(offset: UInt64, size: UInt64, is64: Bool, headerData: Data)] = []
         for i in 0..<Int(nfat) {
             let archStart = 8 + i * archSize
             guard head.count >= archStart + archSize else { break }
             let offset: UInt64
+            let size: UInt64
             if is64 {
-                let raw = head.withUnsafeBytes { $0.baseAddress!.advanced(by: archStart + 8).loadUnaligned(as: UInt64.self) }
-                offset = swapped ? raw.byteSwapped : raw
+                let rawOff = head.withUnsafeBytes { $0.baseAddress!.advanced(by: archStart + 8).loadUnaligned(as: UInt64.self) }
+                let rawSize = head.withUnsafeBytes { $0.baseAddress!.advanced(by: archStart + 16).loadUnaligned(as: UInt64.self) }
+                offset = swapped ? rawOff.byteSwapped : rawOff
+                size = swapped ? rawSize.byteSwapped : rawSize
             } else {
-                let raw = head.withUnsafeBytes { $0.baseAddress!.advanced(by: archStart + 8).loadUnaligned(as: UInt32.self) }
-                offset = UInt64(swapped ? raw.byteSwapped : raw)
+                let rawOff = head.withUnsafeBytes { $0.baseAddress!.advanced(by: archStart + 8).loadUnaligned(as: UInt32.self) }
+                let rawSize = head.withUnsafeBytes { $0.baseAddress!.advanced(by: archStart + 12).loadUnaligned(as: UInt32.self) }
+                offset = UInt64(swapped ? rawOff.byteSwapped : rawOff)
+                size = UInt64(swapped ? rawSize.byteSwapped : rawSize)
             }
-            if let slice = loadThinSlice(at: offset) {
+            if let slice = loadThinSlice(at: offset, sliceSize: size) {
                 out.append(slice)
             }
         }
@@ -139,7 +145,7 @@ public enum MachOInspector {
         var strippedAll = true
         var minOS: String?, sdk: String?, platform: String?
         var parsed = 0
-        for (_, is64, headerData) in slices {
+        for (_, _, is64, headerData) in slices {
             let s = parseThinLoadCommands(in: headerData, at: 0, is64: is64)
             guard s.sliceCount > 0 else { continue }
             parsed += 1
@@ -382,10 +388,10 @@ public enum MachOInspector {
         guard let fileSize = try? handle.seekToEnd(), fileSize >= 32 else { return [] }
         var out: [String] = []
         var seen = Set<String>()
-        for (sliceOffset, is64, headerData) in enumerateSliceHeaders(handle: handle, fileSize: fileSize) {
+        for (sliceOffset, sliceSize, is64, headerData) in enumerateSliceHeaders(handle: handle, fileSize: fileSize) {
             guard out.count < limit else { break }
-            for name in parseImportedSymbols(handle: handle, fileSize: fileSize,
-                                             sliceOffset: sliceOffset, headerData: headerData,
+            for name in parseImportedSymbols(handle: handle, sliceOffset: sliceOffset,
+                                             sliceSize: sliceSize, headerData: headerData,
                                              is64: is64, limit: limit) {
                 guard out.count < limit else { break }
                 if seen.insert(name).inserted { out.append(name) }
@@ -458,6 +464,8 @@ public enum MachOInspector {
         }
 
         let ncmds = u32(sliceOffset + 16)
+        let sizeofcmds = Int(u32(sliceOffset + 20))
+        let cmdEnd = min(data.count, sliceOffset + headerSize + sizeofcmds)
         var cursor = sliceOffset + headerSize
 
         // Constants
@@ -486,10 +494,10 @@ public enum MachOInspector {
         var buildPlatform: String?
 
         for _ in 0..<Int(ncmds) {
-            guard data.count >= cursor + 8 else { break }
+            guard cmdEnd >= cursor + 8 else { break }
             let cmd = u32(cursor)
             let cmdSize = u32(cursor + 4)
-            guard cmdSize >= 8, data.count >= cursor + Int(cmdSize) else { break }
+            guard cmdSize >= 8, cmdEnd >= cursor + Int(cmdSize) else { break }
 
             switch cmd {
             case LC_RPATH:
@@ -566,14 +574,17 @@ public enum MachOInspector {
             buildPlatform: buildPlatform, sliceCount: 1)
     }
 
-    /// Locate `LC_SYMTAB` from the already-read header, then read only the
-    /// symbol table and string table regions via `FileHandle` so huge DMG
-    /// binaries don't get copied whole into RAM.
-    private static func parseImportedSymbols(handle: FileHandle, fileSize: UInt64,
-                                             sliceOffset: UInt64, headerData: Data,
+    /// Locate `LC_SYMTAB` (and `LC_DYSYMTAB`) from the already-read header,
+    /// then read only the symbol/string regions within `[sliceOffset ..< sliceEnd]`
+    /// so huge DMG binaries aren't copied into RAM and malformed universal
+    /// binaries cannot read symbols across into a neighboring slice.
+    private static func parseImportedSymbols(handle: FileHandle,
+                                             sliceOffset: UInt64, sliceSize: UInt64,
+                                             headerData: Data,
                                              is64: Bool, limit: Int) -> [String] {
         let headerSize = is64 ? 32 : 28
-        guard headerData.count >= headerSize else { return [] }
+        guard headerData.count >= headerSize, sliceSize >= UInt64(headerSize) else { return [] }
+        let sliceEnd = sliceOffset + sliceSize
 
         let magic = headerData.withUnsafeBytes {
             $0.baseAddress!.loadUnaligned(as: UInt32.self)
@@ -590,17 +601,20 @@ public enum MachOInspector {
         let LC_SYMTAB: UInt32   = 0x2
         let LC_DYSYMTAB: UInt32 = 0xB
         let ncmds = u32(16)
+        let sizeofcmds = Int(u32(20))
+        let cmdEnd = min(headerData.count, headerSize + sizeofcmds)
         var cursor = headerSize
 
         var symoff: UInt32 = 0, nsyms: UInt32 = 0, stroff: UInt32 = 0, strsize: UInt32 = 0
         var foundSymtab = false
+        var nlocalsym: UInt32 = 0, nextdefsym: UInt32 = 0
         var iundefsym: UInt32 = 0, nundefsym: UInt32 = 0
         var foundDysymtab = false
         for _ in 0..<Int(ncmds) {
-            guard headerData.count >= cursor + 8 else { break }
+            guard cmdEnd >= cursor + 8 else { break }
             let cmd = u32(cursor)
             let cmdSize = u32(cursor + 4)
-            guard cmdSize >= 8, headerData.count >= cursor + Int(cmdSize) else { break }
+            guard cmdSize >= 8, cmdEnd >= cursor + Int(cmdSize) else { break }
             if cmd == LC_SYMTAB, cmdSize >= 24 {
                 symoff  = u32(cursor + 8)
                 nsyms   = u32(cursor + 12)
@@ -610,8 +624,10 @@ public enum MachOInspector {
             } else if cmd == LC_DYSYMTAB, cmdSize >= 80 {
                 // dysymtab_command: cmd(0) cmdsize(4) ilocalsym(8) nlocalsym(12)
                 //                   iextdefsym(16) nextdefsym(20) iundefsym(24) nundefsym(28)
-                iundefsym = u32(cursor + 24)
-                nundefsym = u32(cursor + 28)
+                nlocalsym  = u32(cursor + 12)
+                nextdefsym = u32(cursor + 20)
+                iundefsym  = u32(cursor + 24)
+                nundefsym  = u32(cursor + 28)
                 foundDysymtab = true
             }
             if foundSymtab && foundDysymtab { break }
@@ -620,20 +636,27 @@ public enum MachOInspector {
         guard foundSymtab, nsyms > 0, strsize > 0 else { return [] }
 
         let nlistSize = is64 ? 16 : 12
-        guard sliceOffset < fileSize,
-              UInt64(symoff) < fileSize - sliceOffset,
-              UInt64(stroff) < fileSize - sliceOffset else { return [] }
+        guard UInt64(symoff) < sliceSize,
+              UInt64(stroff) < sliceSize else { return [] }
         let symTableBase = sliceOffset + UInt64(symoff)
         let strBase = sliceOffset + UInt64(stroff)
 
-        // When LC_DYSYMTAB is present and in bounds, seek directly to the
-        // undefined-symbol range [iundefsym ..< iundefsym + nundefsym] so huge
-        // unstripped binaries (>2.1M local/defined symbols) don't silently
-        // truncate before imports and we avoid reading unrelated nlist entries.
+        let symCapBytes: UInt64 = 32 * 1024 * 1024
+        let fullSymBytes = UInt64(nsyms) * UInt64(nlistSize)
+
+        // When the full symbol table exceeds the 32 MiB cap and LC_DYSYMTAB
+        // partitions sum cleanly to nsyms with nundefsym > 0, seek directly to
+        // [iundefsym ..< iundefsym + nundefsym] so huge binaries (>2.1M local/
+        // defined symbols) don't truncate before imports. For normal binaries
+        // (<=32 MiB) or inconsistent/zero LC_DYSYMTAB, walk the full table so
+        // a crafted nundefsym = 0 cannot hide undefined externals.
         let readStartIndex: UInt64
         let readSymCount: UInt32
-        if foundDysymtab, UInt64(iundefsym) + UInt64(nundefsym) <= UInt64(nsyms) {
-            if nundefsym == 0 { return [] }
+        let dysymtabConsistent = foundDysymtab
+            && nundefsym > 0
+            && UInt64(nlocalsym) + UInt64(nextdefsym) == UInt64(iundefsym)
+            && UInt64(iundefsym) + UInt64(nundefsym) == UInt64(nsyms)
+        if fullSymBytes > symCapBytes && dysymtabConsistent {
             readStartIndex = UInt64(iundefsym)
             readSymCount = nundefsym
         } else {
@@ -642,11 +665,11 @@ public enum MachOInspector {
         }
 
         let startByteOffset = readStartIndex * UInt64(nlistSize)
-        guard startByteOffset < fileSize - symTableBase else { return [] }
+        guard startByteOffset < sliceEnd - symTableBase else { return [] }
         let symBase = symTableBase + startByteOffset
 
-        let maxSymBytes = min(UInt64(readSymCount) * UInt64(nlistSize), fileSize - symBase, 32 * 1024 * 1024)
-        let maxStrBytes = min(UInt64(strsize), fileSize - strBase, 64 * 1024 * 1024)
+        let maxSymBytes = min(UInt64(readSymCount) * UInt64(nlistSize), sliceEnd - symBase, symCapBytes)
+        let maxStrBytes = min(UInt64(strsize), sliceEnd - strBase, 64 * 1024 * 1024)
         guard let symData = readRange(handle, offset: symBase, count: Int(maxSymBytes)),
               let strData = readRange(handle, offset: strBase, count: Int(maxStrBytes)),
               !symData.isEmpty, !strData.isEmpty else { return [] }
