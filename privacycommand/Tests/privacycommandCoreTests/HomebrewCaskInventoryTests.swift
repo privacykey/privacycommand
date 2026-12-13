@@ -66,6 +66,30 @@ final class HomebrewCaskInventoryTests: XCTestCase {
         }
     }
 
+    func testParseInstallKindsHoldsMixedAppOrPkgWithInstaller() {
+        let json = """
+        {
+          "casks": [
+            {"token":"app-plus-installer","artifacts":[{"app":["Foo.app"]},{"installer":[{"manual":"Setup.app"}]}]},
+            {"token":"pkg-plus-installer","artifacts":[{"pkg":["Foo.pkg"]},{"installer":[{"script":{"executable":"install.sh"}}]}]}
+          ]
+        }
+        """.data(using: .utf8)!
+        let kinds = HomebrewCaskInventory.parseInstallKinds(json)
+        for token in ["app-plus-installer", "pkg-plus-installer"] {
+            guard case .other(let artifactKinds)? = kinds[token] else {
+                return XCTFail("Expected \(token) to classify as .other(installer), got \(String(describing: kinds[token]))")
+            }
+            XCTAssertTrue(artifactKinds.contains("installer"), "Expected installer kind for \(token)")
+            switch HomebrewCaskInventory.resolveInstalledApp(kinds[token], token: token) {
+            case .failure(let err):
+                XCTAssertTrue(err.discoveryFailed, "Expected \(token) to mark discoveryFailed")
+            case .success:
+                XCTFail("Expected \(token) to fail resolution")
+            }
+        }
+    }
+
     func testParseCaskIdentitiesExtractsVersionAndSHA256() {
         let json = """
         {

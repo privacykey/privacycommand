@@ -104,4 +104,34 @@ final class HomebrewUpgraderTests: XCTestCase {
         XCTAssertNotNil(HomebrewUpgrader.verifyUnpinnedCacheFile(
             token: "chrome", cacheFile: file, analyzedSHA256: digest))
     }
+
+    func testRunOutcomeInterruptSignalDetection() {
+        XCTAssertEqual(HomebrewUpgrader.RunOutcome(status: SIGINT, uncaughtSignal: SIGINT).interruptSignal, SIGINT)
+        XCTAssertEqual(HomebrewUpgrader.RunOutcome(status: SIGTERM, uncaughtSignal: SIGTERM).interruptSignal, SIGTERM)
+        XCTAssertEqual(HomebrewUpgrader.RunOutcome(status: SIGHUP, uncaughtSignal: SIGHUP).interruptSignal, SIGHUP)
+        // Homebrew catches Interrupt and exits normally with 130 (and shells use 143/129).
+        XCTAssertEqual(HomebrewUpgrader.RunOutcome(status: 130, uncaughtSignal: nil).interruptSignal, SIGINT)
+        XCTAssertEqual(HomebrewUpgrader.RunOutcome(status: 143, uncaughtSignal: nil).interruptSignal, SIGTERM)
+        XCTAssertEqual(HomebrewUpgrader.RunOutcome(status: 129, uncaughtSignal: nil).interruptSignal, SIGHUP)
+        // Ordinary errors or crash signals are not treated as user interrupts.
+        XCTAssertNil(HomebrewUpgrader.RunOutcome(status: 0, uncaughtSignal: nil).interruptSignal)
+        XCTAssertNil(HomebrewUpgrader.RunOutcome(status: 1, uncaughtSignal: nil).interruptSignal)
+        XCTAssertNil(HomebrewUpgrader.RunOutcome(status: SIGSEGV, uncaughtSignal: SIGSEGV).interruptSignal)
+        XCTAssertNil(HomebrewUpgrader.RunOutcome(status: SIGKILL, uncaughtSignal: SIGKILL).interruptSignal)
+    }
+
+    func testRunExecutableSharesCallerProcessGroup() throws {
+        let pipe = Pipe()
+        let outcome = try HomebrewUpgrader.runExecutable(
+            URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "ps -o pgid= -p $$"],
+            stdout: pipe.fileHandleForWriting
+        )
+        try pipe.fileHandleForWriting.close()
+        let data = try pipe.fileHandleForReading.readToEnd() ?? Data()
+        let childPGID = Int32(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+        XCTAssertEqual(outcome.status, 0)
+        XCTAssertNil(outcome.uncaughtSignal)
+        XCTAssertEqual(childPGID, getpgrp())
+    }
 }

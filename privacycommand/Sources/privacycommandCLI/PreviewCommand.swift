@@ -824,7 +824,7 @@ enum PreviewCommand {
                     onStart: { upgradeSignals.setActiveChild($0) },
                     onExit: { upgradeSignals.clearActiveChild() }
                 )
-                if let sig = outcome.uncaughtSignal ?? upgradeSignals.interruptedSignal {
+                if let sig = outcome.interruptSignal ?? upgradeSignals.interruptedSignal {
                     results[i].upgradeStatus = .failed
                     anyFailed = true
                     interruptedSignal = sig
@@ -839,7 +839,10 @@ enum PreviewCommand {
                 anyFailed = true
             }
         }
-        return ApplyOutcome(anyFailed: anyFailed, interruptedSignal: interruptedSignal)
+        return ApplyOutcome(
+            anyFailed: anyFailed,
+            interruptedSignal: interruptedSignal ?? upgradeSignals.interruptedSignal
+        )
     }
 
     // MARK: - Human rendering
@@ -1310,90 +1313,107 @@ enum UpgradeAudit {
 
 /// Scoped `SIGINT`/`SIGTERM` handler for fetch/extraction phases: stops child
 /// helpers, detaches mounted DMGs, removes private temp dirs, and exits `128 + sig`.
-/// Must be disarmed before running `brew upgrade` so installs aren't cut short by `_exit`.
+/// Serialized on its signal queue so `disarm()` guarantees no handler can race
+/// into the `brew upgrade` phase.
 final class FetchSignalGuard: @unchecked Sendable {
-    private let lock = NSLock()
-    private var sources: [DispatchSourceSignal]
+    private let queue: DispatchQueue
+    private var sources: [DispatchSourceSignal] = []
+    private var previousHandlers: [(Int32, sig_t?)] = []
     private var disarmed = false
 
-    private init(sources: [DispatchSourceSignal]) {
-        self.sources = sources
+    private init(queue: DispatchQueue) {
+        self.queue = queue
     }
 
     static func install(beforeCleanup: (@Sendable () -> Void)? = nil) -> FetchSignalGuard {
         let queue = DispatchQueue(label: "privacycommand.cli.fetch-signal")
-        var sources: [DispatchSourceSignal] = []
-        for sig in [SIGINT, SIGTERM] {
-            signal(sig, SIG_IGN)
-            let src = DispatchSource.makeSignalSource(signal: sig, queue: queue)
-            src.setEventHandler {
-                beforeCleanup?()
-                FetchCleanupRegistry.shared.cleanupAllSynchronously()
-                _exit(128 + sig)
+        let guardObj = FetchSignalGuard(queue: queue)
+        queue.sync {
+            for sig in [SIGINT, SIGTERM] {
+                let prev = signal(sig, SIG_IGN)
+                guardObj.previousHandlers.append((sig, prev))
+                let src = DispatchSource.makeSignalSource(signal: sig, queue: queue)
+                src.setEventHandler { [weak guardObj] in
+                    guard let guardObj, !guardObj.disarmed else { return }
+                    guardObj.disarmed = true
+                    beforeCleanup?()
+                    FetchCleanupRegistry.shared.cleanupAllSynchronously()
+                    _exit(128 + sig)
+                }
+                src.resume()
+                guardObj.sources.append(src)
             }
-            src.resume()
-            sources.append(src)
         }
-        return FetchSignalGuard(sources: sources)
+        return guardObj
     }
 
     func disarm() {
-        let toCancel: [DispatchSourceSignal] = lock.withLock {
-            guard !disarmed else { return [] }
+        queue.sync {
+            guard !disarmed else { return }
             disarmed = true
-            let current = sources
-            sources = []
-            return current
-        }
-        for src in toCancel { src.cancel() }
-        if !toCancel.isEmpty {
-            signal(SIGINT, SIG_DFL)
-            signal(SIGTERM, SIG_DFL)
+            for src in sources { src.cancel() }
+            sources.removeAll()
+            for (sig, prev) in previousHandlers {
+                _ = signal(sig, prev)
+            }
+            previousHandlers.removeAll()
         }
     }
 }
 
 /// Scoped `SIGINT`/`SIGTERM` handler for `brew upgrade`: forwards signals to the
-/// active `brew` child process group and records the interrupt so `applyUpgrades`
-/// stops cleanly after `brew` finishes tearing down rather than `_exit`-ing mid-install.
+/// active `brew` child and records the interrupt so `applyUpgrades` stops cleanly
+/// after `brew` finishes tearing down rather than `_exit`-ing mid-install.
 final class UpgradeSignalGuard: @unchecked Sendable {
     private let lock = NSLock()
+    private let queue: DispatchQueue
     private var sources: [DispatchSourceSignal] = []
+    private var previousHandlers: [(Int32, sig_t?)] = []
     private var activePID: Int32? = nil
     private var receivedSignal: Int32? = nil
     private var disarmed = false
+
+    private init(queue: DispatchQueue) {
+        self.queue = queue
+    }
 
     var interruptedSignal: Int32? {
         lock.withLock { receivedSignal }
     }
 
     static func install() -> UpgradeSignalGuard {
-        let guardObj = UpgradeSignalGuard()
         let queue = DispatchQueue(label: "privacycommand.cli.upgrade-signal")
-        var sources: [DispatchSourceSignal] = []
-        for sig in [SIGINT, SIGTERM] {
-            signal(sig, SIG_IGN)
-            let src = DispatchSource.makeSignalSource(signal: sig, queue: queue)
-            src.setEventHandler { [weak guardObj] in
-                guard let guardObj else { return }
-                let pid: Int32? = guardObj.lock.withLock {
-                    if guardObj.receivedSignal == nil { guardObj.receivedSignal = sig }
-                    return guardObj.activePID
-                }
-                if let pid, pid > 0 {
-                    let pgid = getpgid(pid)
-                    if pgid > 0 && pgid != getpgrp() {
-                        kill(-pgid, sig)
-                    } else {
-                        kill(pid, sig)
+        let guardObj = UpgradeSignalGuard(queue: queue)
+        queue.sync {
+            for sig in [SIGINT, SIGTERM] {
+                let prev = signal(sig, SIG_IGN)
+                guardObj.previousHandlers.append((sig, prev))
+                let src = DispatchSource.makeSignalSource(signal: sig, queue: queue)
+                src.setEventHandler { [weak guardObj] in
+                    guard let guardObj else { return }
+                    let pid: Int32? = guardObj.lock.withLock {
+                        guard !guardObj.disarmed else { return nil }
+                        if guardObj.receivedSignal == nil { guardObj.receivedSignal = sig }
+                        return guardObj.activePID
                     }
+                    guardObj.signalChild(pid, signal: sig)
                 }
+                src.resume()
+                guardObj.sources.append(src)
             }
-            src.resume()
-            sources.append(src)
         }
-        guardObj.lock.withLock { guardObj.sources = sources }
         return guardObj
+    }
+
+    private func signalChild(_ pid: Int32?, signal sig: Int32) {
+        guard let pid, pid > 0 else { return }
+        let pgid = getpgid(pid)
+        guard pgid > 0 else { return }
+        if pgid != getpgrp() {
+            _ = kill(-pgid, sig)
+        } else {
+            _ = kill(pid, sig)
+        }
     }
 
     func setActiveChild(_ pid: Int32) {
@@ -1401,13 +1421,8 @@ final class UpgradeSignalGuard: @unchecked Sendable {
             activePID = pid
             return receivedSignal
         }
-        if let sig = pendingSig, pid > 0 {
-            let pgid = getpgid(pid)
-            if pgid > 0 && pgid != getpgrp() {
-                kill(-pgid, sig)
-            } else {
-                kill(pid, sig)
-            }
+        if let sig = pendingSig {
+            signalChild(pid, signal: sig)
         }
     }
 
@@ -1416,17 +1431,19 @@ final class UpgradeSignalGuard: @unchecked Sendable {
     }
 
     func disarm() {
-        let toCancel: [DispatchSourceSignal] = lock.withLock {
-            guard !disarmed else { return [] }
-            disarmed = true
-            let current = sources
-            sources = []
-            return current
-        }
-        for src in toCancel { src.cancel() }
-        if !toCancel.isEmpty {
-            signal(SIGINT, SIG_DFL)
-            signal(SIGTERM, SIG_DFL)
+        queue.sync {
+            let shouldRestore: Bool = lock.withLock {
+                guard !disarmed else { return false }
+                disarmed = true
+                return true
+            }
+            guard shouldRestore else { return }
+            for src in sources { src.cancel() }
+            sources.removeAll()
+            for (sig, prev) in previousHandlers {
+                _ = signal(sig, prev)
+            }
+            previousHandlers.removeAll()
         }
     }
 }

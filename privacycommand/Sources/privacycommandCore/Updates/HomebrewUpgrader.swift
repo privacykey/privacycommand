@@ -21,10 +21,7 @@ public enum HomebrewUpgrader {
     /// True when `value` is a 64-character ASCII hexadecimal SHA-256 digest
     /// (as opposed to `nil`, empty, or `"no_check"`).
     public static func isPinnedSHA256(_ value: String?) -> Bool {
-        guard let value, value.utf8.count == 64 else { return false }
-        return value.utf8.allSatisfy {
-            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
-        }
+        CaskArtifactFetcher.isPinnedSHA256(value)
     }
 
     /// Confirm that Homebrew's current metadata for `token` still matches the
@@ -106,6 +103,25 @@ public enum HomebrewUpgrader {
             self.status = status
             self.uncaughtSignal = uncaughtSignal
         }
+
+        /// Non-nil when the child exited due to a user/termination interrupt:
+        /// either an uncaught `SIGINT`/`SIGTERM`/`SIGHUP`, or a normal exit
+        /// following shell/Homebrew convention (`130` for `SIGINT`, `143` for
+        /// `SIGTERM`, `129` for `SIGHUP`, e.g. `brew.rb` rescuing `Interrupt`).
+        public var interruptSignal: Int32? {
+            if let sig = uncaughtSignal, [SIGINT, SIGTERM, SIGHUP].contains(sig) {
+                return sig
+            }
+            if uncaughtSignal == nil {
+                switch status {
+                case 128 + SIGINT:  return SIGINT
+                case 128 + SIGTERM: return SIGTERM
+                case 128 + SIGHUP:  return SIGHUP
+                default: break
+                }
+            }
+            return nil
+        }
     }
 
     /// Run `brew upgrade` for `casks`, letting brew write to the given handles
@@ -123,9 +139,10 @@ public enum HomebrewUpgrader {
         try runDetailed(casks: casks, greedy: greedy, stdout: stdout, stderr: stderr).status
     }
 
-    /// Same as `run(...)`, plus foreground-tty handoff so `.pkg` `sudo` prompts
-    /// and terminal Ctrl-C reach `brew` instead of hanging in a background
-    /// process group, optional child PID lifecycle hooks, and signal awareness.
+    /// Same as `run(...)`, spawned in the caller's process group via
+    /// `posix_spawn` so `.pkg` `sudo` prompts, terminal `Ctrl-C`, and `Ctrl-Z`
+    /// job control work natively without background-group `SIGTTIN` hangs,
+    /// with terminal mode save/restore and optional child PID hooks.
     public static func runDetailed(
         casks: [String],
         greedy: Bool,
@@ -148,7 +165,10 @@ public enum HomebrewUpgrader {
         )
     }
 
-    /// Shared foreground-tty launcher (internal for PTY unit tests).
+    /// Spawn `executable` in the caller's own process group (no
+    /// `POSIX_SPAWN_SETPGROUP`) while resetting termination/job-control signal
+    /// dispositions to default so the child receives terminal `SIGINT`/`SIGTSTP`
+    /// even when the parent installed `DispatchSourceSignal` handlers.
     static func runExecutable(
         _ executable: URL,
         arguments: [String],
@@ -158,46 +178,75 @@ public enum HomebrewUpgrader {
         onStart: ((Int32) -> Void)? = nil,
         onExit: (() -> Void)? = nil
     ) throws -> RunOutcome {
-        let proc = Process()
-        proc.executableURL = executable
-        proc.arguments = arguments
-        if !environmentOverrides.isEmpty {
-            var env = ProcessInfo.processInfo.environment
-            for (k, v) in environmentOverrides { env[k] = v }
-            proc.environment = env
-        }
-        proc.standardOutput = stdout
-        proc.standardError = stderr
-
-        // Foundation `Process` places children in a new process group. When stdin
-        // is our controlling terminal, hand foreground control to the child's
-        // process group so `/dev/tty` prompts (e.g. `sudo` for `.pkg` casks) and
-        // terminal Ctrl-C reach the child instead of stopping it with SIGTTIN.
-        let ownPGID = getpgrp()
-        let manageTTY = isatty(STDIN_FILENO) != 0 && tcgetpgrp(STDIN_FILENO) == ownPGID
-        let previousTTOU = manageTTY ? signal(SIGTTOU, SIG_IGN) : nil
+        // Save terminal modes so echo/canonical settings are restored if a
+        // child (`sudo` during a `.pkg` cask install) dies mid-prompt.
+        var savedTermios = termios()
+        let hasSavedTermios = isatty(STDIN_FILENO) != 0 && tcgetattr(STDIN_FILENO, &savedTermios) == 0
         defer {
-            if manageTTY {
-                _ = tcsetpgrp(STDIN_FILENO, ownPGID)
-                _ = signal(SIGTTOU, previousTTOU)
+            if hasSavedTermios {
+                let prevTTOU = signal(SIGTTOU, SIG_IGN)
+                var restore = savedTermios
+                _ = tcsetattr(STDIN_FILENO, TCSANOW, &restore)
+                _ = signal(SIGTTOU, prevTTOU)
             }
         }
 
-        do { try proc.run() } catch { throw UpgradeError.launchFailed(error.localizedDescription) }
-        let pid = proc.processIdentifier
-        if manageTTY {
-            let childPGID = getpgid(pid)
-            if childPGID > 0 {
-                _ = tcsetpgrp(STDIN_FILENO, childPGID)
-                // Wake the child if it already hit SIGTTIN in the window before tcsetpgrp.
-                _ = kill(-childPGID, SIGCONT)
-            }
+        var fileActions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&fileActions)
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+        if stdout.fileDescriptor != STDOUT_FILENO {
+            posix_spawn_file_actions_adddup2(&fileActions, stdout.fileDescriptor, STDOUT_FILENO)
         }
+        if stderr.fileDescriptor != STDERR_FILENO {
+            posix_spawn_file_actions_adddup2(&fileActions, stderr.fileDescriptor, STDERR_FILENO)
+        }
+
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        var sigdef = sigset_t()
+        sigemptyset(&sigdef)
+        for sig in [SIGINT, SIGTERM, SIGHUP, SIGTSTP, SIGTTIN, SIGTTOU] {
+            sigaddset(&sigdef, sig)
+        }
+        posix_spawnattr_setsigdefault(&attr, &sigdef)
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSIGDEF))
+
+        var env = ProcessInfo.processInfo.environment
+        for (k, v) in environmentOverrides { env[k] = v }
+
+        let argvStrings = [executable.path] + arguments
+        var argv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) }
+        argv.append(nil)
+        defer { for ptr in argv { free(ptr) } }
+
+        let envStrings = env.map { "\($0.key)=\($0.value)" }
+        var envp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) }
+        envp.append(nil)
+        defer { for ptr in envp { free(ptr) } }
+
+        var pid: pid_t = 0
+        let spawnErr = posix_spawn(&pid, executable.path, &fileActions, &attr, &argv, &envp)
+        guard spawnErr == 0 else {
+            throw UpgradeError.launchFailed(String(cString: strerror(spawnErr)))
+        }
+
         onStart?(pid)
         defer { onExit?() }
 
-        proc.waitUntilExit()
-        let uncaught: Int32? = proc.terminationReason == .uncaughtSignal ? proc.terminationStatus : nil
-        return RunOutcome(status: proc.terminationStatus, uncaughtSignal: uncaught)
+        var rawStatus: Int32 = 0
+        while true {
+            let waited = waitpid(pid, &rawStatus, 0)
+            if waited == pid { break }
+            if waited == -1 && errno == EINTR { continue }
+            throw UpgradeError.launchFailed("waitpid failed: \(String(cString: strerror(errno)))")
+        }
+
+        let termSignal = rawStatus & 0x7f
+        if termSignal == 0 {
+            let exitCode = (rawStatus >> 8) & 0xff
+            return RunOutcome(status: exitCode, uncaughtSignal: nil)
+        }
+        return RunOutcome(status: termSignal, uncaughtSignal: termSignal)
     }
 }

@@ -78,6 +78,15 @@ public enum CaskArtifactFetcher {
 
     // MARK: - Pure helpers (unit-testable, no brew)
 
+    /// True when `value` is a 64-character ASCII hexadecimal SHA-256 digest
+    /// (as opposed to `nil`, empty, or `"no_check"`).
+    public static func isPinnedSHA256(_ value: String?) -> Bool {
+        guard let value, value.utf8.count == 64 else { return false }
+        return value.utf8.allSatisfy {
+            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+        }
+    }
+
     /// Map a cache-file extension (no leading dot, any case) to a `Format`.
     public static func detectFormat(cacheExtension ext: String) -> Format {
         switch ext.lowercased() {
@@ -245,8 +254,7 @@ public enum CaskArtifactFetcher {
 
         // Only a complete SHA-256 pin can authenticate the cached bytes without brew.
         // A failed copy, read or verification falls through to the usual single fetch.
-        if let pin = expectedSHA256, pin.utf8.count == 64,
-           pin.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }),
+        if let pin = expectedSHA256, Self.isPinnedSHA256(pin),
            FileManager.default.fileExists(atPath: cacheURL.path),
            let cached = try? HashedArchive(at: cacheURL), cached.digest == pin.lowercased() {
             progress?(.unpacking)

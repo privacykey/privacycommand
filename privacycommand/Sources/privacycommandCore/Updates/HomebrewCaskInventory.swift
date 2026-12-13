@@ -253,7 +253,12 @@ public struct HomebrewCaskInventory: Sendable {
                 return (first as? String).map { appDir.appendingPathComponent($0) }
             }
 
-            if let app = installPath("app") {
+            // An opaque `installer` stanza runs code we cannot statically audit,
+            // even when paired with an `app`, `suite`, or `pkg` artifact.
+            if artifacts.contains(where: { $0["installer"] != nil }) {
+                let kinds = artifacts.flatMap(\.keys).filter { !ignoredArtifactKeys(contains: $0) }
+                out[token] = .other(kinds: Array(Set(kinds)).sorted())
+            } else if let app = installPath("app") {
                 out[token] = .app(app)
             } else if let suite = installPath("suite") {
                 out[token] = .suite(suite)

@@ -216,6 +216,8 @@ final class HelperToolService: NSObject, HelperToolProtocol {
             return
         }
         guard drainResult == .success else {
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
             reply(nil, "sfltool dumpbtm output drain timed out")
             return
         }
