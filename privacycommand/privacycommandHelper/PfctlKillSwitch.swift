@@ -33,118 +33,67 @@ final class PfctlKillSwitch {
     static let pfctlPath = "/sbin/pfctl"
 
     private let lock = NSLock()
-    private var enableToken: String?
-    private var ownerTable = HelperSecurityLogic.KillSwitchOwnerTable()
+    private lazy var stateMachine: HelperSecurityLogic.KillSwitchStateMachine = {
+        HelperSecurityLogic.KillSwitchStateMachine(
+            anchorName: Self.anchorName,
+            tableName: Self.tableName,
+            pfConfPath: Self.pfConfPath,
+            pfctlPath: Self.pfctlPath,
+            runCommand: { [weak self] path, args in
+                guard let self else {
+                    return .init(status: -1, stdout: "", stderr: "kill switch deallocated")
+                }
+                let r = self.run(path, args)
+                return .init(status: r.status, stdout: r.stdout, stderr: r.stderr)
+            },
+            writeAnchorFile: {
+                let anchorRule = """
+                    table <\(Self.tableName)> persist
+                    block drop out quick to <\(Self.tableName)>
+                    """ + "\n"
+                try anchorRule.write(toFile: Self.anchorFile, atomically: true, encoding: .utf8)
+            },
+            ensurePfConfHook: { [weak self] in
+                try self?.ensurePfConfHook()
+            },
+            rollbackPfConfHook: { [weak self] in
+                try self?.rollbackPfConfHook()
+            }
+        )
+    }()
 
     // MARK: - Public API
 
     func install(addresses: [String], owner: UUID) throws {
         try lock.withLock {
-            let cleaned = Self.validatedAddresses(addresses)
-            guard !cleaned.isEmpty else {
-                throw KillSwitchError.noAddresses
-            }
-
-            let targetUnion = ownerTable.proposedUnion(installing: cleaned, for: owner)
-            let hadExistingOwners = !ownerTable.isEmpty
-
-            if !hadExistingOwners {
-                // 1. Write the anchor file.
-                let anchorRule = """
-                    table <\(Self.tableName)> persist
-                    block drop out quick to <\(Self.tableName)>
-                    """ + "\n"
-                try anchorRule.write(toFile: Self.anchorFile,
-                                     atomically: true, encoding: .utf8)
-
-                // 2. Add two valid pf.conf hook lines if not already present.
-                try ensurePfConfHook()
-
-                // 3. Reload the system ruleset; roll back our hook lines if reload fails.
-                let load = run(Self.pfctlPath, ["-f", Self.pfConfPath])
-                guard load.status == 0 else {
-                    try? rollbackPfConfHook()
-                    throw KillSwitchError.pfctlFailed("pfctl -f", load.stderr)
-                }
-
-                // 4. Enable pf with a tracked reference token so we release only our
-                //    own reference on remove without disturbing other firewall rules.
-                if enableToken == nil {
-                    let enable = run(Self.pfctlPath, ["-E"])
-                    guard enable.status == 0 else {
-                        _ = run(Self.pfctlPath, ["-a", Self.anchorName, "-F", "all"])
-                        try? rollbackPfConfHook()
-                        throw KillSwitchError.pfctlFailed("pfctl -E", enable.stderr)
-                    }
-                    enableToken = Self.parseEnableToken(enable.stderr + "\n" + enable.stdout)
-                }
-            }
-
-            // 5. Atomically replace the table contents with the union of all owners'
-            //    addresses. Using `-T replace` avoids flushing an active owner's block
-            //    if the update fails, and `--` ends option parsing before validated IPs.
-            let replace = run(Self.pfctlPath, ["-a", Self.anchorName,
-                                               "-t", Self.tableName, "-T", "replace", "--"]
-                              + targetUnion)
-            guard replace.status == 0 else {
-                if !hadExistingOwners {
-                    _ = run(Self.pfctlPath, ["-a", Self.anchorName, "-F", "all"])
-                    if let token = enableToken {
-                        _ = run(Self.pfctlPath, ["-X", token])
-                        enableToken = nil
-                    }
-                    try? rollbackPfConfHook()
-                }
-                throw KillSwitchError.pfctlFailed("pfctl -T replace", replace.stderr)
-            }
-            ownerTable.commitInstall(cleaned, for: owner)
+            try stateMachine.install(addresses: addresses, owner: owner)
         }
     }
 
-    /// Remove only `owner`'s addresses from the kill switch. Tears down the
-    /// pf anchor completely when no other owners remain, or atomically replaces
-    /// the table with the remaining owners' union.
+    /// Explicit client-initiated removal (`removeNetworkKillSwitch`).
     func remove(owner: UUID) throws {
         try lock.withLock {
-            let (wasOwner, remaining) = ownerTable.proposedRemoval(of: owner)
-            guard wasOwner else { return }
-            if remaining.isEmpty {
-                ownerTable.commitRemoval(of: owner)
-                try teardownLocked()
-            } else {
-                let replace = run(Self.pfctlPath, ["-a", Self.anchorName,
-                                                   "-t", Self.tableName, "-T", "replace", "--"]
-                                  + remaining)
-                guard replace.status == 0 else {
-                    throw KillSwitchError.pfctlFailed("pfctl -T replace", replace.stderr)
-                }
-                ownerTable.commitRemoval(of: owner)
-            }
+            try stateMachine.remove(owner: owner)
+        }
+    }
+
+    /// Disconnect cleanup (`invalidate`). Retires `owner` immediately so a
+    /// transient `pfctl` failure cannot leave an unreachable ghost owner.
+    func disconnect(owner: UUID) throws {
+        try lock.withLock {
+            try stateMachine.disconnect(owner: owner)
         }
     }
 
     /// Compatibility wrapper for disconnect cleanup.
     func removeIfLastOwner(_ owner: UUID) throws {
-        try remove(owner: owner)
+        try disconnect(owner: owner)
     }
 
     func remove() throws {
         try lock.withLock {
-            ownerTable.clearAll()
-            try teardownLocked()
+            try stateMachine.removeAll()
         }
-    }
-
-    private func teardownLocked() throws {
-        // Flush the anchor — drops all rules and the table contents.
-        _ = run(Self.pfctlPath, ["-a", Self.anchorName, "-F", "all"])
-        // Release our pf enable reference token if we acquired one.
-        if let token = enableToken {
-            _ = run(Self.pfctlPath, ["-X", token])
-            enableToken = nil
-        }
-        // Surgically remove only our hook lines from /etc/pf.conf.
-        try rollbackPfConfHook()
     }
 
     // MARK: - Address validation & /etc/pf.conf hook management (delegated to HelperSecurityLogic)
@@ -174,7 +123,10 @@ final class PfctlKillSwitch {
             in: existing, anchorName: Self.anchorName, anchorFile: Self.anchorFile)
         if changed {
             try updated.write(toFile: Self.pfConfPath, atomically: true, encoding: .utf8)
-            _ = run(Self.pfctlPath, ["-f", Self.pfConfPath])
+            let reload = run(Self.pfctlPath, ["-f", Self.pfConfPath])
+            guard reload.status == 0 else {
+                throw KillSwitchError.pfctlFailed("pfctl -f", reload.stderr)
+            }
         }
         // Clean up any legacy backup file left by older versions without overwriting user edits.
         if FileManager.default.fileExists(atPath: Self.pfConfBackupPath) {

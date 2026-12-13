@@ -113,16 +113,51 @@ final class HelperInstaller: ObservableObject {
         }
     }
 
-    /// Uninstall (unload + remove) the helper. Idempotent.
+    /// Uninstall (unload + remove) the helper. Asks the helper to tear down
+    /// any active kill-switch or file monitor before unregistering so no pf
+    /// rules remain orphaned after uninstall. Idempotent.
     func uninstall() {
-        let service = SMAppService.daemon(plistName: plistName)
-        connection?.invalidate()
-        connection = nil
-        do {
-            try service.unregister()
-            status = .notRegistered
-        } catch {
-            status = .error(error.localizedDescription)
+        Task { @MainActor in
+            if let conn = ensureConnected() {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    let lock = NSLock()
+                    var resumed = false
+                    func finish() {
+                        let shouldResume = lock.withLock { () -> Bool in
+                            if resumed { return false }
+                            resumed = true
+                            return true
+                        }
+                        if shouldResume { cont.resume() }
+                    }
+                    let timeout = Task {
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        finish()
+                    }
+                    let proxy = conn.remoteObjectProxyWithErrorHandler { _ in
+                        timeout.cancel()
+                        finish()
+                    } as? HelperToolProtocol
+                    if let proxy {
+                        proxy.uninstall {
+                            timeout.cancel()
+                            finish()
+                        }
+                    } else {
+                        timeout.cancel()
+                        finish()
+                    }
+                }
+            }
+            let service = SMAppService.daemon(plistName: plistName)
+            connection?.invalidate()
+            connection = nil
+            do {
+                try await service.unregister()
+                status = .notRegistered
+            } catch {
+                status = .error(error.localizedDescription)
+            }
         }
     }
 

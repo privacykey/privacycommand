@@ -104,6 +104,7 @@ public enum MachOInspector {
         guard nfat >= 1, nfat <= 32 else { return [] }
         let archSize = is64 ? 32 : 20
         var out: [(offset: UInt64, size: UInt64, is64: Bool, headerData: Data)] = []
+        var acceptedRanges: [(start: UInt64, end: UInt64)] = []
         for i in 0..<Int(nfat) {
             let archStart = 8 + i * archSize
             guard head.count >= archStart + archSize else { break }
@@ -120,7 +121,13 @@ public enum MachOInspector {
                 offset = UInt64(swapped ? rawOff.byteSwapped : rawOff)
                 size = UInt64(swapped ? rawSize.byteSwapped : rawSize)
             }
+            guard size > 0, offset <= fileSize, size <= fileSize - offset else { continue }
+            let end = offset + size
+            // Reject overlapping fat slices so a malformed universal binary
+            // cannot alias one slice over another to spoof cross-slice data.
+            if acceptedRanges.contains(where: { offset < $0.end && end > $0.start }) { continue }
             if let slice = loadThinSlice(at: offset, sliceSize: size) {
+                acceptedRanges.append((offset, end))
                 out.append(slice)
             }
         }
@@ -607,7 +614,8 @@ public enum MachOInspector {
 
         var symoff: UInt32 = 0, nsyms: UInt32 = 0, stroff: UInt32 = 0, strsize: UInt32 = 0
         var foundSymtab = false
-        var nlocalsym: UInt32 = 0, nextdefsym: UInt32 = 0
+        var ilocalsym: UInt32 = 0, nlocalsym: UInt32 = 0
+        var iextdefsym: UInt32 = 0, nextdefsym: UInt32 = 0
         var iundefsym: UInt32 = 0, nundefsym: UInt32 = 0
         var foundDysymtab = false
         for _ in 0..<Int(ncmds) {
@@ -624,7 +632,9 @@ public enum MachOInspector {
             } else if cmd == LC_DYSYMTAB, cmdSize >= 80 {
                 // dysymtab_command: cmd(0) cmdsize(4) ilocalsym(8) nlocalsym(12)
                 //                   iextdefsym(16) nextdefsym(20) iundefsym(24) nundefsym(28)
+                ilocalsym  = u32(cursor + 8)
                 nlocalsym  = u32(cursor + 12)
+                iextdefsym = u32(cursor + 16)
                 nextdefsym = u32(cursor + 20)
                 iundefsym  = u32(cursor + 24)
                 nundefsym  = u32(cursor + 28)
@@ -644,51 +654,77 @@ public enum MachOInspector {
         let symCapBytes: UInt64 = 32 * 1024 * 1024
         let fullSymBytes = UInt64(nsyms) * UInt64(nlistSize)
 
-        // When the full symbol table exceeds the 32 MiB cap and LC_DYSYMTAB
-        // partitions sum cleanly to nsyms with nundefsym > 0, seek directly to
-        // [iundefsym ..< iundefsym + nundefsym] so huge binaries (>2.1M local/
-        // defined symbols) don't truncate before imports. For normal binaries
-        // (<=32 MiB) or inconsistent/zero LC_DYSYMTAB, walk the full table so
-        // a crafted nundefsym = 0 cannot hide undefined externals.
-        let readStartIndex: UInt64
-        let readSymCount: UInt32
+        let maxStrBytes = min(UInt64(strsize), sliceEnd - strBase, 64 * 1024 * 1024)
+        guard let strData = readRange(handle, offset: strBase, count: Int(maxStrBytes)),
+              !strData.isEmpty else { return [] }
+
+        // When the full symbol table exceeds 32 MiB and LC_DYSYMTAB's three
+        // contiguous partitions [local | extdef | undef] start at 0 and cover
+        // nsyms with nundefsym > 0, seek directly to [iundefsym ..< nsyms].
+        // Otherwise walk the full symbol table in bounded 4 MiB chunks (up to
+        // 128 MiB) so a crafted nundefsym = 0 or huge unindexed table cannot
+        // hide imports past 32 MiB while keeping peak memory strictly bounded.
         let dysymtabConsistent = foundDysymtab
             && nundefsym > 0
+            && ilocalsym == 0
+            && UInt64(iextdefsym) == UInt64(nlocalsym)
             && UInt64(nlocalsym) + UInt64(nextdefsym) == UInt64(iundefsym)
             && UInt64(iundefsym) + UInt64(nundefsym) == UInt64(nsyms)
+
         if fullSymBytes > symCapBytes && dysymtabConsistent {
-            readStartIndex = UInt64(iundefsym)
-            readSymCount = nundefsym
-        } else {
-            readStartIndex = 0
-            readSymCount = nsyms
+            let startByteOffset = UInt64(iundefsym) * UInt64(nlistSize)
+            guard startByteOffset < sliceEnd - symTableBase else { return [] }
+            let symBase = symTableBase + startByteOffset
+            let maxSymBytes = min(UInt64(nundefsym) * UInt64(nlistSize), sliceEnd - symBase, symCapBytes)
+            guard let symData = readRange(handle, offset: symBase, count: Int(maxSymBytes)),
+                  !symData.isEmpty else { return [] }
+            var out: [String] = []
+            var seen = Set<String>()
+            safeWalk(symData: symData, strData: strData, swap: swap,
+                     nsyms: nundefsym, nlistSize: nlistSize, limit: limit,
+                     out: &out, seen: &seen)
+            return out
         }
 
-        let startByteOffset = readStartIndex * UInt64(nlistSize)
-        guard startByteOffset < sliceEnd - symTableBase else { return [] }
-        let symBase = symTableBase + startByteOffset
+        // Stream full symbol table in bounded 4 MiB chunks (aligned to nlistSize)
+        // up to a 128 MiB scan ceiling, exiting early once `limit` is reached.
+        let maxFallbackBytes: UInt64 = 128 * 1024 * 1024
+        let totalSymBytes = min(fullSymBytes, sliceEnd - symTableBase, maxFallbackBytes)
+        let chunkSyms = (4 * 1024 * 1024) / nlistSize
+        let chunkBytes = UInt64(chunkSyms * nlistSize)
 
-        let maxSymBytes = min(UInt64(readSymCount) * UInt64(nlistSize), sliceEnd - symBase, symCapBytes)
-        let maxStrBytes = min(UInt64(strsize), sliceEnd - strBase, 64 * 1024 * 1024)
-        guard let symData = readRange(handle, offset: symBase, count: Int(maxSymBytes)),
-              let strData = readRange(handle, offset: strBase, count: Int(maxStrBytes)),
-              !symData.isEmpty, !strData.isEmpty else { return [] }
-
-        return safeWalk(symData: symData, strData: strData, swap: swap,
-                        nsyms: readSymCount, nlistSize: nlistSize, limit: limit)
+        var out: [String] = []
+        var seen = Set<String>()
+        var offsetInTable: UInt64 = 0
+        while offsetInTable < totalSymBytes && out.count < limit {
+            let remaining = totalSymBytes - offsetInTable
+            let toRead = min(chunkBytes, remaining)
+            let alignedRead = (toRead / UInt64(nlistSize)) * UInt64(nlistSize)
+            guard alignedRead > 0 else { break }
+            guard let symData = readRange(handle, offset: symTableBase + offsetInTable, count: Int(alignedRead)),
+                  !symData.isEmpty else { break }
+            let symsInChunk = UInt32(symData.count / nlistSize)
+            safeWalk(symData: symData, strData: strData, swap: swap,
+                     nsyms: symsInChunk, nlistSize: nlistSize, limit: limit,
+                     out: &out, seen: &seen)
+            offsetInTable += UInt64(symData.count)
+            if symData.count < Int(alignedRead) { break }
+        }
+        return out
     }
 
     private static func safeWalk(symData: Data, strData: Data, swap: Bool,
-                                 nsyms: UInt32, nlistSize: Int, limit: Int) -> [String] {
+                                 nsyms: UInt32, nlistSize: Int, limit: Int,
+                                 out: inout [String], seen: inout Set<String>) {
         // nlist(_64): n_strx(4) n_type(1) n_sect(1) n_desc(2) n_value(4/8)
         let N_STAB: UInt8 = 0xe0
         let N_TYPE: UInt8 = 0x0e
         let N_EXT:  UInt8 = 0x01
         let N_UNDF: UInt8 = 0x00
-
-        var out: [String] = []
-        var seen = Set<String>()
-        out.reserveCapacity(min(Int(nsyms), limit))
+        // Cap individual symbol length and require an explicit in-bounds NUL
+        // terminator so an adversarial unterminated string table cannot cause
+        // quadratic scans or OOM allocations.
+        let maxSymbolNameBytes = 4096
 
         let symCount = min(Int(nsyms), symData.count / nlistSize)
         let strEnd = strData.count
@@ -708,9 +744,10 @@ public enum MachOInspector {
                     guard (nType & N_TYPE) == N_UNDF, (nType & N_EXT) != 0 else { continue }
                     let nStrx = Int(u32at(entry))
                     guard nStrx >= 0, nStrx < strEnd else { continue }
+                    let scanEnd = min(strEnd, nStrx + maxSymbolNameBytes)
                     var j = nStrx
-                    while j < strEnd, strBase[j] != 0 { j += 1 }
-                    guard j > nStrx else { continue }
+                    while j < scanEnd, strBase[j] != 0 { j += 1 }
+                    guard j > nStrx, j < scanEnd, strBase[j] == 0 else { continue }
                     let bytes = UnsafeBufferPointer(start: strBase + nStrx, count: j - nStrx)
                     if let name = String(bytes: bytes, encoding: .utf8), seen.insert(name).inserted {
                         out.append(name)
@@ -718,7 +755,6 @@ public enum MachOInspector {
                 }
             }
         }
-        return out
     }
 
     private static func cString(in data: Data, from start: Int, until end: Int) -> String {

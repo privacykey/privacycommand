@@ -128,10 +128,16 @@ public enum DMGMounter {
 
     // MARK: - Subprocess
 
-    private static func runHdiutil(arguments: [String]) async throws -> Data {
+    internal static func runHdiutil(
+        executablePath: String = "/usr/bin/hdiutil",
+        arguments: [String],
+        timeoutSeconds: TimeInterval = 60,
+        graceSeconds: TimeInterval = 2,
+        registry: FetchCleanupRegistry = .shared
+    ) async throws -> Data {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
             let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            task.executableURL = URL(fileURLWithPath: executablePath)
             task.arguments = arguments
             // Suppress the License Agreement prompt by sending /dev/null
             // on stdin. macOS's hdiutil shows the SLA on read-only
@@ -173,47 +179,70 @@ public enum DMGMounter {
                 var terminated = false
                 var timedOut = false
                 var registeredPID: pid_t?
+                var spawnedPID: pid_t = 0
+                var isGroupLeader = false
             }
             let pidState = PIDState()
 
-            // 60-second wall-clock cap. Mounting a sparse DMG can be
-            // slow on first attach but rarely takes more than a few
-            // seconds. Escalate SIGTERM -> SIGKILL after a 2s grace period
-            // so a wedged hdiutil can never block the awaiting command forever.
-            let timeoutSeconds = 60
+            // Wall-clock cap (60s in production). Escalates SIGTERM -> SIGKILL
+            // on the verified process group after the grace period so neither a
+            // wedged leader nor a SIGTERM-resistant descendant can survive.
+            let timeoutNs = UInt64(max(0, timeoutSeconds) * 1_000_000_000)
+            let graceNs = UInt64(max(0, graceSeconds) * 1_000_000_000)
             let timeoutTask = Task {
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds) * 1_000_000_000)
-                guard !Task.isCancelled, task.isRunning else { return }
-                pidState.lock.withLock { pidState.timedOut = true }
-                task.terminate()
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                if !Task.isCancelled, task.isRunning {
-                    let pid = task.processIdentifier
-                    if pid > 0 {
-                        if getpgid(pid) == pid {
-                            _ = Darwin.kill(-pid, SIGKILL)
-                        } else {
-                            _ = Darwin.kill(pid, SIGKILL)
-                        }
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                guard !Task.isCancelled else { return }
+                let target: (pid: pid_t, isGroupLeader: Bool)? = pidState.lock.withLock {
+                    guard !pidState.terminated else { return nil }
+                    pidState.timedOut = true
+                    let p = pidState.spawnedPID > 1 ? pidState.spawnedPID : task.processIdentifier
+                    return (p, pidState.isGroupLeader)
+                }
+                guard let target, target.pid > 1 else { return }
+                if target.isGroupLeader && target.pid != getpgrp() {
+                    _ = Darwin.kill(-target.pid, SIGTERM)
+                } else if task.isRunning {
+                    task.terminate()
+                }
+                if graceNs > 0 {
+                    try? await Task.sleep(nanoseconds: graceNs)
+                }
+                guard !Task.isCancelled else { return }
+                if target.isGroupLeader && target.pid != getpgrp() {
+                    if Darwin.kill(-target.pid, 0) == 0 || errno == EPERM {
+                        _ = Darwin.kill(-target.pid, SIGKILL)
                     }
+                } else if task.isRunning {
+                    _ = Darwin.kill(target.pid, SIGKILL)
                 }
             }
             task.terminationHandler = { proc in
-                timeoutTask.cancel()
                 let wasTimedOut = pidState.lock.withLock { () -> Bool in
                     pidState.terminated = true
                     if let pid = pidState.registeredPID {
-                        FetchCleanupRegistry.shared.unregisterProcess(pid)
+                        registry.unregisterProcess(pid)
                         pidState.registeredPID = nil
                     }
                     return pidState.timedOut
                 }
-                _ = reads.wait(timeout: .now() + 2)
+                // Cancel escalation if we exited cleanly (status 0) or before timeout.
+                // When we timed out and exited non-zero, leave timeoutTask active so
+                // any SIGTERM-resistant descendant in the process group still gets SIGKILLed.
+                if !wasTimedOut || proc.terminationStatus == 0 {
+                    timeoutTask.cancel()
+                }
+                if reads.wait(timeout: .now() + 2) == .timedOut {
+                    try? outPipe.fileHandleForReading.close()
+                    try? errPipe.fileHandleForReading.close()
+                }
                 let (out, err) = store.lock.withLock { (store.outData, store.errData) }
-                if wasTimedOut {
-                    cont.resume(throwing: MountError.hdiutilTimedOut(timeoutSeconds))
-                } else if proc.terminationStatus == 0 {
+                if proc.terminationStatus == 0 {
+                    // Always return valid attachment output when hdiutil succeeded
+                    // (even if the watchdog raced right before exit) so the caller
+                    // can register and detach the mounted volume cleanly.
                     cont.resume(returning: out)
+                } else if wasTimedOut {
+                    cont.resume(throwing: MountError.hdiutilTimedOut(max(1, Int(timeoutSeconds.rounded()))))
                 } else {
                     let stderr = String(decoding: err, as: UTF8.self)
                     cont.resume(throwing: MountError.hdiutilFailed(
@@ -223,10 +252,12 @@ public enum DMGMounter {
             do {
                 try task.run()
                 pidState.lock.withLock {
+                    let pid = task.processIdentifier
+                    pidState.spawnedPID = pid
+                    pidState.isGroupLeader = FetchCleanupRegistry.isOwnedProcessGroupLeader(pid)
                     if !pidState.terminated {
-                        let pid = task.processIdentifier
                         pidState.registeredPID = pid
-                        FetchCleanupRegistry.shared.registerProcess(pid)
+                        registry.registerProcess(pid)
                     }
                 }
             } catch {
